@@ -1,0 +1,92 @@
+[
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=kkphim.vip&sz=128",
+        "fileHash": "sha256-c32e5afd824668929558c95d72ad54cc57276f380feeebb864cc70579089ec1f",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/alexwilon337-del/KhoPhimCS31",
+        "fileSize": 223630,
+        "status": 1,
+        "language": "vi",
+        "authors": [
+            "alexwilon337-del"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 47,
+        "internalName": "KKAnime",
+        "description": "KKAnime (phimapi.com): kho Anime & Ho\u1ea1t H\u00ecnh Vietsub, Thuy\u1ebft minh, L\u1ed3ng ti\u1ebfng",
+        "url": "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/builds/KKAnime.cs3",
+        "name": "KKAnime"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=phim.nguonc.com&sz=128",
+        "fileHash": "sha256-1931257bb73731e4daca8a726b121377b6b3fb69b7a188946cd0036df9ed90c2",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/alexwilon337-del/KhoPhimCS31",
+        "fileSize": 231066,
+        "status": 1,
+        "language": "vi",
+        "authors": [
+            "Hau"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime",
+            "AsianDrama"
+        ],
+        "version": 59,
+        "internalName": "NguonC",
+        "description": "Ngu\u1ed3n C (phim.nguonc.com): phim l\u1ebb, phim b\u1ed9, ho\u1ea1t h\u00ecnh, Vietsub v\u00e0 Thuy\u1ebft minh",
+        "url": "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/builds/NguonC.cs3",
+        "name": "NguonC"
+    },
+    {
+        "iconUrl": "https://xiaophim.site/images/favicon.png",
+        "fileHash": "sha256-01ae9533970d3463728662559e17c9cc0cf9242e938c37f81743a590f361f6c1",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/alexwilon337-del/KhoPhimCS31",
+        "fileSize": 239998,
+        "status": 1,
+        "language": "vi",
+        "authors": [
+            "alexwilon337-del"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime",
+            "AsianDrama"
+        ],
+        "version": 61,
+        "internalName": "XiaoPhim",
+        "description": "XiaoPhim (xiaophim.site): phim l\u1ebb, phim b\u1ed9, anime, 4K Vietsub & Thuy\u1ebft minh",
+        "url": "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/builds/XiaoPhim.cs3",
+        "name": "XiaoPhim"
+    },
+    {
+        "fileHash": "sha256-a5eaa659204c4bc841c136cd8899d9016e62444418b3a2aceba4975f182eb88c",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/alexwilon337-del/KhoPhimCS31",
+        "fileSize": 237111,
+        "status": 1,
+        "language": "vi",
+        "authors": [
+            "alexwilon337-del"
+        ],
+        "tvTypes": [
+            "Anime",
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 62,
+        "internalName": "YanHH3D",
+        "description": "Kho phim YanHH3D (Vietsub, thuy\u1ebft minh 4K)",
+        "url": "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/builds/YanHH3D.cs3",
+        "name": "YanHH3D"
+    }
+]
