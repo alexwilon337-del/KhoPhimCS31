@@ -1,11 +1,18 @@
 package com.nguonc
 
+import android.util.Base64
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.utils.*
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 // Nguồn C (phim.nguonc.com) - dùng API JSON công khai, không cần đăng ký hay khóa API.
 class NguonCProvider : MainAPI() {
@@ -273,6 +280,76 @@ class NguonCProvider : MainAPI() {
 
     // ---------- Lấy link phát ----------
 
+    private fun hexToBytes(hex: String): ByteArray {
+        val len = hex.length
+        val data = ByteArray(len / 2)
+        for (i in 0 until len step 2) {
+            data[i / 2] = ((Character.digit(hex[i], 16) shl 4) + Character.digit(hex[i + 1], 16)).toByte()
+        }
+        return data
+    }
+
+    private fun decodeBase64(base64: String): ByteArray {
+        return try {
+            Base64.decode(base64, Base64.DEFAULT)
+        } catch (e: Throwable) {
+            java.util.Base64.getDecoder().decode(base64)
+        }
+    }
+
+    private suspend fun resolveEmbed(embedUrl: String): String? {
+        return try {
+            val host = embedUrl.substringBefore("/embed.php")
+            val postBody = JSONObject().apply {
+                put("action", "bootstrap")
+                put("referrer", "$SITE/")
+                put("frame_origins", JSONArray().put(SITE))
+                put("request_grant", true)
+                put("playlist_format", "hls")
+                put("pretty_url", true)
+                put("path_chunks", true)
+                put("bootstrap_format", "aesgcm-v1")
+            }.toString()
+
+            val mediaType = "application/json; charset=utf-8".toMediaTypeOrNull()
+            val requestBody = postBody.toRequestBody(mediaType)
+
+            val res = app.post(
+                embedUrl,
+                headers = mapOf(
+                    "Content-Type" to "application/json",
+                    "Origin" to host,
+                    "Referer" to embedUrl,
+                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                ),
+                requestBody = requestBody
+            ).text
+
+            val envelope = JSONObject(res)
+            if (envelope.optString("format") != "aesgcm-v1") return null
+            val ivHex = envelope.optString("iv")
+            val dataB64 = envelope.optString("data")
+            if (ivHex.isEmpty() || dataB64.isEmpty()) return null
+
+            val aad = "stream-bootstrap-v1\n$embedUrl".toByteArray(Charsets.UTF_8)
+            val key = MessageDigest.getInstance("SHA-256").digest(aad)
+            val iv = hexToBytes(ivHex)
+            val ciphertextWithTag = decodeBase64(dataB64)
+
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val keySpec = SecretKeySpec(key, "AES")
+            val gcmSpec = GCMParameterSpec(128, iv)
+            cipher.init(Cipher.DECRYPT_MODE, keySpec, gcmSpec)
+            cipher.updateAAD(aad)
+            val decryptedBytes = cipher.doFinal(ciphertextWithTag)
+            val decryptedJson = JSONObject(String(decryptedBytes, Charsets.UTF_8))
+
+            decryptedJson.optJSONObject("preissued")?.optString("playlist")?.takeIf { it.isNotBlank() }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -292,7 +369,7 @@ class NguonCProvider : MainAPI() {
             val m3u8 = obj.str("m3u8")
             val embed = obj.str("embed")
 
-            if (m3u8 != null) {
+            if (!m3u8.isNullOrBlank()) {
                 callback(
                     newExtractorLink(
                         source = name,
@@ -305,8 +382,22 @@ class NguonCProvider : MainAPI() {
                     }
                 )
                 found = true
-            } else if (embed != null) {
-                if (loadExtractor(embed, "$SITE/", subtitleCallback, callback)) {
+            } else if (!embed.isNullOrBlank()) {
+                val streamUrl = resolveEmbed(embed)
+                if (streamUrl != null) {
+                    callback(
+                        newExtractorLink(
+                            source = name,
+                            name = "$name • $serverName",
+                            url = streamUrl,
+                            type = ExtractorLinkType.M3U8
+                        ) {
+                            this.referer = embed
+                            this.quality = Qualities.Unknown.value
+                        }
+                    )
+                    found = true
+                } else if (loadExtractor(embed, "$SITE/", subtitleCallback, callback)) {
                     found = true
                 }
             }

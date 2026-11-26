@@ -1,5 +1,9 @@
 // Số phiên bản của plugin: mỗi lần sửa code phải tăng lên (2, 3, 4...) thì app mới báo cập nhật
-version = 1
+version = 2
+
+android {
+    namespace = "com.nguonc"
+}
 
 cloudstream {
     description = "Nguồn C (phim.nguonc.com): phim lẻ, phim bộ, hoạt hình, Vietsub và Thuyết minh"
