@@ -98,18 +98,18 @@ class NguonCProvider : MainAPI() {
     private suspend fun toSearchResponse(item: JSONObject): SearchResponse? {
         val slug = item.str("slug") ?: return null
         val title = item.str("name") ?: return null
-        val poster = fixUrlNull(item.str("thumb_url") ?: item.str("poster_url"))
+        val poster = fixUrlNull(item.str("poster_url") ?: item.str("thumb_url"))
         val total = item.optInt("total_episodes", 1)
 
         // Nhãn DUB / SUB + số tập hiện ngoài poster
         val langText = (item.str("language") ?: "").lowercase()
         val hasDub = dubWords.any { langText.contains(it) }
         val hasSub = subWords.any { langText.contains(it) } || !hasDub
-        val epCount = item.str("current_episode")
-            ?.let { Regex("\\d+").find(it)?.value?.toIntOrNull() }
+        val rawEp = item.str("current_episode") ?: ""
+        val epCount = Regex("\\d+").find(rawEp)?.value?.toIntOrNull()
+            ?: if (rawEp.contains("full", ignoreCase = true) || total <= 1) total else null
 
-        val type = if (total > 1) TvType.TvSeries else TvType.Movie
-        return newAnimeSearchResponse(title, "$SITE/phim/$slug", type) {
+        return newAnimeSearchResponse(title, "$SITE/phim/$slug", TvType.Anime) {
             this.posterUrl = poster
             addDubStatus(
                 hasDub,
@@ -227,30 +227,11 @@ class NguonCProvider : MainAPI() {
             }
         }
 
-        val isSeries = epNames.size > 1 || totalEpisodes > 1
         val fullUrl = "$SITE/phim/$slug"
-
-        if (!isSeries) {
-            // Phim lẻ: một nút xem, chọn server (Vietsub / Thuyết minh) ở màn hình chọn nguồn
-            return newMovieLoadResponse(title, fullUrl, TvType.Movie, allLinks.toString()) {
-                this.posterUrl = poster
-                this.backgroundPosterUrl = background
-                this.plot = plot
-                this.year = year
-                this.tags = tags
-                addActors(actors)
-            }
-        }
-
         val dubEpisodes = buildEpisodes(dubMap)
         val subEpisodes = buildEpisodes(subMap)
-        val type = if (tags.any { it.contains("hoạt hình", ignoreCase = true) }) {
-            TvType.Anime
-        } else {
-            TvType.TvSeries
-        }
 
-        return newAnimeLoadResponse(title, fullUrl, type) {
+        return newAnimeLoadResponse(title, fullUrl, TvType.Anime) {
             this.posterUrl = poster
             this.backgroundPosterUrl = background
             this.plot = plot
@@ -259,6 +240,17 @@ class NguonCProvider : MainAPI() {
             addActors(actors)
             if (dubEpisodes.isNotEmpty()) addEpisodes(DubStatus.Dubbed, dubEpisodes)
             if (subEpisodes.isNotEmpty()) addEpisodes(DubStatus.Subbed, subEpisodes)
+            if (dubEpisodes.isEmpty() && subEpisodes.isEmpty() && allLinks.length() > 0) {
+                addEpisodes(
+                    DubStatus.Subbed,
+                    listOf(
+                        newEpisode(allLinks.toString()) {
+                            this.name = "Full"
+                            this.episode = 1
+                        }
+                    )
+                )
+            }
         }
     }
 
@@ -270,7 +262,7 @@ class NguonCProvider : MainAPI() {
             list.add(
                 newEpisode(links.toString()) {
                     this.name = label
-                    this.episode = number
+                    this.episode = number ?: 1
                 }
             )
         }
