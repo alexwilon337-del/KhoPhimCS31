@@ -130,11 +130,16 @@ class YanHH3DProvider : MainAPI() {
                 val epUrl = fixUrlNull(epEl.attr("href")) ?: continue
                 val epOrderText = epEl.selectFirst(".ssli-order")?.text()?.trim()
                     ?: epEl.attr("title").trim()
-                val epNum = Regex("\\d+").find(epOrderText)?.value?.toIntOrNull() ?: continue
-                val epLabel = if (epOrderText.all { it.isDigit() }) "Tập $epOrderText" else epOrderText
                 val isSub = epUrl.contains("/sever2/", ignoreCase = true) || singleSubOnly
-
                 val target = if (isSub) subMap else dubMap
+                val epNum = Regex("\\d+").find(epOrderText)?.value?.toIntOrNull()
+                    ?: (target.size + 1)
+                val epLabel = if (epOrderText.isNotEmpty() && epOrderText.all { it.isDigit() }) {
+                    "Tập $epOrderText"
+                } else {
+                    epOrderText.ifEmpty { "Tập $epNum" }
+                }
+
                 if (!target.containsKey(epNum)) {
                     target[epNum] = newEpisode(epUrl) {
                         this.name = epLabel
