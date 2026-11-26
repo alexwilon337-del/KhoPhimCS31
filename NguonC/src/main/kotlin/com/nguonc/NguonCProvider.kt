@@ -37,14 +37,14 @@ class NguonCProvider : MainAPI() {
     // Các hàng ở trang chủ: "đường dẫn API" to "tên hàng"
     override val mainPage = mainPageOf(
         "phim-moi-cap-nhat" to "Phim mới cập nhật",
-        "danh-sach/phim-dang-chieu" to "Phim đang chiếu",
+        "phim-dang-chieu" to "Phim đang chiếu",
         "danh-sach/phim-le" to "Phim lẻ",
         "danh-sach/phim-bo" to "Phim bộ",
         "danh-sach/tv-shows" to "TV Shows",
         "the-loai/hoat-hinh" to "Hoạt hình",
         "quoc-gia/han-quoc" to "Phim Hàn Quốc",
         "quoc-gia/trung-quoc" to "Phim Trung Quốc",
-        "quoc-gia/au-my" to "Phim Âu Mỹ"
+        "quoc-gia/my" to "Phim Âu Mỹ"
     )
 
     private val apiHeaders = mapOf(
@@ -121,6 +121,16 @@ class NguonCProvider : MainAPI() {
         }
     }
 
+    private fun isOngoing(item: JSONObject): Boolean {
+        val total = item.optInt("total_episodes", 1)
+        if (total <= 1) return false
+        val cur = (item.str("current_episode") ?: "").lowercase()
+        if (cur.contains("hoàn tất") || cur.contains("hoan tat") || cur.contains("full")) return false
+        val epNum = Regex("\\d+").find(cur)?.value?.toIntOrNull()
+        if (epNum != null && epNum >= total) return false
+        return true
+    }
+
     private suspend fun parseItems(json: JSONObject): List<SearchResponse> {
         val arr = json.optJSONArray("items")
             ?: json.optJSONObject("data")?.optJSONArray("items")
@@ -137,7 +147,35 @@ class NguonCProvider : MainAPI() {
     // ---------- Trang chủ ----------
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val json = apiGet("/api/films/${request.data}?page=$page")
+        val reqData = request.data
+        if (reqData == "phim-dang-chieu" || reqData == "danh-sach/phim-dang-chieu") {
+            val results = ArrayList<SearchResponse>()
+            val startPage = (page - 1) * 2 + 1
+            var hasMore = false
+            for (p in startPage..(startPage + 1)) {
+                val json = apiGet("/api/films/phim-moi-cap-nhat?page=$p") ?: continue
+                val arr = json.optJSONArray("items")
+                    ?: json.optJSONObject("data")?.optJSONArray("items")
+                    ?: continue
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (isOngoing(obj)) {
+                        toSearchResponse(obj)?.let { results.add(it) }
+                    }
+                }
+                val paginate = json.optJSONObject("paginate")
+                if (paginate != null) {
+                    hasMore = paginate.optInt("current_page", p) < paginate.optInt("total_page", p)
+                }
+            }
+            return newHomePageResponse(request.name, results, hasNext = hasMore && results.isNotEmpty())
+        }
+
+        val mappedPath = when (reqData) {
+            "quoc-gia/au-my" -> "quoc-gia/my"
+            else -> reqData
+        }
+        val json = apiGet("/api/films/$mappedPath?page=$page")
         val items = if (json != null) parseItems(json) else emptyList()
         val paginate = json?.optJSONObject("paginate")
         val hasNext = if (paginate != null) {
