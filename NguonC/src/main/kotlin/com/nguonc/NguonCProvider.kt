@@ -3,6 +3,7 @@ package com.nguonc
 import android.util.Base64
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -303,17 +304,17 @@ class NguonCProvider : MainAPI() {
                 put("bootstrap_format", "aesgcm-v1")
             }.toString()
 
-            val mediaType = "application/json; charset=utf-8".toMediaTypeOrNull()
+            val mediaType = "application/json".toMediaTypeOrNull()
             val requestBody = postBody.toRequestBody(mediaType)
 
             val res = app.post(
                 embedUrl,
                 headers = mapOf(
-                    "Content-Type" to "application/json",
+                    "Accept" to "application/json, */*",
                     "Origin" to host,
-                    "Referer" to embedUrl,
-                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                 ),
+                referer = embedUrl,
                 requestBody = requestBody
             ).text
 
@@ -375,7 +376,17 @@ class NguonCProvider : MainAPI() {
                 )
                 found = true
             } else if (!embed.isNullOrBlank()) {
-                val streamUrl = resolveEmbed(embed)
+                val streamUrl = resolveEmbed(embed) ?: try {
+                    val resolver = WebViewResolver(
+                        interceptUrl = Regex("""streamc\.xyz/eyJ|\.m3u8"""),
+                        useOkhttp = false,
+                        timeout = 15_000L
+                    )
+                    val intercepted = app.get(embed, referer = "$SITE/", interceptor = resolver).url
+                    intercepted.takeIf { it != embed && (it.contains("/eyJ") || it.contains(".m3u8")) }
+                } catch (_: Exception) {
+                    null
+                }
                 if (streamUrl != null) {
                     callback(
                         newExtractorLink(
