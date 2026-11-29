@@ -2,12 +2,26 @@ package com.yanhh3d
 
 import android.util.Base64
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
+import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 class YanHH3DProvider : MainAPI() {
+
+    companion object {
+        private const val CHROME_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }
 
     override var mainUrl = "https://yanhh3d.now"
     override var name = "YanHH3D"
@@ -36,8 +50,7 @@ class YanHH3DProvider : MainAPI() {
     }
 
     private val headers get() = mapOf(
-        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "User-Agent" to CHROME_UA,
         "Referer" to "$mainUrl/"
     )
 
@@ -173,13 +186,32 @@ class YanHH3DProvider : MainAPI() {
         }
     }
 
-    private fun decodeBase64(b64: String): String {
-        val bytes = try {
+    private fun decodeBase64Bytes(b64: String): ByteArray {
+        return try {
             Base64.decode(b64, Base64.DEFAULT)
         } catch (_: Throwable) {
             java.util.Base64.getDecoder().decode(b64)
         }
-        return String(bytes, Charsets.UTF_8)
+    }
+
+    private fun decodeBase64(b64: String): String =
+        String(decodeBase64Bytes(b64), Charsets.UTF_8)
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val len = hex.length
+        val data = ByteArray(len / 2)
+        for (i in 0 until len step 2) {
+            data[i / 2] =
+                ((Character.digit(hex[i], 16) shl 4) + Character.digit(hex[i + 1], 16)).toByte()
+        }
+        return data
+    }
+
+    private fun cleanStreamUrl(raw: String): String {
+        return raw.trim()
+            .replace("\\/", "/")
+            .replace("\\u0026", "&")
+            .replace("&amp;", "&")
     }
 
     private fun qualityFromLabel(label: String): Int {
@@ -193,6 +225,139 @@ class YanHH3DProvider : MainAPI() {
         }
     }
 
+    private suspend fun resolveStreamcEmbed(embedUrl: String): String? {
+        val decrypted = try {
+            val host = embedUrl.substringBefore("/embed.php")
+            val postBody = JSONObject().apply {
+                put("action", "bootstrap")
+                put("referrer", "$mainUrl/")
+                put("frame_origins", JSONArray().put(mainUrl))
+                put("request_grant", true)
+                put("playlist_format", "hls")
+                put("pretty_url", true)
+                put("path_chunks", true)
+                put("bootstrap_format", "aesgcm-v1")
+            }.toString().toRequestBody("application/json".toMediaTypeOrNull())
+
+            val res = app.post(
+                embedUrl,
+                headers = mapOf(
+                    "Accept" to "application/json, */*",
+                    "Origin" to host,
+                    "User-Agent" to CHROME_UA
+                ),
+                referer = embedUrl,
+                requestBody = postBody,
+                timeout = 10L
+            ).text
+
+            val envelope = JSONObject(res)
+            if (envelope.optString("format") == "aesgcm-v1") {
+                val ivHex = envelope.optString("iv")
+                val dataB64 = envelope.optString("data")
+                if (ivHex.isNotEmpty() && dataB64.isNotEmpty()) {
+                    val aad = "stream-bootstrap-v1\n$embedUrl".toByteArray(Charsets.UTF_8)
+                    val key = MessageDigest.getInstance("SHA-256").digest(aad)
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(
+                        Cipher.DECRYPT_MODE,
+                        SecretKeySpec(key, "AES"),
+                        GCMParameterSpec(128, hexToBytes(ivHex))
+                    )
+                    cipher.updateAAD(aad)
+                    val decryptedJson = JSONObject(
+                        String(cipher.doFinal(decodeBase64Bytes(dataB64)), Charsets.UTF_8)
+                    )
+                    decryptedJson.optJSONObject("preissued")
+                        ?.optString("playlist")
+                        ?.takeIf { it.isNotBlank() }
+                } else null
+            } else null
+        } catch (_: Exception) {
+            null
+        }
+        if (decrypted != null) return decrypted
+
+        return try {
+            val resolver = WebViewResolver(
+                interceptUrl = Regex("""streamc\.xyz/eyJ|\.m3u8"""),
+                useOkhttp = false,
+                timeout = 15_000L
+            )
+            val intercepted = app.get(embedUrl, referer = "$mainUrl/", interceptor = resolver).url
+            intercepted.takeIf { it != embedUrl && (it.contains("/eyJ") || it.contains(".m3u8")) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractStreamUrlFromHtml(srcUrl: String, html: String): String? {
+        Regex("""data-stream-url=["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
+            ?.let { raw ->
+                val url = cleanStreamUrl(raw)
+                if (url.startsWith("http")) return url
+            }
+
+        Regex("""data-obf=["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
+            ?.let { b64 ->
+                try {
+                    val json = JSONObject(decodeBase64(b64))
+                    val raw = json.optString("pU").ifBlank { json.optString("sU") }
+                    val url = cleanStreamUrl(raw)
+                    if (url.startsWith("http")) return url
+                } catch (_: Exception) {
+                }
+            }
+
+        Regex("""\bvar\s+cccc\s*=\s*["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
+            ?.let { raw ->
+                val url = cleanStreamUrl(raw)
+                if (url.startsWith("http")) return url
+            }
+
+        Regex("""\bm3u8Url\s*=\s*`([^`]+)`""").find(html)?.groupValues?.getOrNull(1)
+            ?.let { template ->
+                val storage = Regex("""[?&]storage=([^&]+)""").find(srcUrl)?.groupValues?.getOrNull(1)
+                    ?: Regex("""urlParams\.get\(['"]storage['"]\)\s*\|\|\s*['"]([^'"]+)['"]""")
+                        .find(html)?.groupValues?.getOrNull(1)
+                    ?: "drive"
+                val url = cleanStreamUrl(template.replace("\$" + "{storage}", storage))
+                if (url.startsWith("http")) return url
+            }
+
+        Regex("""sources\s*:\s*\[\s*\{\s*["']?file["']?\s*:\s*["'](https?://[^"']+)["']""")
+            .find(html)?.groupValues?.getOrNull(1)?.let { raw ->
+                return cleanStreamUrl(raw)
+            }
+
+        Regex("""["'](https?://[^"'\s]+\.(?:m3u8|mp4)(?:\?[^"'\s]*)?)["']""")
+            .find(html)?.groupValues?.getOrNull(1)?.let { raw ->
+                return cleanStreamUrl(raw)
+            }
+
+        return null
+    }
+
+    private suspend fun emitStreamLink(
+        callback: (ExtractorLink) -> Unit,
+        label: String,
+        streamUrl: String,
+        referer: String,
+        quality: Int
+    ) {
+        val isMp4 = streamUrl.contains(".mp4", ignoreCase = true) &&
+            !streamUrl.contains(".m3u8", ignoreCase = true)
+        val type = if (isMp4) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+        val effectiveReferer = if (streamUrl.contains("fbcdn.net", ignoreCase = true)) "" else referer
+        callback(
+            newExtractorLink(name, "$name • $label", streamUrl, type) {
+                this.referer = effectiveReferer
+                this.quality = quality
+                this.headers = mapOf("User-Agent" to CHROME_UA)
+            }
+        )
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -202,48 +367,35 @@ class YanHH3DProvider : MainAPI() {
         ensureDomain()
         val doc = app.get(data, headers = headers).document
         val servers = doc.select("#list_sv a[data-src]")
-        var found = false
-
-        for (sv in servers) {
+        val results = servers.amap { sv ->
             val label = sv.text().trim().ifBlank { "Server" }
-            val srcUrl = fixUrlNull(sv.attr("data-src")) ?: continue
+            val srcUrl = fixUrlNull(sv.attr("data-src")) ?: return@amap false
             val quality = qualityFromLabel(label)
 
             try {
-                val resText = app.get(srcUrl, referer = "$mainUrl/", headers = headers).text
+                if (srcUrl.contains("streamc.xyz", ignoreCase = true)) {
+                    val streamUrl = resolveStreamcEmbed(srcUrl) ?: return@amap false
+                    emitStreamLink(callback, label, streamUrl, srcUrl, quality)
+                    return@amap true
+                }
+
+                val resText = app.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 10L).text
                 if (resText.trimStart().startsWith("#EXTM3U")) {
-                    callback(
-                        newExtractorLink(name, "$name • $label", srcUrl, ExtractorLinkType.M3U8) {
-                            this.referer = "$mainUrl/"
-                            this.quality = quality
-                        }
-                    )
-                    found = true
-                    continue
+                    emitStreamLink(callback, label, srcUrl, "$mainUrl/", quality)
+                    return@amap true
                 }
 
-                val obf = Regex("""data-obf=["']([^"']+)["']""").find(resText)?.groupValues?.getOrNull(1)
-                if (obf != null) {
-                    val json = JSONObject(decodeBase64(obf))
-                    val plainUrl = json.optString("pU").trim()
-                    if (plainUrl.isNotEmpty()) {
-                        callback(
-                            newExtractorLink(name, "$name • $label", plainUrl, ExtractorLinkType.M3U8) {
-                                this.referer = srcUrl
-                                this.quality = quality
-                            }
-                        )
-                        found = true
-                        continue
-                    }
+                val extracted = extractStreamUrlFromHtml(srcUrl, resText)
+                if (extracted != null) {
+                    emitStreamLink(callback, label, extracted, srcUrl, quality)
+                    return@amap true
                 }
 
-                if (loadExtractor(srcUrl, data, subtitleCallback, callback)) {
-                    found = true
-                }
+                loadExtractor(srcUrl, data, subtitleCallback, callback)
             } catch (_: Exception) {
+                false
             }
         }
-        return found
+        return results.any { it }
     }
 }
