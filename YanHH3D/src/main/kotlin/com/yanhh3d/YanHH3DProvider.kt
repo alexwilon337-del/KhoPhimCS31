@@ -225,6 +225,42 @@ class YanHH3DProvider : MainAPI() {
         }
     }
 
+    private fun classifyServer(
+        rawLabel: String,
+        srcUrl: String,
+        streamUrl: String
+    ): Pair<String, Int> {
+        val cleanName = rawLabel.removeSuffix("-").trim()
+        val isFb = streamUrl.contains("fbcdn.net", ignoreCase = true) ||
+            srcUrl.contains("play-fb", ignoreCase = true)
+        val isTikTok = rawLabel.endsWith("-") ||
+            streamUrl.contains("tiktokcdn.com", ignoreCase = true)
+        val isStreamc = srcUrl.contains("streamc.xyz", ignoreCase = true)
+
+        return when {
+            isFb -> {
+                val tag = if (cleanName.isNotBlank()) cleanName else "HD"
+                Pair("$tag [FB CDN - Siêu Mượt]", Qualities.P1080.value)
+            }
+            isTikTok -> {
+                val baseQuality = qualityFromLabel(cleanName)
+                Pair("$cleanName [TikTok CDN - Nhanh]", baseQuality)
+            }
+            isStreamc -> {
+                val baseQuality = qualityFromLabel(cleanName)
+                Pair("$cleanName [StreamC]", baseQuality)
+            }
+            else -> {
+                val downgradedQuality = when {
+                    cleanName.contains("4k", true) || cleanName.contains("2160") -> Qualities.P480.value
+                    cleanName.contains("1080") -> Qualities.P360.value
+                    else -> Qualities.Unknown.value
+                }
+                Pair("$cleanName [Dự Phòng - Chậm/Lag]", downgradedQuality)
+            }
+        }
+    }
+
     private suspend fun resolveStreamcEmbed(embedUrl: String): String? {
         val decrypted = try {
             val host = embedUrl.substringBefore("/embed.php")
@@ -348,12 +384,17 @@ class YanHH3DProvider : MainAPI() {
         val isMp4 = streamUrl.contains(".mp4", ignoreCase = true) &&
             !streamUrl.contains(".m3u8", ignoreCase = true)
         val type = if (isMp4) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
-        val effectiveReferer = if (streamUrl.contains("fbcdn.net", ignoreCase = true)) "" else referer
+        val isFb = streamUrl.contains("fbcdn.net", ignoreCase = true)
+        val effectiveReferer = if (isFb) "" else referer
+        val reqHeaders = mutableMapOf("User-Agent" to CHROME_UA)
+        if (effectiveReferer.isNotBlank()) {
+            reqHeaders["Referer"] = effectiveReferer
+        }
         callback(
             newExtractorLink(name, "$name • $label", streamUrl, type) {
                 this.referer = effectiveReferer
                 this.quality = quality
-                this.headers = mapOf("User-Agent" to CHROME_UA)
+                this.headers = reqHeaders
             }
         )
     }
@@ -368,25 +409,27 @@ class YanHH3DProvider : MainAPI() {
         val doc = app.get(data, headers = headers).document
         val servers = doc.select("#list_sv a[data-src]")
         val results = servers.amap { sv ->
-            val label = sv.text().trim().ifBlank { "Server" }
+            val rawLabel = sv.text().trim().ifBlank { "Server" }
             val srcUrl = fixUrlNull(sv.attr("data-src")) ?: return@amap false
-            val quality = qualityFromLabel(label)
 
             try {
                 if (srcUrl.contains("streamc.xyz", ignoreCase = true)) {
                     val streamUrl = resolveStreamcEmbed(srcUrl) ?: return@amap false
+                    val (label, quality) = classifyServer(rawLabel, srcUrl, streamUrl)
                     emitStreamLink(callback, label, streamUrl, srcUrl, quality)
                     return@amap true
                 }
 
                 val resText = app.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 10L).text
                 if (resText.trimStart().startsWith("#EXTM3U")) {
+                    val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
                     emitStreamLink(callback, label, srcUrl, "$mainUrl/", quality)
                     return@amap true
                 }
 
                 val extracted = extractStreamUrlFromHtml(srcUrl, resText)
                 if (extracted != null) {
+                    val (label, quality) = classifyServer(rawLabel, srcUrl, extracted)
                     emitStreamLink(callback, label, extracted, srcUrl, quality)
                     return@amap true
                 }
