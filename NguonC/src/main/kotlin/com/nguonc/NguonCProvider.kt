@@ -2,8 +2,9 @@ package com.nguonc
 
 import android.util.Base64
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
+import com.lagradost.cloudstream3.LoadResponse.Companion.addAniListId
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
+import com.lagradost.cloudstream3.LoadResponse.Companion.addMalId
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -95,81 +96,290 @@ class NguonCProvider : MainAPI() {
         }
     }
 
-    private suspend fun getActors(movie: JSONObject, fallbackCasts: List<String>): List<ActorData> {
+    private data class ResolvedMeta(
+        val actors: List<ActorData>,
+        val tmdbId: Int = 0,
+        val tmdbType: String? = null,
+        val imdbId: String? = null,
+        val malId: Int? = null,
+        val aniListId: Int? = null,
+        val engName: String? = null,
+        val japName: String? = null,
+        val duration: Int? = null,
+        val hasAnimationGenre: Boolean = false
+    )
+
+    private fun parseSeasonFromTitle(vararg names: String?): Int? {
+        val patterns = listOf(
+            Regex("""(?:phần|phan|mùa|mua|season|series)\s*(\d+)""", RegexOption.IGNORE_CASE),
+            Regex("""(?:^|\s)S0?(\d{1,2})(?:\s|$)""")
+        )
+        for (raw in names) {
+            if (raw.isNullOrBlank()) continue
+            for (p in patterns) {
+                val n = p.find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                if (n != null && n in 1..50) return n
+            }
+        }
+        return null
+    }
+
+    private fun isMostlyAsciiLatin(text: String): Boolean {
+        val letters = text.filter { it.isLetter() }
+        return letters.isNotEmpty() && letters.all { it.code < 0x0180 }
+    }
+
+    private suspend fun findTmdbByImdb(imdbId: String): Pair<Int, String>? {
+        val findJson = tmdbGet("/find/$imdbId", mapOf("external_source" to "imdb_id")) ?: return null
+        val movies = findJson.optJSONArray("movie_results")
+        if (movies != null && movies.length() > 0) {
+            val id = movies.getJSONObject(0).optInt("id", 0)
+            if (id > 0) return id to "movie"
+        }
+        val tvs = findJson.optJSONArray("tv_results")
+        if (tvs != null && tvs.length() > 0) {
+            val id = tvs.getJSONObject(0).optInt("id", 0)
+            if (id > 0) return id to "tv"
+        }
+        return null
+    }
+
+    private suspend fun searchTmdbMulti(query: String, year: Int?, typeHint: String?): Pair<Int, String>? {
+        val searchJson = tmdbGet("/search/multi", mapOf("query" to query)) ?: return null
+        val results = searchJson.optJSONArray("results") ?: return null
+        var firstMatch: Pair<Int, String>? = null
+        val yearStr = year?.toString()
+        for (i in 0 until results.length()) {
+            val item = results.optJSONObject(i) ?: continue
+            val mediaType = item.optString("media_type")
+            if (mediaType != "movie" && mediaType != "tv") continue
+            val id = item.optInt("id", 0)
+            if (id <= 0) continue
+            if (firstMatch == null) firstMatch = id to mediaType
+
+            val itemYear = (item.optString("release_date").ifBlank { item.optString("first_air_date") })
+                .take(4)
+            val yearOk = yearStr == null || itemYear == yearStr
+            val typeOk = typeHint == null || mediaType == typeHint
+            if (yearOk && typeOk) return id to mediaType
+        }
+        return firstMatch
+    }
+
+    private fun parseCastList(castArr: JSONArray?): List<ActorData> {
+        if (castArr == null || castArr.length() == 0) return emptyList()
+        val list = ArrayList<ActorData>()
+        val count = minOf(castArr.length(), 30)
+        for (i in 0 until count) {
+            val c = castArr.optJSONObject(i) ?: continue
+            val name = c.optString("name").trim()
+            if (name.isEmpty()) continue
+            val character = c.optString("character").trim().ifBlank { null }
+            val profilePath = c.optString("profile_path").trim().ifBlank { null }
+            val image = profilePath?.let { "https://image.tmdb.org/t/p/w500$it" }
+            list.add(ActorData(Actor(name, image), roleString = character))
+        }
+        return list
+    }
+
+    private suspend fun armByTmdb(tmdbId: Int, seasonHint: Int?): Pair<Int?, Int?>? {
+        return try {
+            val text = app.get(
+                "https://arm.haglund.dev/api/v2/themoviedb?id=$tmdbId",
+                timeout = 5L
+            ).text.trim()
+            if (!text.startsWith("[")) return null
+            val arr = JSONArray(text)
+            if (arr.length() == 0) return null
+
+            var picked: JSONObject? = null
+            if (seasonHint != null && seasonHint > 0) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (obj.optInt("themoviedb-season", -1) == seasonHint) {
+                        picked = obj
+                        break
+                    }
+                }
+            }
+            if (picked == null && (seasonHint == null || seasonHint <= 1)) {
+                picked = arr.optJSONObject(0)
+            }
+            picked ?: return null
+            val mal = if (picked.isNull("myanimelist")) null else picked.optInt("myanimelist", 0).takeIf { it > 0 }
+            val ani = if (picked.isNull("anilist")) null else picked.optInt("anilist", 0).takeIf { it > 0 }
+            if (mal != null || ani != null) mal to ani else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun aniListByTitle(title: String): Triple<Int?, Int?, String?>? {
+        return try {
+            val payload = JSONObject().apply {
+                put("query", "query(\$search:String){Media(search:\$search,type:ANIME){id idMal title{romaji english}}}")
+                put("variables", JSONObject().put("search", title))
+            }.toString().toRequestBody("application/json".toMediaTypeOrNull())
+            val text = app.post(
+                "https://graphql.anilist.co",
+                headers = mapOf("Accept" to "application/json", "Content-Type" to "application/json"),
+                requestBody = payload,
+                timeout = 5L
+            ).text
+            val media = JSONObject(text).optJSONObject("data")?.optJSONObject("Media") ?: return null
+            val ani = if (media.isNull("id")) null else media.optInt("id", 0).takeIf { it > 0 }
+            val mal = if (media.isNull("idMal")) null else media.optInt("idMal", 0).takeIf { it > 0 }
+            val tObj = media.optJSONObject("title")
+            val romajiOrEng = tObj?.optString("english")?.ifBlank { null }
+                ?: tObj?.optString("romaji")?.ifBlank { null }
+            Triple(mal, ani, romajiOrEng)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun resolveMeta(
+        movie: JSONObject,
+        fallbackCasts: List<String>,
+        year: Int?,
+        isAnimeHint: Boolean,
+        isSingleMovie: Boolean,
+        seasonHint: Int?
+    ): ResolvedMeta {
+        val fallbackActors = fallbackCasts.map { ActorData(Actor(it, null), roleString = null) }
+        val origName = movie.str("original_name")
+        val title = movie.str("name")
+
+        var actors = fallbackActors
+        var tmdbId = 0
+        var tmdbType: String? = null
+        var imdbId = movie.optJSONObject("imdb")?.optString("id")?.trim()?.ifBlank { null }
+        var malId: Int? = null
+        var aniListId: Int? = null
+        var tmdbOrigName: String? = null
+        var aniEngName: String? = null
+        var duration: Int? = null
+        var hasAnimationGenre = false
+
         try {
             val tmdbObj = movie.optJSONObject("tmdb")
-            var tmdbId = tmdbObj?.optInt("id", 0) ?: 0
-            var tmdbType = tmdbObj?.optString("type")?.lowercase()?.ifBlank { null }
+            tmdbId = tmdbObj?.optInt("id", 0) ?: 0
+            tmdbType = tmdbObj?.optString("type")?.lowercase()?.ifBlank { null }
 
-            // 1. Thử tìm bằng IMDb nếu chưa có tmdbId
+            if (tmdbId <= 0 && !imdbId.isNullOrBlank()) {
+                findTmdbByImdb(imdbId)?.let { (id, type) ->
+                    tmdbId = id
+                    tmdbType = type
+                }
+            }
+
             if (tmdbId <= 0) {
-                val imdbId = movie.optJSONObject("imdb")?.optString("id")?.trim()?.ifBlank { null }
-                if (!imdbId.isNullOrBlank()) {
-                    val findJson = tmdbGet("/find/$imdbId", mapOf("external_source" to "imdb_id"))
-                    if (findJson != null) {
-                        val movies = findJson.optJSONArray("movie_results")
-                        val tvs = findJson.optJSONArray("tv_results")
-                        if (movies != null && movies.length() > 0) {
-                            tmdbId = movies.getJSONObject(0).optInt("id", 0)
-                            tmdbType = "movie"
-                        } else if (tvs != null && tvs.length() > 0) {
-                            tmdbId = tvs.getJSONObject(0).optInt("id", 0)
-                            tmdbType = "tv"
-                        }
+                val query = origName ?: title
+                if (!query.isNullOrBlank()) {
+                    val hint = if (isSingleMovie) "movie" else null
+                    searchTmdbMulti(query, year, hint)?.let { (id, type) ->
+                        tmdbId = id
+                        tmdbType = type
                     }
                 }
             }
 
-            // 2. Thử tìm kiếm TMDB bằng tên phim (tên gốc hoặc tên tiếng Việt)
-            if (tmdbId <= 0) {
-                val query = movie.str("original_name") ?: movie.str("name")
-                if (!query.isNullOrBlank()) {
-                    val searchJson = tmdbGet("/search/multi", mapOf("query" to query))
-                    val results = searchJson?.optJSONArray("results")
-                    if (results != null && results.length() > 0) {
-                        for (i in 0 until results.length()) {
-                            val item = results.optJSONObject(i) ?: continue
-                            val mediaType = item.optString("media_type")
-                            if (mediaType == "movie" || mediaType == "tv") {
-                                tmdbId = item.optInt("id", 0)
-                                tmdbType = mediaType
+            if (tmdbId > 0) {
+                val type = tmdbType ?: if (isSingleMovie) "movie" else "tv"
+                tmdbType = type
+                val detailJson = tmdbGet(
+                    "/$type/$tmdbId",
+                    mapOf("language" to "vi-VN", "append_to_response" to "credits,external_ids")
+                )
+                if (detailJson != null) {
+                    if (imdbId.isNullOrBlank()) {
+                        imdbId = detailJson.optJSONObject("external_ids")
+                            ?.optString("imdb_id")?.trim()?.ifBlank { null }
+                    }
+                    duration = detailJson.optInt("runtime", 0).takeIf { it > 0 }
+                        ?: detailJson.optJSONArray("episode_run_time")
+                            ?.optInt(0, 0)?.takeIf { it > 0 }
+                    val genres = detailJson.optJSONArray("genres")
+                    if (genres != null) {
+                        for (i in 0 until genres.length()) {
+                            if (genres.optJSONObject(i)?.optInt("id", 0) == 16) {
+                                hasAnimationGenre = true
                                 break
                             }
                         }
                     }
+                    tmdbOrigName = detailJson.str("original_name") ?: detailJson.str("original_title")
+
+                    var castList = parseCastList(
+                        detailJson.optJSONObject("credits")?.optJSONArray("cast")
+                    )
+                    if (castList.isEmpty()) {
+                        castList = parseCastList(
+                            tmdbGet("/$type/$tmdbId/credits")?.optJSONArray("cast")
+                        )
+                    }
+                    if (castList.isNotEmpty()) actors = castList
                 }
             }
 
-            // 3. Nếu tìm được tmdbId, lấy credits
-            if (tmdbId > 0) {
-                val type = tmdbType ?: if (movie.optInt("total_episodes", 1) > 1) "tv" else "movie"
-                var creditsJson = tmdbGet("/$type/$tmdbId/credits", mapOf("language" to "vi-VN"))
-                var castArr = creditsJson?.optJSONArray("cast")
-                if (castArr == null || castArr.length() == 0) {
-                    creditsJson = tmdbGet("/$type/$tmdbId/credits")
-                    castArr = creditsJson?.optJSONArray("cast")
-                }
-                if (castArr != null && castArr.length() > 0) {
-                    val list = ArrayList<ActorData>()
-                    val count = minOf(castArr.length(), 30)
-                    for (i in 0 until count) {
-                        val c = castArr.optJSONObject(i) ?: continue
-                        val name = c.optString("name").trim()
-                        if (name.isEmpty()) continue
-                        val character = c.optString("character").trim().ifBlank { null }
-                        val profilePath = c.optString("profile_path").trim().ifBlank { null }
-                        val image = profilePath?.let { "https://image.tmdb.org/t/p/w500$it" }
-                        list.add(ActorData(Actor(name, image), roleString = character))
+            if ((isAnimeHint || hasAnimationGenre) && !isSingleMovie) {
+                if (tmdbId > 0) {
+                    armByTmdb(tmdbId, seasonHint)?.let { (mal, ani) ->
+                        malId = mal
+                        aniListId = ani
                     }
-                    if (list.isNotEmpty()) {
-                        return list
+                }
+                if (malId == null) {
+                    val animeQuery = (origName ?: tmdbOrigName)
+                        ?.replace(Regex("""\s*\([^)]*\)\s*$"""), "")
+                        ?.trim()
+                    if (!animeQuery.isNullOrBlank()) {
+                        aniListByTitle(animeQuery)?.let { (mal, ani, romajiOrEng) ->
+                            if (mal != null) malId = mal
+                            if (aniListId == null) aniListId = ani
+                            if (!romajiOrEng.isNullOrBlank()) aniEngName = romajiOrEng
+                        }
                     }
                 }
             }
         } catch (_: Exception) {
         }
 
-        return fallbackCasts.map { ActorData(Actor(it, null), roleString = null) }
+        val engName = listOfNotNull(origName, aniEngName, tmdbOrigName)
+            .firstOrNull { isMostlyAsciiLatin(it) }
+        val japName = listOfNotNull(tmdbOrigName, origName)
+            .firstOrNull { !isMostlyAsciiLatin(it) } ?: origName
+
+        return ResolvedMeta(
+            actors = actors,
+            tmdbId = tmdbId,
+            tmdbType = tmdbType,
+            imdbId = imdbId,
+            malId = malId,
+            aniListId = aniListId,
+            engName = engName,
+            japName = japName,
+            duration = duration,
+            hasAnimationGenre = hasAnimationGenre
+        )
+    }
+
+    private fun LoadResponse.applyMetadataIds(meta: ResolvedMeta) {
+        if (!meta.imdbId.isNullOrBlank()) {
+            addImdbId(meta.imdbId)
+        }
+        if (meta.tmdbId > 0) {
+            val prefix = LoadResponse.simklIdPrefix
+            LoadResponse.addIdToString(
+                this.syncData[prefix],
+                SimklSyncServices.Tmdb,
+                meta.tmdbId.toString()
+            )?.let { this.syncData[prefix] = it }
+        }
+        if (this is AnimeLoadResponse) {
+            if (meta.malId != null && meta.malId > 0) addMalId(meta.malId)
+            if (meta.aniListId != null && meta.aniListId > 0) addAniListId(meta.aniListId)
+        }
     }
 
     private fun kindOf(text: String): String {
@@ -305,11 +515,12 @@ class NguonCProvider : MainAPI() {
             ?.split(",")
             ?.map { it.trim() }
             ?.filter { it.isNotEmpty() } ?: emptyList()
-        val actorList = getActors(movie, rawActors)
 
-        // Năm + thể loại
-        var year: Int? = null
+        // Năm + thể loại + định dạng + quốc gia
+        var year: Int? = movie.str("year")?.toIntOrNull()
+        var formatName = ""
         val tags = ArrayList<String>()
+        val countries = ArrayList<String>()
         val category = movie.optJSONObject("category")
         if (category != null) {
             val keys = category.keys()
@@ -319,10 +530,11 @@ class NguonCProvider : MainAPI() {
                 val list = group.optJSONArray("list") ?: continue
                 for (i in 0 until list.length()) {
                     val itemName = list.optJSONObject(i)?.str("name") ?: continue
-                    if (groupName.contains("Năm", ignoreCase = true)) {
-                        year = itemName.toIntOrNull()
-                    } else if (groupName.contains("Thể loại", ignoreCase = true)) {
-                        tags.add(itemName)
+                    when {
+                        groupName.contains("Năm", ignoreCase = true) -> year = itemName.toIntOrNull() ?: year
+                        groupName.contains("Thể loại", ignoreCase = true) -> tags.add(itemName)
+                        groupName.contains("Định dạng", ignoreCase = true) -> formatName = itemName
+                        groupName.contains("Quốc gia", ignoreCase = true) -> countries.add(itemName)
                     }
                 }
             }
@@ -337,7 +549,6 @@ class NguonCProvider : MainAPI() {
         val dubMap = LinkedHashMap<String, JSONArray>()
         val subMap = LinkedHashMap<String, JSONArray>()
         val allLinks = JSONArray()
-        val epNames = LinkedHashSet<String>()
         val servers = movie.optJSONArray("episodes") ?: json.optJSONArray("episodes")
         if (servers != null) {
             for (s in 0 until servers.length()) {
@@ -356,30 +567,76 @@ class NguonCProvider : MainAPI() {
                     link.put("embed", ep.str("embed") ?: ep.str("link_embed") ?: "")
                     target.getOrPut(epName) { JSONArray() }.put(link)
                     allLinks.put(link)
-                    epNames.add(epName)
                 }
             }
         }
 
-        val fullUrl = "$SITE/phim/$slug"
-        val dubEpisodes = buildEpisodes(dubMap)
-        val subEpisodes = buildEpisodes(subMap)
+        val tmdbObj = movie.optJSONObject("tmdb")
+        val tmdbRawType = tmdbObj?.optString("type")?.lowercase()?.ifBlank { null }
+        val tmdbSeason = tmdbObj?.optInt("season", 0) ?: 0
+        val isMovieFormat = formatName.contains("Phim lẻ", ignoreCase = true) ||
+            (tmdbRawType == "movie" && !formatName.contains("Phim bộ", ignoreCase = true))
+        val isSingleMovie = isMovieFormat && totalEpisodes <= 1 && dubMap.size <= 1 && subMap.size <= 1
 
-        return newAnimeLoadResponse(title, fullUrl, TvType.Anime) {
+        val isAnimeHint = formatName.contains("Hoạt hình", ignoreCase = true) ||
+            formatName.contains("Anime", ignoreCase = true) ||
+            tags.any { it.contains("Hoạt hình", ignoreCase = true) || it.contains("Anime", ignoreCase = true) }
+        val isAsianCountry = countries.any { c ->
+            listOf("Hàn", "Trung", "Nhật", "Thái", "Đài", "Hồng Kông", "Việt")
+                .any { c.contains(it, ignoreCase = true) }
+        }
+
+        val seasonHint = if (isSingleMovie) null else (
+            tmdbSeason.takeIf { it > 0 } ?: parseSeasonFromTitle(title, movie.str("original_name"))
+        )
+        val episodeSeason = if (isSingleMovie) null else (seasonHint ?: 1)
+
+        val meta = resolveMeta(
+            movie = movie,
+            fallbackCasts = rawActors,
+            year = year,
+            isAnimeHint = isAnimeHint,
+            isSingleMovie = isSingleMovie,
+            seasonHint = seasonHint
+        )
+
+        val isAnime = isAnimeHint || (!isSingleMovie && meta.hasAnimationGenre)
+        val fullUrl = "$SITE/phim/$slug"
+
+        if (isSingleMovie) {
+            val movieType = if (isAnime || meta.hasAnimationGenre) TvType.AnimeMovie else TvType.Movie
+            val dataPayload = if (allLinks.length() > 0) allLinks.toString() else ""
+            return newMovieLoadResponse(title, fullUrl, movieType, dataPayload) {
+                this.posterUrl = poster
+                this.backgroundPosterUrl = background
+                this.plot = plot
+                this.year = year
+                this.tags = tags
+                this.duration = meta.duration
+                this.actors = meta.actors
+                applyMetadataIds(meta)
+            }
+        }
+
+        val seriesType = when {
+            isAnime -> TvType.Anime
+            isAsianCountry -> TvType.AsianDrama
+            else -> TvType.TvSeries
+        }
+        val dubEpisodes = buildEpisodes(dubMap, episodeSeason)
+        val subEpisodes = buildEpisodes(subMap, episodeSeason)
+
+        return newAnimeLoadResponse(title, fullUrl, seriesType) {
+            this.engName = meta.engName
+            this.japName = meta.japName
             this.posterUrl = poster
             this.backgroundPosterUrl = background
             this.plot = plot
             this.year = year
             this.tags = tags
-            this.actors = actorList
-            val imdbId = movie.optJSONObject("imdb")?.optString("id")?.trim()?.ifBlank { null }
-            if (!imdbId.isNullOrBlank()) {
-                addImdbId(imdbId)
-            }
-            val tmdbId = movie.optJSONObject("tmdb")?.optInt("id", 0) ?: 0
-            if (tmdbId > 0) {
-                this.syncData["tmdb"] = tmdbId.toString()
-            }
+            this.duration = meta.duration
+            this.actors = meta.actors
+            applyMetadataIds(meta)
             if (dubEpisodes.isNotEmpty()) addEpisodes(DubStatus.Dubbed, dubEpisodes)
             if (subEpisodes.isNotEmpty()) addEpisodes(DubStatus.Subbed, subEpisodes)
             if (dubEpisodes.isEmpty() && subEpisodes.isEmpty() && allLinks.length() > 0) {
@@ -389,6 +646,9 @@ class NguonCProvider : MainAPI() {
                         newEpisode(allLinks.toString()) {
                             this.name = "Full"
                             this.episode = 1
+                            if (episodeSeason != null && episodeSeason > 0) {
+                                this.season = episodeSeason
+                            }
                         }
                     )
                 )
@@ -396,7 +656,7 @@ class NguonCProvider : MainAPI() {
         }
     }
 
-    private suspend fun buildEpisodes(map: Map<String, JSONArray>): List<Episode> {
+    private fun buildEpisodes(map: Map<String, JSONArray>, season: Int?): List<Episode> {
         val list = ArrayList<Episode>()
         for ((epName, links) in map) {
             val number = Regex("\\d+").find(epName)?.value?.toIntOrNull()
@@ -405,6 +665,9 @@ class NguonCProvider : MainAPI() {
                 newEpisode(links.toString()) {
                     this.name = label
                     this.episode = number ?: 1
+                    if (season != null && season > 0) {
+                        this.season = season
+                    }
                 }
             )
         }
