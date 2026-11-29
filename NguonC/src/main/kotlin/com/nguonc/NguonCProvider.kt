@@ -3,6 +3,7 @@ package com.nguonc
 import android.util.Base64
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
+import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -21,6 +22,7 @@ class NguonCProvider : MainAPI() {
     companion object {
         // Nếu NguonC đổi tên miền thì chỉ cần sửa dòng này
         const val SITE = "https://phim.nguonc.com"
+        private const val TMDB_API_KEY = "e6333b32409e02a4a6eba6fb7ff866bb"
     }
 
     override var mainUrl = SITE
@@ -76,6 +78,98 @@ class NguonCProvider : MainAPI() {
         } catch (e: Exception) {
             null
         }
+    }
+
+    private suspend fun tmdbGet(path: String, params: Map<String, String> = emptyMap()): JSONObject? {
+        return try {
+            val queryParams = HashMap(params)
+            queryParams["api_key"] = TMDB_API_KEY
+            val text = app.get(
+                url = "https://api.themoviedb.org/3$path",
+                params = queryParams,
+                timeout = 10L
+            ).text
+            JSONObject(text)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun getActors(movie: JSONObject, fallbackCasts: List<String>): List<ActorData> {
+        try {
+            val tmdbObj = movie.optJSONObject("tmdb")
+            var tmdbId = tmdbObj?.optInt("id", 0) ?: 0
+            var tmdbType = tmdbObj?.optString("type")?.lowercase()?.ifBlank { null }
+
+            // 1. Thử tìm bằng IMDb nếu chưa có tmdbId
+            if (tmdbId <= 0) {
+                val imdbId = movie.optJSONObject("imdb")?.optString("id")?.trim()?.ifBlank { null }
+                if (!imdbId.isNullOrBlank()) {
+                    val findJson = tmdbGet("/find/$imdbId", mapOf("external_source" to "imdb_id"))
+                    if (findJson != null) {
+                        val movies = findJson.optJSONArray("movie_results")
+                        val tvs = findJson.optJSONArray("tv_results")
+                        if (movies != null && movies.length() > 0) {
+                            tmdbId = movies.getJSONObject(0).optInt("id", 0)
+                            tmdbType = "movie"
+                        } else if (tvs != null && tvs.length() > 0) {
+                            tmdbId = tvs.getJSONObject(0).optInt("id", 0)
+                            tmdbType = "tv"
+                        }
+                    }
+                }
+            }
+
+            // 2. Thử tìm kiếm TMDB bằng tên phim (tên gốc hoặc tên tiếng Việt)
+            if (tmdbId <= 0) {
+                val query = movie.str("original_name") ?: movie.str("name")
+                if (!query.isNullOrBlank()) {
+                    val searchJson = tmdbGet("/search/multi", mapOf("query" to query))
+                    val results = searchJson?.optJSONArray("results")
+                    if (results != null && results.length() > 0) {
+                        for (i in 0 until results.length()) {
+                            val item = results.optJSONObject(i) ?: continue
+                            val mediaType = item.optString("media_type")
+                            if (mediaType == "movie" || mediaType == "tv") {
+                                tmdbId = item.optInt("id", 0)
+                                tmdbType = mediaType
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Nếu tìm được tmdbId, lấy credits
+            if (tmdbId > 0) {
+                val type = tmdbType ?: if (movie.optInt("total_episodes", 1) > 1) "tv" else "movie"
+                var creditsJson = tmdbGet("/$type/$tmdbId/credits", mapOf("language" to "vi-VN"))
+                var castArr = creditsJson?.optJSONArray("cast")
+                if (castArr == null || castArr.length() == 0) {
+                    creditsJson = tmdbGet("/$type/$tmdbId/credits")
+                    castArr = creditsJson?.optJSONArray("cast")
+                }
+                if (castArr != null && castArr.length() > 0) {
+                    val list = ArrayList<ActorData>()
+                    val count = minOf(castArr.length(), 30)
+                    for (i in 0 until count) {
+                        val c = castArr.optJSONObject(i) ?: continue
+                        val name = c.optString("name").trim()
+                        if (name.isEmpty()) continue
+                        val character = c.optString("character").trim().ifBlank { null }
+                        val profilePath = c.optString("profile_path").trim().ifBlank { null }
+                        val image = profilePath?.let { "https://image.tmdb.org/t/p/w500$it" }
+                        list.add(ActorData(Actor(name, image), roleString = character))
+                    }
+                    if (list.isNotEmpty()) {
+                        return list
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        return fallbackCasts.map { ActorData(Actor(it, null), roleString = null) }
     }
 
     private fun kindOf(text: String): String {
@@ -207,10 +301,11 @@ class NguonCProvider : MainAPI() {
         val plot = movie.str("description")?.let { stripHtml(it) }
         val totalEpisodes = movie.optInt("total_episodes", 0)
         val langText = (movie.str("language") ?: "").lowercase()
-        val actors = movie.str("casts")
+        val rawActors = movie.str("casts")
             ?.split(",")
             ?.map { it.trim() }
             ?.filter { it.isNotEmpty() } ?: emptyList()
+        val actorList = getActors(movie, rawActors)
 
         // Năm + thể loại
         var year: Int? = null
@@ -276,7 +371,15 @@ class NguonCProvider : MainAPI() {
             this.plot = plot
             this.year = year
             this.tags = tags
-            addActors(actors)
+            this.actors = actorList
+            val imdbId = movie.optJSONObject("imdb")?.optString("id")?.trim()?.ifBlank { null }
+            if (!imdbId.isNullOrBlank()) {
+                addImdbId(imdbId)
+            }
+            val tmdbId = movie.optJSONObject("tmdb")?.optInt("id", 0) ?: 0
+            if (tmdbId > 0) {
+                this.syncData["tmdb"] = tmdbId.toString()
+            }
             if (dubEpisodes.isNotEmpty()) addEpisodes(DubStatus.Dubbed, dubEpisodes)
             if (subEpisodes.isNotEmpty()) addEpisodes(DubStatus.Subbed, subEpisodes)
             if (dubEpisodes.isEmpty() && subEpisodes.isEmpty() && allLinks.length() > 0) {
