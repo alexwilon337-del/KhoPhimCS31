@@ -244,8 +244,24 @@ class YanHH3DProvider : MainAPI() {
             label.contains("1080") -> Qualities.P1080.value
             label.contains("720") -> Qualities.P720.value
             label.contains("480") -> Qualities.P480.value
+            label.contains("360") -> Qualities.P360.value
             label.contains("hd", true) -> Qualities.P720.value
             else -> Qualities.Unknown.value
+        }
+    }
+
+    private fun getServerPriority(label: String, srcUrl: String): Int {
+        val lower = label.lowercase()
+        val is4k = lower.contains("4k") || lower.contains("2160")
+        val is1080 = lower.contains("1080")
+        val isFast = label.endsWith("-") || srcUrl.contains("play-fb") || srcUrl.contains("fbcdn") || srcUrl.contains("tiktok")
+        return when {
+            is4k && isFast -> 100 // 4K CDN Siêu Mượt / Nhanh lên đầu tiên
+            is4k -> 90          // 4K gốc / StreamC
+            is1080 && isFast -> 80
+            is1080 -> 70
+            isFast -> 60
+            else -> 10
         }
     }
 
@@ -259,30 +275,32 @@ class YanHH3DProvider : MainAPI() {
             srcUrl.contains("play-fb", ignoreCase = true)
         val isTikTok = rawLabel.endsWith("-") ||
             streamUrl.contains("tiktokcdn.com", ignoreCase = true)
-        val isStreamc = srcUrl.contains("streamc.xyz", ignoreCase = true)
+        val isStreamc = srcUrl.contains("streamc", ignoreCase = true)
 
-        return when {
+        val serverLabel = when {
             isFb -> {
                 val tag = if (cleanName.isNotBlank()) cleanName else "HD"
-                Pair("$tag [FB CDN - Siêu Mượt]", Qualities.P1080.value)
+                "$tag [FB CDN - Siêu Mượt]"
             }
-            isTikTok -> {
-                val baseQuality = qualityFromLabel(cleanName)
-                Pair("$cleanName [TikTok CDN - Nhanh]", baseQuality)
-            }
-            isStreamc -> {
-                val baseQuality = qualityFromLabel(cleanName)
-                Pair("$cleanName [StreamC]", baseQuality)
-            }
-            else -> {
-                val downgradedQuality = when {
-                    cleanName.contains("4k", true) || cleanName.contains("2160") -> Qualities.P480.value
-                    cleanName.contains("1080") -> Qualities.P360.value
-                    else -> Qualities.Unknown.value
-                }
-                Pair("$cleanName [Dự Phòng - Chậm/Lag]", downgradedQuality)
+            isTikTok -> "$cleanName [TikTok CDN - Nhanh]"
+            isStreamc -> "$cleanName [StreamC]"
+            else -> cleanName.ifBlank { "Server" }
+        }
+
+        val baseQuality = qualityFromLabel(cleanName)
+        val finalQuality = if (baseQuality != Qualities.Unknown.value) {
+            baseQuality
+        } else {
+            when {
+                rawLabel.contains("4k", true) || streamUrl.contains("4k", true) -> Qualities.P2160.value
+                rawLabel.contains("1080", true) || streamUrl.contains("1080", true) -> Qualities.P1080.value
+                rawLabel.contains("720", true) || streamUrl.contains("720", true) -> Qualities.P720.value
+                isFb || isTikTok -> Qualities.P1080.value
+                else -> Qualities.P720.value
             }
         }
+
+        return Pair(serverLabel, finalQuality)
     }
 
     private suspend fun resolveStreamcEmbed(embedUrl: String): String? {
@@ -458,6 +476,7 @@ class YanHH3DProvider : MainAPI() {
             if (src.isNullOrBlank() || src == "#" || src.startsWith("javascript:")) null
             else Pair(el.text().trim().ifBlank { "Server" }, src)
         }.distinctBy { it.second }
+        .sortedByDescending { (rawLabel, srcUrl) -> getServerPriority(rawLabel, srcUrl) }
 
         val results = servers.amap { (rawLabel, srcUrl) ->
             try {
