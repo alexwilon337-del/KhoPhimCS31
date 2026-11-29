@@ -129,35 +129,58 @@ class YanHH3DProvider : MainAPI() {
             .distinct()
 
         val playBtns = doc.select("a.btn-play")
-        val firstWatchUrl = fixUrlNull(playBtns.firstOrNull()?.attr("href"))
+        val watchUrls = playBtns.mapNotNull { fixUrlNull(it.attr("href")) }.distinct()
+            .ifEmpty { listOf(url) }
 
         val dubMap = LinkedHashMap<Int, Episode>()
         val subMap = LinkedHashMap<Int, Episode>()
 
-        if (firstWatchUrl != null) {
-            val watchDoc = app.get(firstWatchUrl, headers = headers).document
-            val singleSubOnly = playBtns.size == 1 &&
-                playBtns.first()?.text()?.contains("vietsub", ignoreCase = true) == true
+        for (watchUrl in watchUrls) {
+            try {
+                val watchDoc = if (watchUrl == url) doc else app.get(watchUrl, headers = headers).document
+                val isWatchUrlSub = watchUrl.contains("/sever2/", ignoreCase = true) ||
+                    watchDoc.select("a.btn-play.active, .btn-play").any { it.text().contains("vietsub", ignoreCase = true) }
 
-            for (epEl in watchDoc.select("#episodes-content a.ep-item")) {
-                val epUrl = fixUrlNull(epEl.attr("href")) ?: continue
-                val epOrderText = epEl.selectFirst(".ssli-order")?.text()?.trim()
-                    ?: epEl.attr("title").trim()
-                val isSub = epUrl.contains("/sever2/", ignoreCase = true) || singleSubOnly
-                val target = if (isSub) subMap else dubMap
-                val epNum = Regex("\\d+").find(epOrderText)?.value?.toIntOrNull()
-                    ?: (target.size + 1)
-                val epLabel = if (epOrderText.isNotEmpty() && epOrderText.all { it.isDigit() }) {
-                    "Tập $epOrderText"
-                } else {
-                    epOrderText.ifEmpty { "Tập $epNum" }
-                }
-
-                if (!target.containsKey(epNum)) {
-                    target[epNum] = newEpisode(epUrl) {
-                        this.name = epLabel
-                        this.episode = epNum
+                for (epEl in watchDoc.select("#episodes-content a.ep-item")) {
+                    val epUrl = fixUrlNull(epEl.attr("href")) ?: continue
+                    val epOrderText = epEl.selectFirst(".ssli-order")?.text()?.trim()
+                        ?: epEl.attr("title").trim()
+                    val isSub = epUrl.contains("/sever2/", ignoreCase = true) || isWatchUrlSub
+                    val target = if (isSub) subMap else dubMap
+                    val epNum = Regex("\\d+").find(epOrderText)?.value?.toIntOrNull()
+                        ?: (target.size + 1)
+                    val epLabel = if (epOrderText.isNotEmpty() && epOrderText.all { it.isDigit() }) {
+                        "Tập $epOrderText"
+                    } else {
+                        epOrderText.ifEmpty { "Tập $epNum" }
                     }
+
+                    if (!target.containsKey(epNum)) {
+                        target[epNum] = newEpisode(epUrl) {
+                            this.name = epLabel
+                            this.episode = epNum
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // Cross-fill missing episodes between Sub and Dub
+        // Giúp các phim dài tập có đủ tập 1..N dù người dùng chọn tab Dubbed hay Subbed
+        for ((num, ep) in subMap) {
+            if (!dubMap.containsKey(num)) {
+                dubMap[num] = newEpisode(ep.data) {
+                    this.name = "${ep.name} [Vietsub]"
+                    this.episode = num
+                }
+            }
+        }
+        for ((num, ep) in dubMap) {
+            if (!subMap.containsKey(num)) {
+                subMap[num] = newEpisode(ep.data) {
+                    this.name = "${ep.name} [Thuyết Minh]"
+                    this.episode = num
                 }
             }
         }
@@ -172,11 +195,12 @@ class YanHH3DProvider : MainAPI() {
             this.tags = tags
             if (dubEpisodes.isNotEmpty()) addEpisodes(DubStatus.Dubbed, dubEpisodes)
             if (subEpisodes.isNotEmpty()) addEpisodes(DubStatus.Subbed, subEpisodes)
-            if (dubEpisodes.isEmpty() && subEpisodes.isEmpty() && firstWatchUrl != null) {
+            if (dubEpisodes.isEmpty() && subEpisodes.isEmpty()) {
+                val fallbackUrl = watchUrls.firstOrNull() ?: url
                 addEpisodes(
                     DubStatus.Subbed,
                     listOf(
-                        newEpisode(firstWatchUrl) {
+                        newEpisode(fallbackUrl) {
                             this.name = "Full"
                             this.episode = 1
                         }
@@ -263,7 +287,11 @@ class YanHH3DProvider : MainAPI() {
 
     private suspend fun resolveStreamcEmbed(embedUrl: String): String? {
         val decrypted = try {
-            val host = embedUrl.substringBefore("/embed.php")
+            val host = if (embedUrl.contains("/embed.php")) {
+                embedUrl.substringBefore("/embed.php")
+            } else {
+                Regex("""^(https?://[^/]+)""").find(embedUrl)?.groupValues?.getOrNull(1) ?: embedUrl
+            }
             val postBody = JSONObject().apply {
                 put("action", "bootstrap")
                 put("referrer", "$mainUrl/")
@@ -284,7 +312,7 @@ class YanHH3DProvider : MainAPI() {
                 ),
                 referer = embedUrl,
                 requestBody = postBody,
-                timeout = 10L
+                timeout = 25L
             ).text
 
             val envelope = JSONObject(res)
@@ -316,9 +344,9 @@ class YanHH3DProvider : MainAPI() {
 
         return try {
             val resolver = WebViewResolver(
-                interceptUrl = Regex("""streamc\.xyz/eyJ|\.m3u8"""),
+                interceptUrl = Regex("""(?:streamc|m3u8|/eyJ)"""),
                 useOkhttp = false,
-                timeout = 15_000L
+                timeout = 20_000L
             )
             val intercepted = app.get(embedUrl, referer = "$mainUrl/", interceptor = resolver).url
             intercepted.takeIf { it != embedUrl && (it.contains("/eyJ") || it.contains(".m3u8")) }
@@ -328,7 +356,7 @@ class YanHH3DProvider : MainAPI() {
     }
 
     private fun extractStreamUrlFromHtml(srcUrl: String, html: String): String? {
-        Regex("""data-stream-url=["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
+        Regex("""data-(?:stream-)?url=["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
             ?.let { raw ->
                 val url = cleanStreamUrl(raw)
                 if (url.startsWith("http")) return url
@@ -345,13 +373,13 @@ class YanHH3DProvider : MainAPI() {
                 }
             }
 
-        Regex("""\bvar\s+cccc\s*=\s*["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
+        Regex("""\b(?:var|let|const)?\s*cccc\s*=\s*["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
             ?.let { raw ->
                 val url = cleanStreamUrl(raw)
                 if (url.startsWith("http")) return url
             }
 
-        Regex("""\bm3u8Url\s*=\s*`([^`]+)`""").find(html)?.groupValues?.getOrNull(1)
+        Regex("""\bm3u8Url\s*=\s*[`"']([^`"']+)[`"']""").find(html)?.groupValues?.getOrNull(1)
             ?.let { template ->
                 val storage = Regex("""[?&]storage=([^&]+)""").find(srcUrl)?.groupValues?.getOrNull(1)
                     ?: Regex("""urlParams\.get\(['"]storage['"]\)\s*\|\|\s*['"]([^'"]+)['"]""")
@@ -361,7 +389,18 @@ class YanHH3DProvider : MainAPI() {
                 if (url.startsWith("http")) return url
             }
 
+        Regex("""\b(?:window\.)?streamURL\s*=\s*["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
+            ?.let { raw ->
+                val url = cleanStreamUrl(raw)
+                if (url.startsWith("http")) return url
+            }
+
         Regex("""sources\s*:\s*\[\s*\{\s*["']?file["']?\s*:\s*["'](https?://[^"']+)["']""")
+            .find(html)?.groupValues?.getOrNull(1)?.let { raw ->
+                return cleanStreamUrl(raw)
+            }
+
+        Regex("""["']?(?:file|src|url)["']?\s*:\s*["'](https?://[^"']+\.(?:m3u8|mp4)[^"']*)["']""")
             .find(html)?.groupValues?.getOrNull(1)?.let { raw ->
                 return cleanStreamUrl(raw)
             }
@@ -407,20 +446,51 @@ class YanHH3DProvider : MainAPI() {
     ): Boolean {
         ensureDomain()
         val doc = app.get(data, headers = headers).document
-        val servers = doc.select("#list_sv a[data-src]")
-        val results = servers.amap { sv ->
-            val rawLabel = sv.text().trim().ifBlank { "Server" }
-            val srcUrl = fixUrlNull(sv.attr("data-src")) ?: return@amap false
+        val serverElements = doc.select(
+            "#list_sv a[data-src], #list_sv button[data-src], " +
+            ".list-severs a[data-src], a.btn3dsv[data-src], " +
+            "a[data-src], button[data-src]"
+        )
+        val servers = serverElements.mapNotNull { el ->
+            val src = fixUrlNull(
+                el.attr("data-src").ifBlank { el.attr("data-url") }.ifBlank { el.attr("data-href") }
+            )
+            if (src.isNullOrBlank() || src == "#" || src.startsWith("javascript:")) null
+            else Pair(el.text().trim().ifBlank { "Server" }, src)
+        }.distinctBy { it.second }
 
+        val results = servers.amap { (rawLabel, srcUrl) ->
             try {
-                if (srcUrl.contains("streamc.xyz", ignoreCase = true)) {
-                    val streamUrl = resolveStreamcEmbed(srcUrl) ?: return@amap false
-                    val (label, quality) = classifyServer(rawLabel, srcUrl, streamUrl)
-                    emitStreamLink(callback, label, streamUrl, srcUrl, quality)
+                // 1. Kiểm tra các dịch vụ embed phổ biến mà CloudStream có extractor sẵn
+                if (srcUrl.contains("dailymotion.com", ignoreCase = true) ||
+                    srcUrl.contains("dai.ly", ignoreCase = true) ||
+                    srcUrl.contains("youtube.com", ignoreCase = true) ||
+                    srcUrl.contains("youtu.be", ignoreCase = true) ||
+                    srcUrl.contains("ok.ru", ignoreCase = true) ||
+                    srcUrl.contains("vk.com", ignoreCase = true)
+                ) {
+                    if (loadExtractor(srcUrl, "$mainUrl/", subtitleCallback, callback)) return@amap true
+                }
+
+                // 2. StreamC host (AES-GCM hoặc WebView intercept)
+                if (srcUrl.contains("streamc", ignoreCase = true)) {
+                    val streamUrl = resolveStreamcEmbed(srcUrl)
+                    if (streamUrl != null) {
+                        val (label, quality) = classifyServer(rawLabel, srcUrl, streamUrl)
+                        emitStreamLink(callback, label, streamUrl, srcUrl, quality)
+                        return@amap true
+                    }
+                }
+
+                // 3. Nếu là file m3u8 hoặc mp4 trực tiếp
+                if (srcUrl.contains(".m3u8", ignoreCase = true) || srcUrl.contains(".mp4", ignoreCase = true)) {
+                    val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
+                    emitStreamLink(callback, label, srcUrl, "$mainUrl/", quality)
                     return@amap true
                 }
 
-                val resText = app.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 10L).text
+                // 4. Fetch trang embed / server để giải mã link
+                val resText = app.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 15L).text
                 if (resText.trimStart().startsWith("#EXTM3U")) {
                     val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
                     emitStreamLink(callback, label, srcUrl, "$mainUrl/", quality)
