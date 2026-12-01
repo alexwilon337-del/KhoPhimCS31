@@ -310,42 +310,43 @@ class XiaoPhimProvider : MainAPI() {
         return null
     }
 
-    private fun isDubLabel(label: String): Boolean {
+    private val dubKeywords = listOf(
+        "thuyết minh", "thuyet minh", "thuyetminh",
+        "lồng tiếng", "long tieng", "longtieng",
+        "dubbed", "voice"
+    )
+
+    private fun isDubServer(label: String): Boolean {
         val lower = label.lowercase()
-        return listOf(
-            "thuyết minh", "thuyet minh", "thuyetminh",
-            "lồng tiếng", "long tieng", "longtieng",
-            "dubbed", "voice", "tm"
-        ).any { kw ->
-            if (kw == "tm") Regex("""\btm\b""").containsMatchIn(lower) else lower.contains(kw)
-        }
+        return dubKeywords.any { lower.contains(it) } ||
+            Regex("""\btm\b""").containsMatchIn(lower)
     }
 
-    private fun buildSplitEpisodePayloads(ep: JSONObject): Pair<String?, String?> {
+    private fun JSONArray.addUniqueSource(
+        seen: HashSet<String>,
+        name: String,
+        m3u8: String,
+        embed: String,
+        sub: String
+    ) {
+        val key = m3u8.ifBlank { embed }
+        if (key.isBlank() || m3u8.contains("secure-play/media4k", ignoreCase = true)) return
+        if (!seen.add(key)) return
+        put(
+            JSONObject().apply {
+                put("name", name)
+                put("m3u8", m3u8)
+                put("embed", embed)
+                put("sub", sub)
+            }
+        )
+    }
+
+    private fun splitEpisodeSources(ep: JSONObject): Pair<String?, String?> {
         val subSources = JSONArray()
         val dubSources = JSONArray()
-        val seenSubUrls = HashSet<String>()
-        val seenDubUrls = HashSet<String>()
-
-        fun addTo(
-            arr: JSONArray,
-            seen: HashSet<String>,
-            name: String,
-            m3u8: String,
-            embed: String,
-            sub: String
-        ) {
-            val key = m3u8.ifBlank { embed }
-            if (key.isBlank() || !seen.add(key)) return
-            arr.put(
-                JSONObject().apply {
-                    put("name", name)
-                    put("m3u8", m3u8)
-                    put("embed", embed)
-                    put("sub", sub)
-                }
-            )
-        }
+        val seenSub = HashSet<String>()
+        val seenDub = HashSet<String>()
 
         val epSub = ep.str("subtitle_url") ?: ""
         val versions = ep.optJSONArray("versions")
@@ -356,7 +357,7 @@ class XiaoPhimProvider : MainAPI() {
                     ?: v.str("display_name")
                     ?: v.str("server_name")
                     ?: "Server ${i + 1}"
-                val hintLabel = listOfNotNull(
+                val hint = listOfNotNull(
                     v.str("name"),
                     v.str("display_name"),
                     v.str("server_name")
@@ -364,44 +365,29 @@ class XiaoPhimProvider : MainAPI() {
                 val m3u8 = v.str("link_m3u8") ?: ""
                 val embed = v.str("link_embed") ?: ""
                 val sub = v.str("subtitle_url") ?: epSub
-                // Bỏ qua link 4K khóa phiên/XOR của web nếu đã có hoặc sẽ có link khác
-                if (m3u8.contains("secure-play/media4k", ignoreCase = true)) continue
 
-                if (isDubLabel(hintLabel)) {
-                    addTo(dubSources, seenDubUrls, vName, m3u8, embed, "")
+                if (isDubServer(hint)) {
+                    dubSources.addUniqueSource(seenDub, vName, m3u8, embed, "")
                 } else {
-                    addTo(subSources, seenSubUrls, vName, m3u8, embed, sub)
+                    subSources.addUniqueSource(seenSub, vName, m3u8, embed, sub)
                 }
             }
         }
 
         val topM3u8 = ep.str("link_m3u8") ?: ""
         val topEmbed = ep.str("link_embed") ?: ""
-        if (!topM3u8.contains("secure-play/media4k", ignoreCase = true)) {
-            if (subSources.length() == 0 && dubSources.length() == 0) {
-                addTo(subSources, seenSubUrls, "Server Chính", topM3u8, topEmbed, epSub)
-            } else if (subSources.length() > 0 && seenSubUrls.add(topM3u8.ifBlank { topEmbed })) {
-                val key = topM3u8.ifBlank { topEmbed }
-                if (key.isNotBlank() && !seenDubUrls.contains(key)) {
-                    subSources.put(
-                        JSONObject().apply {
-                            put("name", "Server Chính")
-                            put("m3u8", topM3u8)
-                            put("embed", topEmbed)
-                            put("sub", epSub)
-                        }
-                    )
-                }
-            }
+        val topKey = topM3u8.ifBlank { topEmbed }
+        if (topKey.isNotBlank() && !seenDub.contains(topKey)) {
+            subSources.addUniqueSource(seenSub, "Server Chính", topM3u8, topEmbed, epSub)
         }
 
         val subPayload = if (subSources.length() > 0) {
-            JSONObject().apply { put("sources", subSources) }.toString()
+            JSONObject().put("sources", subSources).toString()
         } else null
         val dubPayload = if (dubSources.length() > 0) {
-            JSONObject().apply { put("sources", dubSources) }.toString()
+            JSONObject().put("sources", dubSources).toString()
         } else null
-        return Pair(subPayload, dubPayload)
+        return subPayload to dubPayload
     }
 
     override suspend fun load(url: String): LoadResponse? {
@@ -450,7 +436,7 @@ class XiaoPhimProvider : MainAPI() {
                         epRawName.isNotEmpty() -> epRawName
                         else -> "Tập $epNum"
                     }
-                    val (subPayload, dubPayload) = buildSplitEpisodePayloads(ep)
+                    val (subPayload, dubPayload) = splitEpisodeSources(ep)
                     if (subPayload != null) {
                         subEpisodes.add(
                             newEpisode(subPayload) {
