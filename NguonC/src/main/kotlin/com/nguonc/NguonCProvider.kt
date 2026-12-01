@@ -7,12 +7,20 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
 import com.lagradost.cloudstream3.LoadResponse.Companion.addMalId
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import com.lagradost.nicehttp.Requests
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.InetAddress
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -66,6 +74,84 @@ class NguonCProvider : MainAPI() {
 
     // ---------- Hàm phụ ----------
 
+    private val dohCache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
+
+    private val dohQueryClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .dns(Dns.SYSTEM)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val dohDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            if (hostname == "1.1.1.1" || hostname == "8.8.8.8" || hostname == "localhost") {
+                return Dns.SYSTEM.lookup(hostname)
+            }
+            val now = System.currentTimeMillis()
+            dohCache[hostname]?.let { (ts, addrs) ->
+                if (now - ts < 5 * 60 * 1000L && addrs.isNotEmpty()) return addrs
+            }
+            val sysAddrs = try {
+                Dns.SYSTEM.lookup(hostname)
+            } catch (_: UnknownHostException) {
+                emptyList()
+            }
+            if (sysAddrs.isNotEmpty() && sysAddrs.none { it.isLoopbackAddress || it.isAnyLocalAddress }) {
+                return sysAddrs
+            }
+            val dohAddrs = resolveViaDoh(hostname)
+            if (dohAddrs.isNotEmpty()) {
+                dohCache[hostname] = now to dohAddrs
+                return dohAddrs
+            }
+            if (sysAddrs.isNotEmpty()) return sysAddrs
+            throw UnknownHostException("Unable to resolve host \"$hostname\" via system DNS or DoH")
+        }
+    }
+
+    private fun resolveViaDoh(hostname: String): List<InetAddress> {
+        val encoded = URLEncoder.encode(hostname, "UTF-8")
+        val endpoints = listOf(
+            "https://1.1.1.1/dns-query?name=$encoded&type=A",
+            "https://8.8.8.8/resolve?name=$encoded&type=A"
+        )
+        for (url in endpoints) {
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/dns-json")
+                    .build()
+                dohQueryClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) continue
+                    val body = resp.body?.string() ?: continue
+                    val answers = JSONObject(body).optJSONArray("Answer") ?: continue
+                    val addrs = mutableListOf<InetAddress>()
+                    for (i in 0 until answers.length()) {
+                        val ans = answers.optJSONObject(i) ?: continue
+                        if (ans.optInt("type") == 1) {
+                            val ip = ans.optString("data").trim()
+                            if (ip.isNotEmpty()) {
+                                runCatching { InetAddress.getByName(ip) }.getOrNull()?.let { addrs.add(it) }
+                            }
+                        }
+                    }
+                    if (addrs.isNotEmpty()) return addrs
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return emptyList()
+    }
+
+    private val http: Requests by lazy {
+        val client = app.baseClient.newBuilder()
+            .dns(dohDns)
+            .build()
+        Requests(client)
+    }
+
     // Đọc chuỗi từ JSON, trả về null nếu rỗng hoặc là null
     private fun JSONObject.str(key: String): String? {
         if (isNull(key)) return null
@@ -75,7 +161,7 @@ class NguonCProvider : MainAPI() {
     // Gọi API, lỗi thì trả về null (không làm sập app)
     private suspend fun apiGet(path: String): JSONObject? {
         return try {
-            JSONObject(app.get("$SITE$path", headers = apiHeaders).text)
+            JSONObject(http.get("$SITE$path", headers = apiHeaders, timeout = 15L).text)
         } catch (e: Exception) {
             null
         }
@@ -711,7 +797,7 @@ class NguonCProvider : MainAPI() {
             val mediaType = "application/json".toMediaTypeOrNull()
             val requestBody = postBody.toRequestBody(mediaType)
 
-            val res = app.post(
+            val res = http.post(
                 embedUrl,
                 headers = mapOf(
                     "Accept" to "application/json, */*",
@@ -719,7 +805,8 @@ class NguonCProvider : MainAPI() {
                     "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                 ),
                 referer = embedUrl,
-                requestBody = requestBody
+                requestBody = requestBody,
+                timeout = 20L
             ).text
 
             val envelope = JSONObject(res)

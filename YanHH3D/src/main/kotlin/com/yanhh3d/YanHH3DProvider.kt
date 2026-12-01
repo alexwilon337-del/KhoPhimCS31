@@ -640,8 +640,8 @@ class YanHH3DProvider : MainAPI() {
                     }
                 }
 
-                // 3. Nếu là file m3u8 hoặc mp4 trực tiếp
-                if (srcUrl.contains(".m3u8", ignoreCase = true) || srcUrl.contains(".mp4", ignoreCase = true)) {
+                // 3. Nếu là file mp4 trực tiếp (không shortcut .m3u8 vì một số embed như streamrpt1 dùng đuôi .m3u8 nhưng trả HTML)
+                if (srcUrl.contains(".mp4", ignoreCase = true) && !srcUrl.contains("streamrpt", ignoreCase = true)) {
                     val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
                     emitStreamLink(callback, label, srcUrl, "$mainUrl/", quality)
                     return@amap true
