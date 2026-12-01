@@ -4,13 +4,21 @@ import android.util.Base64
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import com.lagradost.nicehttp.Requests
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Element
+import java.net.InetAddress
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -34,11 +42,89 @@ class YanHH3DProvider : MainAPI() {
     private val domainConfigKey = "yanhh3d"
     private var lastDomainCheck = 0L
 
+    private val dohCache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
+
+    private val dohQueryClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .dns(Dns.SYSTEM)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val dohDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            if (hostname == "1.1.1.1" || hostname == "8.8.8.8" || hostname == "localhost") {
+                return Dns.SYSTEM.lookup(hostname)
+            }
+            val now = System.currentTimeMillis()
+            dohCache[hostname]?.let { (ts, addrs) ->
+                if (now - ts < 5 * 60 * 1000L && addrs.isNotEmpty()) return addrs
+            }
+            val sysAddrs = try {
+                Dns.SYSTEM.lookup(hostname)
+            } catch (_: UnknownHostException) {
+                emptyList()
+            }
+            if (sysAddrs.isNotEmpty() && sysAddrs.none { it.isLoopbackAddress || it.isAnyLocalAddress }) {
+                return sysAddrs
+            }
+            val dohAddrs = resolveViaDoh(hostname)
+            if (dohAddrs.isNotEmpty()) {
+                dohCache[hostname] = now to dohAddrs
+                return dohAddrs
+            }
+            if (sysAddrs.isNotEmpty()) return sysAddrs
+            throw UnknownHostException("Unable to resolve host \"$hostname\" via system DNS or DoH")
+        }
+    }
+
+    private fun resolveViaDoh(hostname: String): List<InetAddress> {
+        val encoded = URLEncoder.encode(hostname, "UTF-8")
+        val endpoints = listOf(
+            "https://1.1.1.1/dns-query?name=$encoded&type=A",
+            "https://8.8.8.8/resolve?name=$encoded&type=A"
+        )
+        for (url in endpoints) {
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/dns-json")
+                    .build()
+                dohQueryClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) continue
+                    val body = resp.body?.string() ?: continue
+                    val answers = JSONObject(body).optJSONArray("Answer") ?: continue
+                    val addrs = mutableListOf<InetAddress>()
+                    for (i in 0 until answers.length()) {
+                        val ans = answers.optJSONObject(i) ?: continue
+                        if (ans.optInt("type") == 1) {
+                            val ip = ans.optString("data").trim()
+                            if (ip.isNotEmpty()) {
+                                runCatching { InetAddress.getByName(ip) }.getOrNull()?.let { addrs.add(it) }
+                            }
+                        }
+                    }
+                    if (addrs.isNotEmpty()) return addrs
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return emptyList()
+    }
+
+    private val http: Requests by lazy {
+        val client = app.baseClient.newBuilder()
+            .dns(dohDns)
+            .build()
+        Requests(client)
+    }
+
     private suspend fun ensureDomain() {
         val now = System.currentTimeMillis()
         if (lastDomainCheck != 0L && now - lastDomainCheck < 10 * 60 * 1000L) return
         try {
-            val cfg = app.get("$domainConfigUrl?t=$now", timeout = 10L)
+            val cfg = http.get("$domainConfigUrl?t=$now", timeout = 10L)
                 .parsedSafe<Map<String, String>>()
             val d = cfg?.get(domainConfigKey)?.trim()?.trimEnd('/')
             if (!d.isNullOrBlank() && d.startsWith("http")) {
@@ -99,7 +185,7 @@ class YanHH3DProvider : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         ensureDomain()
-        val doc = app.get("$mainUrl${request.data}?page=$page", headers = headers).document
+        val doc = http.get("$mainUrl${request.data}?page=$page", headers = headers).document
         val items = doc.select(".flw-item").mapNotNull { toSearchResponse(it) }
         val hasNext = doc.selectFirst("ul.pagination a[rel=next], .pagination .page-item.active + .page-item a") != null ||
             items.size >= 20
@@ -109,13 +195,13 @@ class YanHH3DProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         ensureDomain()
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val doc = app.get("$mainUrl/search?keysearch=$encoded", headers = headers).document
+        val doc = http.get("$mainUrl/search?keysearch=$encoded", headers = headers).document
         return doc.select(".flw-item").mapNotNull { toSearchResponse(it) }
     }
 
     override suspend fun load(url: String): LoadResponse? {
         ensureDomain()
-        val doc = app.get(url, headers = headers).document
+        val doc = http.get(url, headers = headers).document
         val title = doc.selectFirst("h1.film-name, .film-name")?.text()?.trim() ?: return null
         val img = doc.selectFirst(".anisc-poster img.film-poster-img")
         val poster = fixUrlNull(img?.attr("data-src")?.ifBlank { null } ?: img?.attr("src"))
@@ -137,7 +223,7 @@ class YanHH3DProvider : MainAPI() {
 
         for (watchUrl in watchUrls) {
             try {
-                val watchDoc = if (watchUrl == url) doc else app.get(watchUrl, headers = headers).document
+                val watchDoc = if (watchUrl == url) doc else http.get(watchUrl, headers = headers).document
                 val isWatchUrlSub = watchUrl.contains("/sever2/", ignoreCase = true) ||
                     watchDoc.select("a.btn-play.active, .btn-play").any { it.text().contains("vietsub", ignoreCase = true) }
 
@@ -321,7 +407,7 @@ class YanHH3DProvider : MainAPI() {
                 put("bootstrap_format", "aesgcm-v1")
             }.toString().toRequestBody("application/json".toMediaTypeOrNull())
 
-            val res = app.post(
+            val res = http.post(
                 embedUrl,
                 headers = mapOf(
                     "Accept" to "application/json, */*",
@@ -366,7 +452,7 @@ class YanHH3DProvider : MainAPI() {
                 useOkhttp = false,
                 timeout = 20_000L
             )
-            val intercepted = app.get(embedUrl, referer = "$mainUrl/", interceptor = resolver).url
+            val intercepted = http.get(embedUrl, referer = "$mainUrl/", interceptor = resolver).url
             intercepted.takeIf { it != embedUrl && (it.contains("/eyJ") || it.contains(".m3u8")) }
         } catch (_: Exception) {
             null
@@ -463,7 +549,7 @@ class YanHH3DProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         ensureDomain()
-        val doc = app.get(data, headers = headers).document
+        val doc = http.get(data, headers = headers).document
         val serverElements = doc.select(
             "#list_sv a[data-src], #list_sv button[data-src], " +
             ".list-severs a[data-src], a.btn3dsv[data-src], " +
@@ -509,7 +595,7 @@ class YanHH3DProvider : MainAPI() {
                 }
 
                 // 4. Fetch trang embed / server để giải mã link
-                val resText = app.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 15L).text
+                val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 15L).text
                 if (resText.trimStart().startsWith("#EXTM3U")) {
                     val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
                     emitStreamLink(callback, label, srcUrl, "$mainUrl/", quality)
