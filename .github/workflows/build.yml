@@ -46,6 +46,16 @@ jobs:
           # Gói "tools" mặc định đã bị Google gỡ nên sdkmanager báo lỗi, chỉ cài platform-tools
           packages: 'platform-tools'
 
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
       - name: Build Plugins
         run: |
           cd $GITHUB_WORKSPACE/src
