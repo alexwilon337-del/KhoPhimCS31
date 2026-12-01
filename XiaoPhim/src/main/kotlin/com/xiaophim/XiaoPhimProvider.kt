@@ -149,6 +149,11 @@ class XiaoPhimProvider : MainAPI() {
         "/c/chau-tinh-tri.chau-tinh-tri" to "Châu Tinh Trì"
     )
 
+    private fun JSONObject.str(key: String): String? {
+        if (isNull(key)) return null
+        return optString(key).trim().takeIf { it.isNotEmpty() }
+    }
+
     private fun toSearchResponse(el: Element): SearchResponse? {
         val link = el.selectFirst("h4.item-title a, a.v-thumbnail") ?: return null
         val href = fixUrlNull(link.attr("href")) ?: return null
@@ -194,19 +199,16 @@ class XiaoPhimProvider : MainAPI() {
         val list = ArrayList<SearchResponse>(movies.length())
         for (i in 0 until movies.length()) {
             val m = movies.optJSONObject(i) ?: continue
-            val slug = m.optString("slug").trim()
-            val title = m.optString("name").trim()
-            if (slug.isEmpty() || title.isEmpty()) continue
-            val poster = fixUrlNull(
-                m.optString("thumb_url").ifBlank { m.optString("poster_url") }
-            )
-            val rawType = m.optString("type").lowercase()
+            val slug = m.str("slug") ?: continue
+            val title = m.str("name") ?: continue
+            val poster = fixUrlNull(m.str("thumb_url") ?: m.str("poster_url"))
+            val rawType = (m.str("type") ?: "").lowercase()
             val tvType = when {
                 rawType == "single" -> TvType.Movie
                 rawType == "hoathinh" -> TvType.Anime
                 else -> TvType.TvSeries
             }
-            val epCurr = m.optString("episode_current")
+            val epCurr = m.str("episode_current") ?: ""
             val epNum = Regex("""(\d+)""").find(epCurr)?.groupValues?.getOrNull(1)?.toIntOrNull()
 
             list.add(
@@ -224,11 +226,13 @@ class XiaoPhimProvider : MainAPI() {
     /**
      * Trích xuất JSON object của phim (chứa mảng `seasons`) từ script `self.__next_f.push([1,"..."])` của Next.js.
      */
-    private fun extractMovieJsonFromHtml(html: String): JSONObject? {
-        val pushRegex = Regex("""self\.__next_f\.push\(\[1,(".*?")\]\)</script>""", RegexOption.DOT_MATCHES_ALL)
-        for (m in pushRegex.findAll(html)) {
+    private fun extractMovieJsonFromHtml(doc: org.jsoup.nodes.Document): JSONObject? {
+        val pushRegex = Regex("""self\.__next_f\.push\(\[1,(".*")\]\)""", RegexOption.DOT_MATCHES_ALL)
+        for (script in doc.select("script")) {
+            val data = script.data()
+            if (!data.contains("seasons")) continue
+            val m = pushRegex.find(data) ?: continue
             val rawLiteral = m.groupValues[1]
-            if (!rawLiteral.contains("seasons")) continue
             val unescaped = try {
                 JSONArray("[$rawLiteral]").getString(0)
             } catch (_: Exception) {
@@ -323,25 +327,24 @@ class XiaoPhimProvider : MainAPI() {
             )
         }
 
-        val epSub = ep.optString("subtitle_url").trim()
+        val epSub = ep.str("subtitle_url") ?: ""
         val versions = ep.optJSONArray("versions")
         if (versions != null) {
             for (i in 0 until versions.length()) {
                 val v = versions.optJSONObject(i) ?: continue
-                val vName = v.optString("name").ifBlank {
-                    v.optString("display_name").ifBlank {
-                        v.optString("server_name").ifBlank { "Server ${i + 1}" }
-                    }
-                }
-                val m3u8 = v.optString("link_m3u8").trim()
-                val embed = v.optString("link_embed").trim()
-                val sub = v.optString("subtitle_url").trim().ifBlank { epSub }
+                val vName = v.str("name")
+                    ?: v.str("display_name")
+                    ?: v.str("server_name")
+                    ?: "Server ${i + 1}"
+                val m3u8 = v.str("link_m3u8") ?: ""
+                val embed = v.str("link_embed") ?: ""
+                val sub = v.str("subtitle_url") ?: epSub
                 addSource(vName, m3u8, embed, sub)
             }
         }
 
-        val topM3u8 = ep.optString("link_m3u8").trim()
-        val topEmbed = ep.optString("link_embed").trim()
+        val topM3u8 = ep.str("link_m3u8") ?: ""
+        val topEmbed = ep.str("link_embed") ?: ""
         addSource("Server Chính", topM3u8, topEmbed, epSub)
 
         return JSONObject().apply { put("sources", sources) }.toString()
@@ -352,26 +355,26 @@ class XiaoPhimProvider : MainAPI() {
         val html = http.get(url, headers = headers, timeout = 15L).text
         val doc = org.jsoup.Jsoup.parse(html)
 
-        val movie = extractMovieJsonFromHtml(html)
-        val title = movie?.optString("name")?.trim()?.ifBlank { null }
+        val movie = extractMovieJsonFromHtml(doc)
+        val title = movie?.str("name")
             ?: doc.selectFirst("h1, h2.heading-md")?.text()?.trim()
             ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
             ?: return null
 
         val poster = fixUrlNull(
-            movie?.optString("thumb_url")?.ifBlank { movie.optString("poster_url") }
+            movie?.str("thumb_url") ?: movie?.str("poster_url")
                 ?: doc.selectFirst("meta[property=og:image]")?.attr("content")
         )
         val background = fixUrlNull(
-            movie?.optString("poster_url")?.ifBlank { movie.optString("tmdb_backdrop_url") }
+            movie?.str("poster_url") ?: movie?.str("tmdb_backdrop_url")
         ) ?: poster
 
-        val plot = movie?.optString("content")?.trim()?.ifBlank { null }
+        val plot = movie?.str("content")
             ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()
 
         val year = movie?.optInt("year", 0)?.takeIf { it > 1900 }
-        val imdbId = movie?.optString("imdb_id")?.trim()?.takeIf { it.startsWith("tt") }
-        val rawActors = movie?.optString("actor")?.split(",")
+        val imdbId = movie?.str("imdb_id")?.takeIf { it.startsWith("tt") }
+        val rawActors = movie?.str("actor")?.split(",")
             ?.mapNotNull { it.trim().takeIf { a -> a.isNotEmpty() } }
             ?: emptyList()
 
@@ -385,7 +388,7 @@ class XiaoPhimProvider : MainAPI() {
                 for (eIdx in 0 until epsArr.length()) {
                     val ep = epsArr.optJSONObject(eIdx) ?: continue
                     val epNum = ep.optInt("episode_number", eIdx + 1)
-                    val epRawName = ep.optString("name").trim()
+                    val epRawName = ep.str("name") ?: ""
                     val epLabel = when {
                         epRawName.equals("Full", ignoreCase = true) -> "Full"
                         epRawName.isNotEmpty() && epRawName.all { it.isDigit() } -> "Tập $epRawName"
@@ -404,7 +407,7 @@ class XiaoPhimProvider : MainAPI() {
             }
         }
 
-        val rawType = movie?.optString("type")?.lowercase() ?: ""
+        val rawType = (movie?.str("type") ?: "").lowercase()
         val isSingle = (rawType == "single" || (episodes.size == 1 && episodes[0].name == "Full")) &&
             (seasonsArr?.length() ?: 1) <= 1
 
@@ -451,16 +454,21 @@ class XiaoPhimProvider : MainAPI() {
 
         for (i in 0 until sources.length()) {
             val src = sources.optJSONObject(i) ?: continue
-            val label = src.optString("name").ifBlank { "Server ${i + 1}" }
-            val m3u8 = src.optString("m3u8").trim()
-            val embed = src.optString("embed").trim()
-            val sub = src.optString("sub").trim()
+            val label = src.str("name") ?: "Server ${i + 1}"
+            val rawM3u8 = src.str("m3u8") ?: ""
+            val embed = src.str("embed") ?: ""
+            val sub = src.str("sub") ?: ""
 
-            if (sub.isNotBlank() && emittedSubs.add(sub)) {
+            val m3u8 = rawM3u8.ifBlank {
+                Regex("""[?&]url=(https?://[^&]+)""").find(embed)?.groupValues?.getOrNull(1)
+                    ?.let { java.net.URLDecoder.decode(it, "UTF-8") } ?: ""
+            }
+
+            if (sub.startsWith("http") && emittedSubs.add(sub)) {
                 subtitleCallback(newSubtitleFile("Tiếng Việt", sub))
             }
 
-            if (m3u8.isNotBlank()) {
+            if (m3u8.startsWith("http")) {
                 callback(
                     newExtractorLink(
                         source = name,
@@ -473,7 +481,7 @@ class XiaoPhimProvider : MainAPI() {
                     }
                 )
                 found = true
-            } else if (embed.isNotBlank()) {
+            } else if (embed.startsWith("http")) {
                 if (loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)) {
                     found = true
                 }
