@@ -70,8 +70,9 @@ jobs:
               ok=1
               break
             fi
-            if ! grep -q "Could not find com.github.recloudstream" /tmp/gradle.log; then
-              echo "Không phải lỗi JitPack, dừng thử lại."
+            if ! grep -qiE "Could not (find|get|HEAD)|jitpack\.io|timed out|502|503|504" /tmp/gradle.log; then
+              echo "Không phải lỗi JitPack/mạng, dừng thử lại."
+              tail -n 50 /tmp/gradle.log
               break
             fi
             echo "Lần $i: JitPack chưa sẵn sàng. Đợi 120 giây rồi thử lại..."
