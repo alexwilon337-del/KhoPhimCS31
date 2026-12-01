@@ -1,0 +1,484 @@
+package com.xiaophim
+
+import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
+import com.lagradost.cloudstream3.utils.*
+import com.lagradost.nicehttp.Requests
+import okhttp3.Dns
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import org.jsoup.nodes.Element
+import java.net.InetAddress
+import java.net.URLEncoder
+import java.net.UnknownHostException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+
+class XiaoPhimProvider : MainAPI() {
+
+    companion object {
+        private const val CHROME_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }
+
+    override var mainUrl = "https://xiaophim.site"
+    override var name = "XiaoPhim"
+    override var lang = "vi"
+    override val hasMainPage = true
+    override val supportedTypes = setOf(
+        TvType.Movie,
+        TvType.TvSeries,
+        TvType.Anime,
+        TvType.AsianDrama
+    )
+
+    private val domainConfigUrl =
+        "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/master/domains.json"
+    private val domainConfigKey = "xiaophim"
+    private var lastDomainCheck = 0L
+
+    private val dohCache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
+
+    private val dohQueryClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .dns(Dns.SYSTEM)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val dohDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            if (hostname == "1.1.1.1" || hostname == "8.8.8.8" || hostname == "localhost") {
+                return Dns.SYSTEM.lookup(hostname)
+            }
+            val now = System.currentTimeMillis()
+            dohCache[hostname]?.let { (ts, addrs) ->
+                if (now - ts < 5 * 60 * 1000L && addrs.isNotEmpty()) return addrs
+            }
+            val sysAddrs = try {
+                Dns.SYSTEM.lookup(hostname)
+            } catch (_: UnknownHostException) {
+                emptyList()
+            }
+            if (sysAddrs.isNotEmpty() && sysAddrs.none { it.isLoopbackAddress || it.isAnyLocalAddress }) {
+                return sysAddrs
+            }
+            val dohAddrs = resolveViaDoh(hostname)
+            if (dohAddrs.isNotEmpty()) {
+                dohCache[hostname] = now to dohAddrs
+                return dohAddrs
+            }
+            if (sysAddrs.isNotEmpty()) return sysAddrs
+            throw UnknownHostException("Unable to resolve host \"$hostname\" via system DNS or DoH")
+        }
+    }
+
+    private fun resolveViaDoh(hostname: String): List<InetAddress> {
+        val encoded = URLEncoder.encode(hostname, "UTF-8")
+        val endpoints = listOf(
+            "https://1.1.1.1/dns-query?name=$encoded&type=A",
+            "https://8.8.8.8/resolve?name=$encoded&type=A"
+        )
+        for (url in endpoints) {
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/dns-json")
+                    .build()
+                dohQueryClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) continue
+                    val body = resp.body?.string() ?: continue
+                    val answers = JSONObject(body).optJSONArray("Answer") ?: continue
+                    val addrs = mutableListOf<InetAddress>()
+                    for (i in 0 until answers.length()) {
+                        val ans = answers.optJSONObject(i) ?: continue
+                        if (ans.optInt("type") == 1) {
+                            val ip = ans.optString("data").trim()
+                            if (ip.isNotEmpty()) {
+                                runCatching { InetAddress.getByName(ip) }.getOrNull()?.let { addrs.add(it) }
+                            }
+                        }
+                    }
+                    if (addrs.isNotEmpty()) return addrs
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return emptyList()
+    }
+
+    private val http: Requests by lazy {
+        val client = app.baseClient.newBuilder()
+            .dns(dohDns)
+            .build()
+        Requests(client)
+    }
+
+    private val headers get() = mapOf(
+        "User-Agent" to CHROME_UA,
+        "Referer" to "$mainUrl/"
+    )
+
+    private suspend fun ensureDomain() {
+        val now = System.currentTimeMillis()
+        if (lastDomainCheck != 0L && now - lastDomainCheck < 10 * 60 * 1000L) return
+        try {
+            val cfg = http.get("$domainConfigUrl?t=$now", timeout = 10L)
+                .parsedSafe<Map<String, String>>()
+            val d = cfg?.get(domainConfigKey)?.trim()?.trimEnd('/')
+            if (!d.isNullOrBlank() && d.startsWith("http")) {
+                mainUrl = d
+                lastDomainCheck = now
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    override val mainPage = mainPageOf(
+        "/phim-bo" to "Phim Bộ",
+        "/phim-le" to "Phim Lẻ",
+        "/c/anime.anime" to "Anime",
+        "/c/4k.4k" to "Phim 4K",
+        "/c/top-tmdb.top-tmdb" to "Top TMDB",
+        "/c/marvel.marvel" to "Marvel",
+        "/c/the-gioi-phep-thuat.the-gioi-phep-thuat" to "Thế Giới Phép Thuật",
+        "/c/chau-tinh-tri.chau-tinh-tri" to "Châu Tinh Trì"
+    )
+
+    private fun toSearchResponse(el: Element): SearchResponse? {
+        val link = el.selectFirst("h4.item-title a, a.v-thumbnail") ?: return null
+        val href = fixUrlNull(link.attr("href")) ?: return null
+        val title = el.selectFirst("h4.item-title a")?.attr("title")?.trim()?.ifBlank { null }
+            ?: el.selectFirst("h4.item-title a")?.text()?.trim()?.ifBlank { null }
+            ?: return null
+        val img = el.selectFirst("img")
+        val poster = fixUrlNull(img?.attr("src")?.ifBlank { null } ?: img?.attr("data-src"))
+        val badgeText = el.selectFirst(".pin-new strong")?.text()?.trim() ?: ""
+        val epNum = Regex("\\d+").find(badgeText)?.value?.toIntOrNull()
+
+        return newAnimeSearchResponse(title, href, TvType.TvSeries) {
+            this.posterUrl = poster
+            if (epNum != null) {
+                addDubStatus(dubExist = false, subExist = true, subEpisodes = epNum)
+            }
+        }
+    }
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        ensureDomain()
+        val sep = if (request.data.contains("?")) "&" else "?"
+        val doc = http.get("$mainUrl${request.data}${sep}page=$page", headers = headers, timeout = 15L).document
+        val items = doc.select(".sw-item").mapNotNull { toSearchResponse(it) }
+        val hasNext = items.size >= 24
+        return newHomePageResponse(request.name, items, hasNext)
+    }
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        ensureDomain()
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val text = http.get(
+            "$mainUrl/api/search?q=$encoded",
+            headers = headers + ("Accept" to "application/json"),
+            timeout = 15L
+        ).text
+        val json = try {
+            JSONObject(text)
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val movies = json.optJSONArray("movies") ?: return emptyList()
+        val list = ArrayList<SearchResponse>(movies.length())
+        for (i in 0 until movies.length()) {
+            val m = movies.optJSONObject(i) ?: continue
+            val slug = m.optString("slug").trim()
+            val title = m.optString("name").trim()
+            if (slug.isEmpty() || title.isEmpty()) continue
+            val poster = fixUrlNull(
+                m.optString("thumb_url").ifBlank { m.optString("poster_url") }
+            )
+            val rawType = m.optString("type").lowercase()
+            val tvType = when {
+                rawType == "single" -> TvType.Movie
+                rawType == "hoathinh" -> TvType.Anime
+                else -> TvType.TvSeries
+            }
+            val epCurr = m.optString("episode_current")
+            val epNum = Regex("""(\d+)""").find(epCurr)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+            list.add(
+                newAnimeSearchResponse(title, "$mainUrl/phim/$slug", tvType) {
+                    this.posterUrl = poster
+                    if (epNum != null && tvType != TvType.Movie) {
+                        addDubStatus(dubExist = false, subExist = true, subEpisodes = epNum)
+                    }
+                }
+            )
+        }
+        return list
+    }
+
+    /**
+     * Trích xuất JSON object của phim (chứa mảng `seasons`) từ script `self.__next_f.push([1,"..."])` của Next.js.
+     */
+    private fun extractMovieJsonFromHtml(html: String): JSONObject? {
+        val pushRegex = Regex("""self\.__next_f\.push\(\[1,(".*?")\]\)</script>""", RegexOption.DOT_MATCHES_ALL)
+        for (m in pushRegex.findAll(html)) {
+            val rawLiteral = m.groupValues[1]
+            if (!rawLiteral.contains("seasons")) continue
+            val unescaped = try {
+                JSONArray("[$rawLiteral]").getString(0)
+            } catch (_: Exception) {
+                continue
+            }
+            val seasonsKeyIdx = unescaped.indexOf("\"seasons\":")
+            if (seasonsKeyIdx == -1) continue
+
+            // Lùi về dấu `{` mở của object chứa `"seasons":`
+            var depth = 0
+            var startIdx = -1
+            var inStr = false
+            var escape = false
+            // Tìm từ đầu chunk các `{` ở cùng cấp với `"seasons":` bằng cách quét xuôi tới `seasonsKeyIdx`
+            val stack = ArrayDeque<Int>()
+            for (i in 0 until seasonsKeyIdx) {
+                val c = unescaped[i]
+                if (escape) {
+                    escape = false
+                    continue
+                }
+                if (c == '\\' && inStr) {
+                    escape = true
+                    continue
+                }
+                if (c == '"') {
+                    inStr = !inStr
+                    continue
+                }
+                if (!inStr) {
+                    if (c == '{') stack.addLast(i)
+                    else if (c == '}' && stack.isNotEmpty()) stack.removeLast()
+                }
+            }
+            startIdx = stack.lastOrNull() ?: continue
+
+            // Quét xuôi từ `startIdx` để tìm dấu `}` đóng cân bằng
+            depth = 0
+            inStr = false
+            escape = false
+            var endIdx = -1
+            for (i in startIdx until unescaped.length) {
+                val c = unescaped[i]
+                if (escape) {
+                    escape = false
+                    continue
+                }
+                if (c == '\\' && inStr) {
+                    escape = true
+                    continue
+                }
+                if (c == '"') {
+                    inStr = !inStr
+                    continue
+                }
+                if (!inStr) {
+                    if (c == '{') depth++
+                    else if (c == '}') {
+                        depth--
+                        if (depth == 0) {
+                            endIdx = i
+                            break
+                        }
+                    }
+                }
+            }
+            if (endIdx > startIdx) {
+                return try {
+                    JSONObject(unescaped.substring(startIdx, endIdx + 1))
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+        return null
+    }
+
+    private fun buildEpisodePayload(ep: JSONObject): String {
+        val sources = JSONArray()
+        val seenUrls = HashSet<String>()
+
+        fun addSource(name: String, m3u8: String, embed: String, sub: String) {
+            val key = m3u8.ifBlank { embed }
+            if (key.isBlank() || !seenUrls.add(key)) return
+            sources.put(
+                JSONObject().apply {
+                    put("name", name)
+                    put("m3u8", m3u8)
+                    put("embed", embed)
+                    put("sub", sub)
+                }
+            )
+        }
+
+        val epSub = ep.optString("subtitle_url").trim()
+        val versions = ep.optJSONArray("versions")
+        if (versions != null) {
+            for (i in 0 until versions.length()) {
+                val v = versions.optJSONObject(i) ?: continue
+                val vName = v.optString("name").ifBlank {
+                    v.optString("display_name").ifBlank {
+                        v.optString("server_name").ifBlank { "Server ${i + 1}" }
+                    }
+                }
+                val m3u8 = v.optString("link_m3u8").trim()
+                val embed = v.optString("link_embed").trim()
+                val sub = v.optString("subtitle_url").trim().ifBlank { epSub }
+                addSource(vName, m3u8, embed, sub)
+            }
+        }
+
+        val topM3u8 = ep.optString("link_m3u8").trim()
+        val topEmbed = ep.optString("link_embed").trim()
+        addSource("Server Chính", topM3u8, topEmbed, epSub)
+
+        return JSONObject().apply { put("sources", sources) }.toString()
+    }
+
+    override suspend fun load(url: String): LoadResponse? {
+        ensureDomain()
+        val html = http.get(url, headers = headers, timeout = 15L).text
+        val doc = org.jsoup.Jsoup.parse(html)
+
+        val movie = extractMovieJsonFromHtml(html)
+        val title = movie?.optString("name")?.trim()?.ifBlank { null }
+            ?: doc.selectFirst("h1, h2.heading-md")?.text()?.trim()
+            ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
+            ?: return null
+
+        val poster = fixUrlNull(
+            movie?.optString("thumb_url")?.ifBlank { movie.optString("poster_url") }
+                ?: doc.selectFirst("meta[property=og:image]")?.attr("content")
+        )
+        val background = fixUrlNull(
+            movie?.optString("poster_url")?.ifBlank { movie.optString("tmdb_backdrop_url") }
+        ) ?: poster
+
+        val plot = movie?.optString("content")?.trim()?.ifBlank { null }
+            ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()
+
+        val year = movie?.optInt("year", 0)?.takeIf { it > 1900 }
+        val imdbId = movie?.optString("imdb_id")?.trim()?.takeIf { it.startsWith("tt") }
+        val rawActors = movie?.optString("actor")?.split(",")
+            ?.mapNotNull { it.trim().takeIf { a -> a.isNotEmpty() } }
+            ?: emptyList()
+
+        val episodes = ArrayList<Episode>()
+        val seasonsArr = movie?.optJSONArray("seasons")
+        if (seasonsArr != null) {
+            for (sIdx in 0 until seasonsArr.length()) {
+                val seasonObj = seasonsArr.optJSONObject(sIdx) ?: continue
+                val seasonNum = seasonObj.optInt("season_number", sIdx + 1)
+                val epsArr = seasonObj.optJSONArray("episodes") ?: continue
+                for (eIdx in 0 until epsArr.length()) {
+                    val ep = epsArr.optJSONObject(eIdx) ?: continue
+                    val epNum = ep.optInt("episode_number", eIdx + 1)
+                    val epRawName = ep.optString("name").trim()
+                    val epLabel = when {
+                        epRawName.equals("Full", ignoreCase = true) -> "Full"
+                        epRawName.isNotEmpty() && epRawName.all { it.isDigit() } -> "Tập $epRawName"
+                        epRawName.isNotEmpty() -> epRawName
+                        else -> "Tập $epNum"
+                    }
+                    val payload = buildEpisodePayload(ep)
+                    episodes.add(
+                        newEpisode(payload) {
+                            this.name = epLabel
+                            this.episode = epNum
+                            this.season = seasonNum
+                        }
+                    )
+                }
+            }
+        }
+
+        val rawType = movie?.optString("type")?.lowercase() ?: ""
+        val isSingle = (rawType == "single" || (episodes.size == 1 && episodes[0].name == "Full")) &&
+            (seasonsArr?.length() ?: 1) <= 1
+
+        if (isSingle && episodes.isNotEmpty()) {
+            return newMovieLoadResponse(title, url, TvType.Movie, episodes[0].data) {
+                this.posterUrl = poster
+                this.backgroundPosterUrl = background
+                this.plot = plot
+                this.year = year
+                if (rawActors.isNotEmpty()) {
+                    this.actors = rawActors.map { ActorData(Actor(it)) }
+                }
+                if (imdbId != null) addImdbId(imdbId)
+            }
+        }
+
+        val tvType = if (rawType == "hoathinh") TvType.Anime else TvType.TvSeries
+        return newTvSeriesLoadResponse(title, url, tvType, episodes) {
+            this.posterUrl = poster
+            this.backgroundPosterUrl = background
+            this.plot = plot
+            this.year = year
+            if (rawActors.isNotEmpty()) {
+                this.actors = rawActors.map { ActorData(Actor(it)) }
+            }
+            if (imdbId != null) addImdbId(imdbId)
+        }
+    }
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val sources = try {
+            JSONObject(data).optJSONArray("sources")
+        } catch (_: Exception) {
+            null
+        } ?: return false
+
+        var found = false
+        val emittedSubs = HashSet<String>()
+
+        for (i in 0 until sources.length()) {
+            val src = sources.optJSONObject(i) ?: continue
+            val label = src.optString("name").ifBlank { "Server ${i + 1}" }
+            val m3u8 = src.optString("m3u8").trim()
+            val embed = src.optString("embed").trim()
+            val sub = src.optString("sub").trim()
+
+            if (sub.isNotBlank() && emittedSubs.add(sub)) {
+                subtitleCallback(newSubtitleFile("Tiếng Việt", sub))
+            }
+
+            if (m3u8.isNotBlank()) {
+                callback(
+                    newExtractorLink(
+                        source = name,
+                        name = "$name • $label",
+                        url = m3u8,
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = "$mainUrl/"
+                        this.quality = Qualities.P1080.value
+                    }
+                )
+                found = true
+            } else if (embed.isNotBlank()) {
+                if (loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)) {
+                    found = true
+                }
+            }
+        }
+        return found
+    }
+}
