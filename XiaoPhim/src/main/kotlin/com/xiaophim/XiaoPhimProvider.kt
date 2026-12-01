@@ -425,7 +425,7 @@ class XiaoPhimProvider : MainAPI() {
         }
 
         val tvType = if (rawType == "hoathinh") TvType.Anime else TvType.TvSeries
-        return newTvSeriesLoadResponse(title, url, tvType, episodes) {
+        return newAnimeLoadResponse(title, url, tvType) {
             this.posterUrl = poster
             this.backgroundPosterUrl = background
             this.plot = plot
@@ -434,6 +434,9 @@ class XiaoPhimProvider : MainAPI() {
                 this.actors = rawActors.map { ActorData(Actor(it)) }
             }
             if (imdbId != null) addImdbId(imdbId)
+            if (episodes.isNotEmpty()) {
+                addEpisodes(DubStatus.Subbed, episodes)
+            }
         }
     }
 
@@ -464,8 +467,11 @@ class XiaoPhimProvider : MainAPI() {
                     ?.let { java.net.URLDecoder.decode(it, "UTF-8") } ?: ""
             }
 
-            if (sub.startsWith("http") && emittedSubs.add(sub)) {
-                subtitleCallback(newSubtitleFile("Tiếng Việt", sub))
+            if (sub.startsWith("http") &&
+                !sub.contains("secure-play/media4k", ignoreCase = true) &&
+                emittedSubs.add(sub)
+            ) {
+                subtitleCallback(newSubtitleFile("Vietnamese", sub))
             }
 
             if (m3u8.startsWith("http")) {
