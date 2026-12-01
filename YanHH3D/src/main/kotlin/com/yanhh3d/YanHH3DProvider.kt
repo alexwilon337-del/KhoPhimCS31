@@ -5,6 +5,8 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -31,12 +33,13 @@ class YanHH3DProvider : MainAPI() {
                 "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     }
 
-    override var mainUrl = "https://yanhh3d.now"
+    override var mainUrl = "https://yanhh3d.you"
     override var name = "YanHH3D"
     override var lang = "vi"
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Anime, TvType.Movie, TvType.TvSeries)
 
+    private val shortLinkUrl = "https://bit.ly/yanhh3d"
     private val domainConfigUrl =
         "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/master/domains.json"
     private val domainConfigKey = "yanhh3d"
@@ -113,21 +116,69 @@ class YanHH3DProvider : MainAPI() {
         return emptyList()
     }
 
-    private val http: Requests by lazy {
-        val client = app.baseClient.newBuilder()
-            .dns(dohDns)
+    private val noRedirectClient: OkHttpClient by lazy {
+        dohClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
             .build()
-        Requests(client)
     }
 
-    private suspend fun ensureDomain() {
+    private val dohClient: OkHttpClient by lazy {
+        app.baseClient.newBuilder()
+            .dns(dohDns)
+            .build()
+    }
+
+    private val http: Requests by lazy {
+        Requests(dohClient)
+    }
+
+    private fun extractOrigin(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        val m = Regex("""^(https?://[^/?#]+)""", RegexOption.IGNORE_CASE).find(url.trim())
+        return m?.groupValues?.getOrNull(1)?.trimEnd('/')
+    }
+
+    private fun normalizeDomainUrl(url: String): String {
+        return url.replace(
+            Regex("""^https?://(?:www\.)?yanhh3d\.[^/]+""", RegexOption.IGNORE_CASE),
+            mainUrl
+        )
+    }
+
+    private suspend fun ensureDomain(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (lastDomainCheck != 0L && now - lastDomainCheck < 10 * 60 * 1000L) return
+        if (!force && lastDomainCheck != 0L && now - lastDomainCheck < 10 * 60 * 1000L) return
+
+        // 1. Ưu tiên lấy tên miền mới nhất từ link rút gọn chính thức bit.ly/yanhh3d
+        val fromShortLink = try {
+            withContext(Dispatchers.IO) {
+                val req = Request.Builder()
+                    .url(shortLinkUrl)
+                    .header("User-Agent", CHROME_UA)
+                    .build()
+                noRedirectClient.newCall(req).execute().use { resp ->
+                    val loc = resp.header("Location")
+                    extractOrigin(loc)
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (!fromShortLink.isNullOrBlank() && !fromShortLink.contains("bit.ly", ignoreCase = true)) {
+            mainUrl = fromShortLink
+            lastDomainCheck = now
+            return
+        }
+
+        // 2. Fallback sang domains.json trên GitHub
         try {
             val cfg = http.get("$domainConfigUrl?t=$now", timeout = 10L)
                 .parsedSafe<Map<String, String>>()
-            val d = cfg?.get(domainConfigKey)?.trim()?.trimEnd('/')
-            if (!d.isNullOrBlank() && d.startsWith("http")) {
+            val d = extractOrigin(cfg?.get(domainConfigKey))
+            if (!d.isNullOrBlank()) {
                 mainUrl = d
                 lastDomainCheck = now
             }
@@ -201,7 +252,8 @@ class YanHH3DProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         ensureDomain()
-        val doc = http.get(url, headers = headers).document
+        val targetUrl = normalizeDomainUrl(url)
+        val doc = http.get(targetUrl, headers = headers).document
         val title = doc.selectFirst("h1.film-name, .film-name")?.text()?.trim() ?: return null
         val img = doc.selectFirst(".anisc-poster img.film-poster-img")
         val poster = fixUrlNull(img?.attr("data-src")?.ifBlank { null } ?: img?.attr("src"))
@@ -216,14 +268,14 @@ class YanHH3DProvider : MainAPI() {
 
         val playBtns = doc.select("a.btn-play")
         val watchUrls = playBtns.mapNotNull { fixUrlNull(it.attr("href")) }.distinct()
-            .ifEmpty { listOf(url) }
+            .ifEmpty { listOf(targetUrl) }
 
         val dubMap = LinkedHashMap<Int, Episode>()
         val subMap = LinkedHashMap<Int, Episode>()
 
         for (watchUrl in watchUrls) {
             try {
-                val watchDoc = if (watchUrl == url) doc else http.get(watchUrl, headers = headers).document
+                val watchDoc = if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers).document
                 val isWatchUrlSub = watchUrl.contains("/sever2/", ignoreCase = true) ||
                     watchDoc.select("a.btn-play.active, .btn-play").any { it.text().contains("vietsub", ignoreCase = true) }
 
@@ -274,7 +326,7 @@ class YanHH3DProvider : MainAPI() {
         val dubEpisodes = dubMap.values.sortedBy { it.episode ?: Int.MAX_VALUE }
         val subEpisodes = subMap.values.sortedBy { it.episode ?: Int.MAX_VALUE }
 
-        return newAnimeLoadResponse(title, url, TvType.Anime) {
+        return newAnimeLoadResponse(title, targetUrl, TvType.Anime) {
             this.posterUrl = poster
             this.backgroundPosterUrl = background
             this.plot = plot
@@ -282,7 +334,7 @@ class YanHH3DProvider : MainAPI() {
             if (dubEpisodes.isNotEmpty()) addEpisodes(DubStatus.Dubbed, dubEpisodes)
             if (subEpisodes.isNotEmpty()) addEpisodes(DubStatus.Subbed, subEpisodes)
             if (dubEpisodes.isEmpty() && subEpisodes.isEmpty()) {
-                val fallbackUrl = watchUrls.firstOrNull() ?: url
+                val fallbackUrl = watchUrls.firstOrNull() ?: targetUrl
                 addEpisodes(
                     DubStatus.Subbed,
                     listOf(
@@ -549,7 +601,8 @@ class YanHH3DProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         ensureDomain()
-        val doc = http.get(data, headers = headers).document
+        val targetData = normalizeDomainUrl(data)
+        val doc = http.get(targetData, headers = headers).document
         val serverElements = doc.select(
             "#list_sv a[data-src], #list_sv button[data-src], " +
             ".list-severs a[data-src], a.btn3dsv[data-src], " +
@@ -609,7 +662,7 @@ class YanHH3DProvider : MainAPI() {
                     return@amap true
                 }
 
-                loadExtractor(srcUrl, data, subtitleCallback, callback)
+                loadExtractor(srcUrl, targetData, subtitleCallback, callback)
             } catch (_: Exception) {
                 false
             }
