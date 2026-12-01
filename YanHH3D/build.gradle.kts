@@ -1,4 +1,4 @@
-version = 10
+version = 11
 
 android {
     namespace = "com.yanhh3d"

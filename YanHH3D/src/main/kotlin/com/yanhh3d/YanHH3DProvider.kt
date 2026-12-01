@@ -392,14 +392,16 @@ class YanHH3DProvider : MainAPI() {
         val lower = label.lowercase()
         val is4k = lower.contains("4k") || lower.contains("2160")
         val is1080 = lower.contains("1080")
-        val isFast = label.endsWith("-") || srcUrl.contains("play-fb") || srcUrl.contains("fbcdn") || srcUrl.contains("tiktok")
+        val isFb = srcUrl.contains("play-fb", true) || srcUrl.contains("fbcdn", true)
+        val isTikTok = label.endsWith("-") || srcUrl.contains("tiktok", true)
+        val isStreamc = srcUrl.contains("streamc", true)
         return when {
-            is4k && isFast -> 100 // 4K CDN Siêu Mượt / Nhanh lên đầu tiên
-            is4k -> 90          // 4K gốc / StreamC
-            is1080 && isFast -> 80
-            is1080 -> 70
-            isFast -> 60
-            else -> 10
+            is4k && isTikTok -> 100 // 4K TikTok CDN lên đầu
+            isFb -> 95               // FB CDN siêu mượt
+            is1080 && isTikTok -> 90 // 1080 TikTok CDN
+            isTikTok -> 80
+            isStreamc -> 60
+            else -> 10               // Defifa / proxy chậm xuống cuối
         }
     }
 
@@ -414,6 +416,7 @@ class YanHH3DProvider : MainAPI() {
         val isTikTok = rawLabel.endsWith("-") ||
             streamUrl.contains("tiktokcdn.com", ignoreCase = true)
         val isStreamc = srcUrl.contains("streamc", ignoreCase = true)
+        val isDefifa = !isFb && !isTikTok && !isStreamc && srcUrl.contains("streamrpt", ignoreCase = true)
 
         val serverLabel = when {
             isFb -> {
@@ -422,11 +425,12 @@ class YanHH3DProvider : MainAPI() {
             }
             isTikTok -> "$cleanName [TikTok CDN - Nhanh]"
             isStreamc -> "$cleanName [StreamC]"
+            isDefifa -> "$cleanName [Defifa - Dự phòng]"
             else -> cleanName.ifBlank { "Server" }
         }
 
         val baseQuality = qualityFromLabel(cleanName)
-        val finalQuality = if (baseQuality != Qualities.Unknown.value) {
+        val rawQuality = if (baseQuality != Qualities.Unknown.value) {
             baseQuality
         } else {
             when {
@@ -437,6 +441,8 @@ class YanHH3DProvider : MainAPI() {
                 else -> Qualities.P720.value
             }
         }
+        // Hạ chất lượng định danh của server Defifa chậm để Cloudstream ưu tiên chọn TikTok CDN / FB CDN trước
+        val finalQuality = if (isDefifa) minOf(rawQuality, Qualities.P480.value) else rawQuality
 
         return Pair(serverLabel, finalQuality)
     }
@@ -594,6 +600,14 @@ class YanHH3DProvider : MainAPI() {
         )
     }
 
+    private data class ResolvedLink(
+        val priority: Int,
+        val label: String,
+        val streamUrl: String,
+        val referer: String,
+        val quality: Int
+    )
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -617,7 +631,9 @@ class YanHH3DProvider : MainAPI() {
         }.distinctBy { it.second }
         .sortedByDescending { (rawLabel, srcUrl) -> getServerPriority(rawLabel, srcUrl) }
 
-        val results = servers.amap { (rawLabel, srcUrl) ->
+        var anyExternal = false
+        val resolvedLinks = servers.amap { (rawLabel, srcUrl) ->
+            val prio = getServerPriority(rawLabel, srcUrl)
             try {
                 // 1. Kiểm tra các dịch vụ embed phổ biến mà CloudStream có extractor sẵn
                 if (srcUrl.contains("dailymotion.com", ignoreCase = true) ||
@@ -627,7 +643,10 @@ class YanHH3DProvider : MainAPI() {
                     srcUrl.contains("ok.ru", ignoreCase = true) ||
                     srcUrl.contains("vk.com", ignoreCase = true)
                 ) {
-                    if (loadExtractor(srcUrl, "$mainUrl/", subtitleCallback, callback)) return@amap true
+                    if (loadExtractor(srcUrl, "$mainUrl/", subtitleCallback, callback)) {
+                        anyExternal = true
+                    }
+                    return@amap null
                 }
 
                 // 2. StreamC host (AES-GCM hoặc WebView intercept)
@@ -635,38 +654,41 @@ class YanHH3DProvider : MainAPI() {
                     val streamUrl = resolveStreamcEmbed(srcUrl)
                     if (streamUrl != null) {
                         val (label, quality) = classifyServer(rawLabel, srcUrl, streamUrl)
-                        emitStreamLink(callback, label, streamUrl, srcUrl, quality)
-                        return@amap true
+                        return@amap ResolvedLink(prio, label, streamUrl, srcUrl, quality)
                     }
                 }
 
                 // 3. Nếu là file mp4 trực tiếp (không shortcut .m3u8 vì một số embed như streamrpt1 dùng đuôi .m3u8 nhưng trả HTML)
                 if (srcUrl.contains(".mp4", ignoreCase = true) && !srcUrl.contains("streamrpt", ignoreCase = true)) {
                     val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
-                    emitStreamLink(callback, label, srcUrl, "$mainUrl/", quality)
-                    return@amap true
+                    return@amap ResolvedLink(prio, label, srcUrl, "$mainUrl/", quality)
                 }
 
                 // 4. Fetch trang embed / server để giải mã link
                 val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 15L).text
                 if (resText.trimStart().startsWith("#EXTM3U")) {
                     val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
-                    emitStreamLink(callback, label, srcUrl, "$mainUrl/", quality)
-                    return@amap true
+                    return@amap ResolvedLink(prio, label, srcUrl, "$mainUrl/", quality)
                 }
 
                 val extracted = extractStreamUrlFromHtml(srcUrl, resText)
                 if (extracted != null) {
                     val (label, quality) = classifyServer(rawLabel, srcUrl, extracted)
-                    emitStreamLink(callback, label, extracted, srcUrl, quality)
-                    return@amap true
+                    return@amap ResolvedLink(prio, label, extracted, srcUrl, quality)
                 }
 
-                loadExtractor(srcUrl, targetData, subtitleCallback, callback)
+                if (loadExtractor(srcUrl, targetData, subtitleCallback, callback)) {
+                    anyExternal = true
+                }
+                null
             } catch (_: Exception) {
-                false
+                null
             }
+        }.filterNotNull().sortedByDescending { it.priority }
+
+        for (link in resolvedLinks) {
+            emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality)
         }
-        return results.any { it }
+        return resolvedLinks.isNotEmpty() || anyExternal
     }
 }

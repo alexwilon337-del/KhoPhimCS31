@@ -32,6 +32,9 @@ class NguonCProvider : MainAPI() {
         // Nếu NguonC đổi tên miền thì chỉ cần sửa dòng này
         const val SITE = "https://phim.nguonc.com"
         private const val TMDB_API_KEY = "e6333b32409e02a4a6eba6fb7ff866bb"
+        private const val CHROME_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     }
 
     override var mainUrl = SITE
@@ -863,6 +866,10 @@ class NguonCProvider : MainAPI() {
                     ) {
                         this.referer = "$SITE/"
                         this.quality = Qualities.Unknown.value
+                        this.headers = mapOf(
+                            "User-Agent" to CHROME_UA,
+                            "Referer" to "$SITE/"
+                        )
                     }
                 )
                 found = true
@@ -873,12 +880,13 @@ class NguonCProvider : MainAPI() {
                         useOkhttp = false,
                         timeout = 15_000L
                     )
-                    val intercepted = app.get(embed, referer = "$SITE/", interceptor = resolver).url
+                    val intercepted = http.get(embed, referer = "$SITE/", interceptor = resolver).url
                     intercepted.takeIf { it != embed && (it.contains("/eyJ") || it.contains(".m3u8")) }
                 } catch (_: Exception) {
                     null
                 }
                 if (streamUrl != null) {
+                    val embedOrigin = Regex("""^(https?://[^/]+)""").find(embed)?.groupValues?.getOrNull(1) ?: SITE
                     callback(
                         newExtractorLink(
                             source = name,
@@ -888,6 +896,11 @@ class NguonCProvider : MainAPI() {
                         ) {
                             this.referer = embed
                             this.quality = Qualities.Unknown.value
+                            this.headers = mapOf(
+                                "User-Agent" to CHROME_UA,
+                                "Referer" to embed,
+                                "Origin" to embedOrigin
+                            )
                         }
                     )
                     found = true
