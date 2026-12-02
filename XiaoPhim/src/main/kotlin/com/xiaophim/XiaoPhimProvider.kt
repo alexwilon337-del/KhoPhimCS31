@@ -322,6 +322,13 @@ class XiaoPhimProvider : MainAPI() {
             Regex("""\btm\b""").containsMatchIn(lower)
     }
 
+    private fun is4kServer(hint: String, m3u8: String): Boolean {
+        val lower = hint.lowercase()
+        return lower.contains("4k") ||
+            lower.contains("2160") ||
+            m3u8.contains("media4k", ignoreCase = true)
+    }
+
     private fun JSONArray.addUniqueSource(
         seen: HashSet<String>,
         name: String,
@@ -330,8 +337,7 @@ class XiaoPhimProvider : MainAPI() {
         sub: String
     ) {
         val key = m3u8.ifBlank { embed }
-        if (key.isBlank() || m3u8.contains("secure-play/media4k", ignoreCase = true)) return
-        if (!seen.add(key)) return
+        if (key.isBlank() || !seen.add(key)) return
         put(
             JSONObject().apply {
                 put("name", name)
@@ -342,11 +348,22 @@ class XiaoPhimProvider : MainAPI() {
         )
     }
 
-    private fun splitEpisodeSources(ep: JSONObject): Pair<String?, String?> {
-        val subSources = JSONArray()
-        val dubSources = JSONArray()
-        val seenSub = HashSet<String>()
-        val seenDub = HashSet<String>()
+    private data class FourGroupPayloads(
+        val hdSub: String?,
+        val hdDub: String?,
+        val k4Sub: String?,
+        val k4Dub: String?
+    )
+
+    private fun splitEpisodeFourGroups(ep: JSONObject): FourGroupPayloads {
+        val hdSubArr = JSONArray()
+        val hdDubArr = JSONArray()
+        val k4SubArr = JSONArray()
+        val k4DubArr = JSONArray()
+        val seenHdSub = HashSet<String>()
+        val seenHdDub = HashSet<String>()
+        val seenK4Sub = HashSet<String>()
+        val seenK4Dub = HashSet<String>()
 
         val epSub = ep.str("subtitle_url") ?: ""
         val versions = ep.optJSONArray("versions")
@@ -360,16 +377,20 @@ class XiaoPhimProvider : MainAPI() {
                 val hint = listOfNotNull(
                     v.str("name"),
                     v.str("display_name"),
-                    v.str("server_name")
+                    v.str("server_name"),
+                    v.str("server_key")
                 ).joinToString(" ")
                 val m3u8 = v.str("link_m3u8") ?: ""
                 val embed = v.str("link_embed") ?: ""
                 val sub = v.str("subtitle_url") ?: epSub
 
-                if (isDubServer(hint)) {
-                    dubSources.addUniqueSource(seenDub, vName, m3u8, embed, "")
-                } else {
-                    subSources.addUniqueSource(seenSub, vName, m3u8, embed, sub)
+                val isDub = isDubServer(hint)
+                val is4k = is4kServer(hint, m3u8)
+                when {
+                    is4k && isDub -> k4DubArr.addUniqueSource(seenK4Dub, vName, m3u8, embed, "")
+                    is4k && !isDub -> k4SubArr.addUniqueSource(seenK4Sub, vName, m3u8, embed, sub)
+                    !is4k && isDub -> hdDubArr.addUniqueSource(seenHdDub, vName, m3u8, embed, "")
+                    else -> hdSubArr.addUniqueSource(seenHdSub, vName, m3u8, embed, sub)
                 }
             }
         }
@@ -377,17 +398,23 @@ class XiaoPhimProvider : MainAPI() {
         val topM3u8 = ep.str("link_m3u8") ?: ""
         val topEmbed = ep.str("link_embed") ?: ""
         val topKey = topM3u8.ifBlank { topEmbed }
-        if (topKey.isNotBlank() && !seenDub.contains(topKey)) {
-            subSources.addUniqueSource(seenSub, "Server Chính", topM3u8, topEmbed, epSub)
+        if (topKey.isNotBlank() && !seenHdDub.contains(topKey) && !seenK4Dub.contains(topKey)) {
+            if (is4kServer("", topM3u8)) {
+                k4SubArr.addUniqueSource(seenK4Sub, "Server 4K", topM3u8, topEmbed, epSub)
+            } else {
+                hdSubArr.addUniqueSource(seenHdSub, "Server Chính", topM3u8, topEmbed, epSub)
+            }
         }
 
-        val subPayload = if (subSources.length() > 0) {
-            JSONObject().put("sources", subSources).toString()
-        } else null
-        val dubPayload = if (dubSources.length() > 0) {
-            JSONObject().put("sources", dubSources).toString()
-        } else null
-        return subPayload to dubPayload
+        fun toJsonOrNull(arr: JSONArray): String? =
+            if (arr.length() > 0) JSONObject().put("sources", arr).toString() else null
+
+        return FourGroupPayloads(
+            hdSub = toJsonOrNull(hdSubArr),
+            hdDub = toJsonOrNull(hdDubArr),
+            k4Sub = toJsonOrNull(k4SubArr),
+            k4Dub = toJsonOrNull(k4DubArr)
+        )
     }
 
     override suspend fun load(url: String): LoadResponse? {
@@ -418,14 +445,28 @@ class XiaoPhimProvider : MainAPI() {
             ?.mapNotNull { it.trim().takeIf { a -> a.isNotEmpty() } }
             ?: emptyList()
 
-        val subEpisodes = ArrayList<Episode>()
-        val dubEpisodes = ArrayList<Episode>()
+        val allEpisodes = ArrayList<Episode>()
+        val seasonNames = ArrayList<SeasonData>()
         val seasonsArr = movie?.optJSONArray("seasons")
+        val multiSeason = (seasonsArr?.length() ?: 1) > 1
+
         if (seasonsArr != null) {
             for (sIdx in 0 until seasonsArr.length()) {
                 val seasonObj = seasonsArr.optJSONObject(sIdx) ?: continue
                 val seasonNum = seasonObj.optInt("season_number", sIdx + 1)
                 val epsArr = seasonObj.optJSONArray("episodes") ?: continue
+
+                val baseSeason = sIdx * 4
+                val sHdSub = baseSeason + 1
+                val sHdDub = baseSeason + 2
+                val s4kSub = baseSeason + 3
+                val s4kDub = baseSeason + 4
+
+                var hasHdSub = false
+                var hasHdDub = false
+                var has4kSub = false
+                var has4kDub = false
+
                 for (eIdx in 0 until epsArr.length()) {
                     val ep = epsArr.optJSONObject(eIdx) ?: continue
                     val epNum = ep.optInt("episode_number", eIdx + 1)
@@ -436,38 +477,55 @@ class XiaoPhimProvider : MainAPI() {
                         epRawName.isNotEmpty() -> epRawName
                         else -> "Tập $epNum"
                     }
-                    val (subPayload, dubPayload) = splitEpisodeSources(ep)
-                    if (subPayload != null) {
-                        subEpisodes.add(
-                            newEpisode(subPayload) {
-                                this.name = epLabel
-                                this.episode = epNum
-                                this.season = seasonNum
-                            }
-                        )
+                    val groups = splitEpisodeFourGroups(ep)
+                    groups.hdSub?.let { payload ->
+                        hasHdSub = true
+                        allEpisodes.add(newEpisode(payload) {
+                            this.name = epLabel
+                            this.episode = epNum
+                            this.season = sHdSub
+                        })
                     }
-                    if (dubPayload != null) {
-                        dubEpisodes.add(
-                            newEpisode(dubPayload) {
-                                this.name = epLabel
-                                this.episode = epNum
-                                this.season = seasonNum
-                            }
-                        )
+                    groups.hdDub?.let { payload ->
+                        hasHdDub = true
+                        allEpisodes.add(newEpisode(payload) {
+                            this.name = epLabel
+                            this.episode = epNum
+                            this.season = sHdDub
+                        })
+                    }
+                    groups.k4Sub?.let { payload ->
+                        has4kSub = true
+                        allEpisodes.add(newEpisode(payload) {
+                            this.name = epLabel
+                            this.episode = epNum
+                            this.season = s4kSub
+                        })
+                    }
+                    groups.k4Dub?.let { payload ->
+                        has4kDub = true
+                        allEpisodes.add(newEpisode(payload) {
+                            this.name = epLabel
+                            this.episode = epNum
+                            this.season = s4kDub
+                        })
                     }
                 }
+
+                val prefix = if (multiSeason) "Phần $seasonNum • " else ""
+                if (hasHdSub) seasonNames.add(SeasonData(sHdSub, "${prefix}HD Phụ Đề"))
+                if (hasHdDub) seasonNames.add(SeasonData(sHdDub, "${prefix}HD Thuyết Minh"))
+                if (has4kSub) seasonNames.add(SeasonData(s4kSub, "${prefix}4K Phụ Đề"))
+                if (has4kDub) seasonNames.add(SeasonData(s4kDub, "${prefix}4K Thuyết Minh"))
             }
         }
 
         val rawType = (movie?.str("type") ?: "").lowercase()
-        val isSingle = (rawType == "single" ||
-            (subEpisodes.size <= 1 && dubEpisodes.size <= 1 &&
-                (subEpisodes.firstOrNull()?.name == "Full" || dubEpisodes.firstOrNull()?.name == "Full"))) &&
-            (seasonsArr?.length() ?: 1) <= 1
+        val isSingle = (rawType == "single" || allEpisodes.all { it.name == "Full" }) &&
+            !multiSeason && seasonNames.size <= 1
 
-        if (isSingle && (subEpisodes.size + dubEpisodes.size == 1)) {
-            val onlyEp = subEpisodes.firstOrNull() ?: dubEpisodes.first()
-            return newMovieLoadResponse(title, url, TvType.Movie, onlyEp.data) {
+        if (isSingle && allEpisodes.size == 1) {
+            return newMovieLoadResponse(title, url, TvType.Movie, allEpisodes[0].data) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = background
                 this.plot = plot
@@ -480,7 +538,7 @@ class XiaoPhimProvider : MainAPI() {
         }
 
         val tvType = if (rawType == "hoathinh") TvType.Anime else TvType.TvSeries
-        return newAnimeLoadResponse(title, url, tvType) {
+        return newTvSeriesLoadResponse(title, url, tvType, allEpisodes) {
             this.posterUrl = poster
             this.backgroundPosterUrl = background
             this.plot = plot
@@ -489,11 +547,8 @@ class XiaoPhimProvider : MainAPI() {
                 this.actors = rawActors.map { ActorData(Actor(it)) }
             }
             if (imdbId != null) addImdbId(imdbId)
-            if (dubEpisodes.isNotEmpty()) {
-                addEpisodes(DubStatus.Dubbed, dubEpisodes)
-            }
-            if (subEpisodes.isNotEmpty()) {
-                addEpisodes(DubStatus.Subbed, subEpisodes)
+            if (seasonNames.isNotEmpty()) {
+                addSeasonNames(seasonNames)
             }
         }
     }
