@@ -2,7 +2,6 @@ package com.kkanime
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
-import com.lagradost.cloudstream3.LoadResponse.Companion.addTmdbId
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
 import okhttp3.Dns
@@ -250,7 +249,6 @@ class KKAnimeProvider : MainAPI() {
         }
 
         val tmdbObj = movie.optJSONObject("tmdb")
-        val tmdbId = tmdbObj?.str("id")?.toIntOrNull()
         val seasonHint = tmdbObj?.optInt("season", 0)?.takeIf { it > 0 } ?: 1
         val imdbId = movie.optJSONObject("imdb")?.str("id")?.takeIf { it.startsWith("tt") }
 
@@ -291,7 +289,6 @@ class KKAnimeProvider : MainAPI() {
                 this.year = year
                 this.tags = tags
                 this.actors = actors
-                if (tmdbId != null) addTmdbId(tmdbId.toString())
                 if (imdbId != null) addImdbId(imdbId)
             }
         }
@@ -327,7 +324,6 @@ class KKAnimeProvider : MainAPI() {
             this.year = year
             this.tags = tags
             this.actors = actors
-            if (tmdbId != null) addTmdbId(tmdbId.toString())
             if (imdbId != null) addImdbId(imdbId)
             if (dubEpisodes.isNotEmpty()) addEpisodes(DubStatus.Dubbed, dubEpisodes)
             if (subEpisodes.isNotEmpty()) addEpisodes(DubStatus.Subbed, subEpisodes)
