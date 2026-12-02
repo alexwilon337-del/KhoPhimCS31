@@ -178,7 +178,7 @@ class XiaoPhimProvider : MainAPI() {
         val sep = if (request.data.contains("?")) "&" else "?"
         val doc = http.get("$mainUrl${request.data}${sep}page=$page", headers = headers, timeout = 15L).document
         val items = doc.select(".sw-item").mapNotNull { toSearchResponse(it) }
-        val hasNext = items.size >= 24
+        val hasNext = items.size >= 20
         return newHomePageResponse(request.name, items, hasNext)
     }
 
