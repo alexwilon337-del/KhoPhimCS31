@@ -449,6 +449,7 @@ class XiaoPhimProvider : MainAPI() {
         val seasonNames = ArrayList<SeasonData>()
         val seasonsArr = movie?.optJSONArray("seasons")
         val multiSeason = (seasonsArr?.length() ?: 1) > 1
+        var nextSeasonIndex = 1
 
         if (seasonsArr != null) {
             for (sIdx in 0 until seasonsArr.length()) {
@@ -456,16 +457,10 @@ class XiaoPhimProvider : MainAPI() {
                 val seasonNum = seasonObj.optInt("season_number", sIdx + 1)
                 val epsArr = seasonObj.optJSONArray("episodes") ?: continue
 
-                val baseSeason = sIdx * 4
-                val sHdSub = baseSeason + 1
-                val sHdDub = baseSeason + 2
-                val s4kSub = baseSeason + 3
-                val s4kDub = baseSeason + 4
-
-                var hasHdSub = false
-                var hasHdDub = false
-                var has4kSub = false
-                var has4kDub = false
+                val hdSubEps = ArrayList<Episode>()
+                val hdDubEps = ArrayList<Episode>()
+                val k4SubEps = ArrayList<Episode>()
+                val k4DubEps = ArrayList<Episode>()
 
                 for (eIdx in 0 until epsArr.length()) {
                     val ep = epsArr.optJSONObject(eIdx) ?: continue
@@ -479,44 +474,45 @@ class XiaoPhimProvider : MainAPI() {
                     }
                     val groups = splitEpisodeFourGroups(ep)
                     groups.hdSub?.let { payload ->
-                        hasHdSub = true
-                        allEpisodes.add(newEpisode(payload) {
+                        hdSubEps.add(newEpisode(payload) {
                             this.name = epLabel
                             this.episode = epNum
-                            this.season = sHdSub
                         })
                     }
                     groups.hdDub?.let { payload ->
-                        hasHdDub = true
-                        allEpisodes.add(newEpisode(payload) {
+                        hdDubEps.add(newEpisode(payload) {
                             this.name = epLabel
                             this.episode = epNum
-                            this.season = sHdDub
                         })
                     }
                     groups.k4Sub?.let { payload ->
-                        has4kSub = true
-                        allEpisodes.add(newEpisode(payload) {
+                        k4SubEps.add(newEpisode(payload) {
                             this.name = epLabel
                             this.episode = epNum
-                            this.season = s4kSub
                         })
                     }
                     groups.k4Dub?.let { payload ->
-                        has4kDub = true
-                        allEpisodes.add(newEpisode(payload) {
+                        k4DubEps.add(newEpisode(payload) {
                             this.name = epLabel
                             this.episode = epNum
-                            this.season = s4kDub
                         })
                     }
                 }
 
                 val prefix = if (multiSeason) "Phần $seasonNum • " else ""
-                if (hasHdSub) seasonNames.add(SeasonData(sHdSub, "${prefix}HD Phụ Đề"))
-                if (hasHdDub) seasonNames.add(SeasonData(sHdDub, "${prefix}HD Thuyết Minh"))
-                if (has4kSub) seasonNames.add(SeasonData(s4kSub, "${prefix}4K Phụ Đề"))
-                if (has4kDub) seasonNames.add(SeasonData(s4kDub, "${prefix}4K Thuyết Minh"))
+                val groupList = listOf(
+                    "${prefix}HD Phụ Đề" to hdSubEps,
+                    "${prefix}HD Thuyết Minh" to hdDubEps,
+                    "${prefix}4K Phụ Đề" to k4SubEps,
+                    "${prefix}4K Thuyết Minh" to k4DubEps
+                )
+                for ((groupLabel, eps) in groupList) {
+                    if (eps.isEmpty()) continue
+                    val assignedSeason = nextSeasonIndex++
+                    eps.forEach { it.season = assignedSeason }
+                    allEpisodes.addAll(eps)
+                    seasonNames.add(SeasonData(assignedSeason, groupLabel))
+                }
             }
         }
 
