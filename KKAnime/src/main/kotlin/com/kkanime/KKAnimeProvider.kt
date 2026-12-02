@@ -357,8 +357,9 @@ class KKAnimeProvider : MainAPI() {
                         url = m3u8,
                         type = ExtractorLinkType.M3U8
                     ) {
-                        this.referer = "$mainUrl/"
+                        this.referer = ""
                         this.quality = Qualities.P1080.value
+                        this.headers = mapOf("User-Agent" to CHROME_UA)
                     }
                 )
                 found = true

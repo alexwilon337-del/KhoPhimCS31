@@ -563,9 +563,21 @@ class XiaoPhimProvider : MainAPI() {
 
         var found = false
         val emittedSubs = HashSet<String>()
-
+        val sourceList = ArrayList<JSONObject>(sources.length())
         for (i in 0 until sources.length()) {
-            val src = sources.optJSONObject(i) ?: continue
+            sources.optJSONObject(i)?.let { sourceList.add(it) }
+        }
+        // Ưu tiên streamvsmov (CDN nhanh) lên trước, secure-play xuống cuối
+        sourceList.sortByDescending { src ->
+            val u = (src.str("m3u8") ?: src.str("embed") ?: "").lowercase()
+            when {
+                u.contains("streamvsmov") -> 100
+                u.contains("secure-play/media4k") -> 1
+                else -> 50
+            }
+        }
+
+        for ((i, src) in sourceList.withIndex()) {
             val label = src.str("name") ?: "Server ${i + 1}"
             val rawM3u8 = src.str("m3u8") ?: ""
             val embed = src.str("embed") ?: ""
@@ -593,6 +605,10 @@ class XiaoPhimProvider : MainAPI() {
                     ) {
                         this.referer = "$mainUrl/"
                         this.quality = Qualities.P1080.value
+                        this.headers = mapOf(
+                            "User-Agent" to CHROME_UA,
+                            "Referer" to "$mainUrl/"
+                        )
                     }
                 )
                 found = true

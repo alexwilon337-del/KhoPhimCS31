@@ -664,8 +664,8 @@ class YanHH3DProvider : MainAPI() {
                     return@amap ResolvedLink(prio, label, srcUrl, "$mainUrl/", quality)
                 }
 
-                // 4. Fetch trang embed / server để giải mã link
-                val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 15L).text
+                // 4. Fetch trang embed / server để giải mã link (timeout 8s để server chậm không kéo dài thời gian mở phim)
+                val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 8L).text
                 if (resText.trimStart().startsWith("#EXTM3U")) {
                     val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
                     return@amap ResolvedLink(prio, label, srcUrl, "$mainUrl/", quality)
