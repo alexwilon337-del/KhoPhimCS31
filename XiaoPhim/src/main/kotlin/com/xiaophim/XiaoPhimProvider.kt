@@ -419,7 +419,7 @@ class XiaoPhimProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         ensureDomain()
-        val html = http.get(url, headers = headers, timeout = 15L).text
+        val html = http.get(url, headers = headers, timeout = 25L).text
         val doc = org.jsoup.Jsoup.parse(html)
 
         val movie = extractMovieJsonFromHtml(doc)
@@ -584,8 +584,14 @@ class XiaoPhimProvider : MainAPI() {
             val sub = src.str("sub") ?: ""
 
             val m3u8 = rawM3u8.ifBlank {
-                Regex("""[?&]url=(https?://[^&]+)""").find(embed)?.groupValues?.getOrNull(1)
-                    ?.let { java.net.URLDecoder.decode(it, "UTF-8") } ?: ""
+                val fromQuery = Regex("""[?&]url=(https?://[^&]+)""").find(embed)?.groupValues?.getOrNull(1)
+                    ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+                when {
+                    !fromQuery.isNullOrBlank() -> fromQuery
+                    embed.contains("streamvsmov.com/video/", ignoreCase = true) ->
+                        "${embed.trimEnd('/')}/master.m3u8"
+                    else -> ""
+                }
             }
 
             if (sub.startsWith("http") &&
