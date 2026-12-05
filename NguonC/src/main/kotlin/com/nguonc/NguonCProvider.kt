@@ -357,10 +357,12 @@ class NguonCProvider : MainAPI() {
                 tmdbId = tmdbObj?.optInt("id", 0) ?: 0
                 tmdbType = tmdbObj?.optString("type")?.lowercase()?.ifBlank { null }
 
-                if (tmdbId <= 0 && !imdbId.isNullOrBlank()) {
-                    findTmdbByImdb(imdbId)?.let { (id, type) ->
-                        tmdbId = id
-                        tmdbType = type
+                if (tmdbId <= 0) {
+                    imdbId?.takeIf { it.isNotBlank() }?.let { safeImdb ->
+                        findTmdbByImdb(safeImdb)?.let { (id, type) ->
+                            tmdbId = id
+                            tmdbType = type
+                        }
                     }
                 }
 
