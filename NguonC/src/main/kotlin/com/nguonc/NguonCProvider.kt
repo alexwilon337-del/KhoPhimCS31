@@ -8,8 +8,6 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addMalId
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -411,19 +409,18 @@ class NguonCProvider : MainAPI() {
                 }
 
                 if ((isAnimeHint || hasAnimationGenre) && !isSingleMovie) {
-                    coroutineScope {
-                        val armDef = if (tmdbId > 0) async { armByTmdb(tmdbId, seasonHint) } else null
-                        val animeQuery = (origName ?: tmdbOrigName)
-                            ?.replace(Regex("""\s*\([^)]*\)\s*$"""), "")
-                            ?.trim()
-                        val aniDef = if (!animeQuery.isNullOrBlank()) async { aniListByTitle(animeQuery) } else null
-
-                        armDef?.await()?.let { (mal, ani) ->
+                    if (tmdbId > 0) {
+                        armByTmdb(tmdbId, seasonHint)?.let { (mal, ani) ->
                             malId = mal
                             aniListId = ani
                         }
-                        if (malId == null) {
-                            aniDef?.await()?.let { (mal, ani, romajiOrEng) ->
+                    }
+                    if (malId == null) {
+                        val animeQuery = (origName ?: tmdbOrigName)
+                            ?.replace(Regex("""\s*\([^)]*\)\s*$"""), "")
+                            ?.trim()
+                        if (!animeQuery.isNullOrBlank()) {
+                            aniListByTitle(animeQuery)?.let { (mal, ani, romajiOrEng) ->
                                 if (mal != null) malId = mal
                                 if (aniListId == null) aniListId = ani
                                 if (!romajiOrEng.isNullOrBlank()) aniEngName = romajiOrEng

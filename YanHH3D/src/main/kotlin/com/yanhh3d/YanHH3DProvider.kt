@@ -273,17 +273,9 @@ class YanHH3DProvider : MainAPI() {
         val dubMap = LinkedHashMap<Int, Episode>()
         val subMap = LinkedHashMap<Int, Episode>()
 
-        val watchDocs = watchUrls.amap { watchUrl ->
+        for (watchUrl in watchUrls) {
             try {
-                val watchDoc = if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers, timeout = 8L).document
-                watchUrl to watchDoc
-            } catch (_: Exception) {
-                null
-            }
-        }.filterNotNull()
-
-        for ((watchUrl, watchDoc) in watchDocs) {
-            try {
+                val watchDoc = if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers, timeout = 5L).document
                 val isWatchUrlSub = watchUrl.contains("/sever2/", ignoreCase = true) ||
                     watchDoc.select("a.btn-play.active, .btn-play").any { it.text().contains("vietsub", ignoreCase = true) }
 
