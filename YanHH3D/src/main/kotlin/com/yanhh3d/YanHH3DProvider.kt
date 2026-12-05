@@ -120,8 +120,8 @@ class YanHH3DProvider : MainAPI() {
         dohClient.newBuilder()
             .followRedirects(false)
             .followSslRedirects(false)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(3, TimeUnit.SECONDS)
             .build()
     }
 
@@ -273,9 +273,17 @@ class YanHH3DProvider : MainAPI() {
         val dubMap = LinkedHashMap<Int, Episode>()
         val subMap = LinkedHashMap<Int, Episode>()
 
-        for (watchUrl in watchUrls) {
+        val watchDocs = watchUrls.amap { watchUrl ->
             try {
-                val watchDoc = if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers).document
+                val watchDoc = if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers, timeout = 8L).document
+                watchUrl to watchDoc
+            } catch (_: Exception) {
+                null
+            }
+        }.filterNotNull()
+
+        for ((watchUrl, watchDoc) in watchDocs) {
+            try {
                 val isWatchUrlSub = watchUrl.contains("/sever2/", ignoreCase = true) ||
                     watchDoc.select("a.btn-play.active, .btn-play").any { it.text().contains("vietsub", ignoreCase = true) }
 
@@ -508,7 +516,7 @@ class YanHH3DProvider : MainAPI() {
             val resolver = WebViewResolver(
                 interceptUrl = Regex("""(?:streamc|m3u8|/eyJ)"""),
                 useOkhttp = false,
-                timeout = 20_000L
+                timeout = 8_000L
             )
             val intercepted = http.get(embedUrl, referer = "$mainUrl/", interceptor = resolver).url
             intercepted.takeIf { it != embedUrl && (it.contains("/eyJ") || it.contains(".m3u8")) }
@@ -664,8 +672,8 @@ class YanHH3DProvider : MainAPI() {
                     return@amap ResolvedLink(prio, label, srcUrl, "$mainUrl/", quality)
                 }
 
-                // 4. Fetch trang embed / server để giải mã link (timeout 8s để server chậm không kéo dài thời gian mở phim)
-                val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 8L).text
+                // 4. Fetch trang embed / server để giải mã link (timeout 5s để server chậm không kéo dài thời gian mở phim)
+                val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 5L).text
                 if (resText.trimStart().startsWith("#EXTM3U")) {
                     val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
                     return@amap ResolvedLink(prio, label, srcUrl, "$mainUrl/", quality)

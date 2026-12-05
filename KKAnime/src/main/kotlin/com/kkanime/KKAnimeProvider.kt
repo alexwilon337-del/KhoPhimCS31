@@ -137,7 +137,7 @@ class KKAnimeProvider : MainAPI() {
         val now = System.currentTimeMillis()
         if (lastDomainCheck != 0L && now - lastDomainCheck < 10 * 60 * 1000L) return
         try {
-            val cfg = http.get("$domainConfigUrl?t=$now", timeout = 10L)
+            val cfg = http.get("$domainConfigUrl?t=$now", timeout = 3L)
                 .parsedSafe<Map<String, String>>()
             val d = cfg?.get(domainConfigKey)?.trim()?.trimEnd('/')
             if (!d.isNullOrBlank() && d.startsWith("http")) {

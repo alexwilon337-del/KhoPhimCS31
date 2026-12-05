@@ -8,6 +8,9 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addMalId
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -177,7 +180,7 @@ class NguonCProvider : MainAPI() {
             val text = app.get(
                 url = "https://api.themoviedb.org/3$path",
                 params = queryParams,
-                timeout = 10L
+                timeout = 3L
             ).text
             JSONObject(text)
         } catch (_: Exception) {
@@ -275,7 +278,7 @@ class NguonCProvider : MainAPI() {
         return try {
             val text = app.get(
                 "https://arm.haglund.dev/api/v2/themoviedb?id=$tmdbId",
-                timeout = 5L
+                timeout = 2L
             ).text.trim()
             if (!text.startsWith("[")) return null
             val arr = JSONArray(text)
@@ -313,7 +316,7 @@ class NguonCProvider : MainAPI() {
                 "https://graphql.anilist.co",
                 headers = mapOf("Accept" to "application/json", "Content-Type" to "application/json"),
                 requestBody = payload,
-                timeout = 5L
+                timeout = 2L
             ).text
             val media = JSONObject(text).optJSONObject("data")?.optJSONObject("Media") ?: return null
             val ani = if (media.isNull("id")) null else media.optInt("id", 0).takeIf { it > 0 }
@@ -351,82 +354,80 @@ class NguonCProvider : MainAPI() {
         var hasAnimationGenre = false
 
         try {
-            val tmdbObj = movie.optJSONObject("tmdb")
-            tmdbId = tmdbObj?.optInt("id", 0) ?: 0
-            tmdbType = tmdbObj?.optString("type")?.lowercase()?.ifBlank { null }
+            withTimeoutOrNull(2500L) {
+                val tmdbObj = movie.optJSONObject("tmdb")
+                tmdbId = tmdbObj?.optInt("id", 0) ?: 0
+                tmdbType = tmdbObj?.optString("type")?.lowercase()?.ifBlank { null }
 
-            if (tmdbId <= 0 && !imdbId.isNullOrBlank()) {
-                findTmdbByImdb(imdbId)?.let { (id, type) ->
-                    tmdbId = id
-                    tmdbType = type
-                }
-            }
-
-            if (tmdbId <= 0) {
-                val query = origName ?: title
-                if (!query.isNullOrBlank()) {
-                    val hint = if (isSingleMovie) "movie" else null
-                    searchTmdbMulti(query, year, hint)?.let { (id, type) ->
+                if (tmdbId <= 0 && !imdbId.isNullOrBlank()) {
+                    findTmdbByImdb(imdbId)?.let { (id, type) ->
                         tmdbId = id
                         tmdbType = type
                     }
                 }
-            }
 
-            if (tmdbId > 0) {
-                val type = tmdbType ?: if (isSingleMovie) "movie" else "tv"
-                tmdbType = type
-                val detailJson = tmdbGet(
-                    "/$type/$tmdbId",
-                    mapOf("language" to "vi-VN", "append_to_response" to "credits,external_ids")
-                )
-                if (detailJson != null) {
-                    if (imdbId.isNullOrBlank()) {
-                        imdbId = detailJson.optJSONObject("external_ids")
-                            ?.optString("imdb_id")?.trim()?.ifBlank { null }
-                    }
-                    duration = detailJson.optInt("runtime", 0).takeIf { it > 0 }
-                        ?: detailJson.optJSONArray("episode_run_time")
-                            ?.optInt(0, 0)?.takeIf { it > 0 }
-                    val genres = detailJson.optJSONArray("genres")
-                    if (genres != null) {
-                        for (i in 0 until genres.length()) {
-                            if (genres.optJSONObject(i)?.optInt("id", 0) == 16) {
-                                hasAnimationGenre = true
-                                break
-                            }
+                if (tmdbId <= 0) {
+                    val query = origName ?: title
+                    if (!query.isNullOrBlank()) {
+                        val hint = if (isSingleMovie) "movie" else null
+                        searchTmdbMulti(query, year, hint)?.let { (id, type) ->
+                            tmdbId = id
+                            tmdbType = type
                         }
                     }
-                    tmdbOrigName = detailJson.str("original_name") ?: detailJson.str("original_title")
-
-                    var castList = parseCastList(
-                        detailJson.optJSONObject("credits")?.optJSONArray("cast")
-                    )
-                    if (castList.isEmpty()) {
-                        castList = parseCastList(
-                            tmdbGet("/$type/$tmdbId/credits")?.optJSONArray("cast")
-                        )
-                    }
-                    if (castList.isNotEmpty()) actors = castList
                 }
-            }
 
-            if ((isAnimeHint || hasAnimationGenre) && !isSingleMovie) {
                 if (tmdbId > 0) {
-                    armByTmdb(tmdbId, seasonHint)?.let { (mal, ani) ->
-                        malId = mal
-                        aniListId = ani
+                    val type = tmdbType ?: if (isSingleMovie) "movie" else "tv"
+                    tmdbType = type
+                    val detailJson = tmdbGet(
+                        "/$type/$tmdbId",
+                        mapOf("language" to "vi-VN", "append_to_response" to "credits,external_ids")
+                    )
+                    if (detailJson != null) {
+                        if (imdbId.isNullOrBlank()) {
+                            imdbId = detailJson.optJSONObject("external_ids")
+                                ?.optString("imdb_id")?.trim()?.ifBlank { null }
+                        }
+                        duration = detailJson.optInt("runtime", 0).takeIf { it > 0 }
+                            ?: detailJson.optJSONArray("episode_run_time")
+                                ?.optInt(0, 0)?.takeIf { it > 0 }
+                        val genres = detailJson.optJSONArray("genres")
+                        if (genres != null) {
+                            for (i in 0 until genres.length()) {
+                                if (genres.optJSONObject(i)?.optInt("id", 0) == 16) {
+                                    hasAnimationGenre = true
+                                    break
+                                }
+                            }
+                        }
+                        tmdbOrigName = detailJson.str("original_name") ?: detailJson.str("original_title")
+
+                        val castList = parseCastList(
+                            detailJson.optJSONObject("credits")?.optJSONArray("cast")
+                        )
+                        if (castList.isNotEmpty()) actors = castList
                     }
                 }
-                if (malId == null) {
-                    val animeQuery = (origName ?: tmdbOrigName)
-                        ?.replace(Regex("""\s*\([^)]*\)\s*$"""), "")
-                        ?.trim()
-                    if (!animeQuery.isNullOrBlank()) {
-                        aniListByTitle(animeQuery)?.let { (mal, ani, romajiOrEng) ->
-                            if (mal != null) malId = mal
-                            if (aniListId == null) aniListId = ani
-                            if (!romajiOrEng.isNullOrBlank()) aniEngName = romajiOrEng
+
+                if ((isAnimeHint || hasAnimationGenre) && !isSingleMovie) {
+                    coroutineScope {
+                        val armDef = if (tmdbId > 0) async { armByTmdb(tmdbId, seasonHint) } else null
+                        val animeQuery = (origName ?: tmdbOrigName)
+                            ?.replace(Regex("""\s*\([^)]*\)\s*$"""), "")
+                            ?.trim()
+                        val aniDef = if (!animeQuery.isNullOrBlank()) async { aniListByTitle(animeQuery) } else null
+
+                        armDef?.await()?.let { (mal, ani) ->
+                            malId = mal
+                            aniListId = ani
+                        }
+                        if (malId == null) {
+                            aniDef?.await()?.let { (mal, ani, romajiOrEng) ->
+                                if (mal != null) malId = mal
+                                if (aniListId == null) aniListId = ani
+                                if (!romajiOrEng.isNullOrBlank()) aniEngName = romajiOrEng
+                            }
                         }
                     }
                 }
@@ -809,7 +810,7 @@ class NguonCProvider : MainAPI() {
                 ),
                 referer = embedUrl,
                 requestBody = requestBody,
-                timeout = 20L
+                timeout = 10L
             ).text
 
             val envelope = JSONObject(res)
@@ -849,9 +850,8 @@ class NguonCProvider : MainAPI() {
             return false
         }
 
-        var found = false
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
+        val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+        val results = items.amap { obj ->
             val serverName = obj.str("server") ?: name
             val m3u8 = obj.str("m3u8")
             val embed = obj.str("embed")
@@ -872,13 +872,13 @@ class NguonCProvider : MainAPI() {
                         )
                     }
                 )
-                found = true
+                true
             } else if (!embed.isNullOrBlank()) {
                 val streamUrl = resolveEmbed(embed) ?: try {
                     val resolver = WebViewResolver(
                         interceptUrl = Regex("""streamc\.xyz/eyJ|\.m3u8"""),
                         useOkhttp = false,
-                        timeout = 15_000L
+                        timeout = 10_000L
                     )
                     val intercepted = http.get(embed, referer = "$SITE/", interceptor = resolver).url
                     intercepted.takeIf { it != embed && (it.contains("/eyJ") || it.contains(".m3u8")) }
@@ -903,12 +903,14 @@ class NguonCProvider : MainAPI() {
                             )
                         }
                     )
-                    found = true
-                } else if (loadExtractor(embed, "$SITE/", subtitleCallback, callback)) {
-                    found = true
+                    true
+                } else {
+                    loadExtractor(embed, "$SITE/", subtitleCallback, callback)
                 }
+            } else {
+                false
             }
         }
-        return found
+        return results.any { it }
     }
 }
