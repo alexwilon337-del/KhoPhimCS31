@@ -16,6 +16,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.URLEncoder
 import java.net.UnknownHostException
@@ -103,7 +104,7 @@ class NguonCProvider : MainAPI() {
                 emptyList()
             }
             if (sysAddrs.isNotEmpty() && sysAddrs.none { it.isLoopbackAddress || it.isAnyLocalAddress }) {
-                return sysAddrs
+                return sysAddrs.sortedBy { if (it is Inet4Address) 0 else 1 }
             }
             val dohAddrs = resolveViaDoh(hostname)
             if (dohAddrs.isNotEmpty()) {
@@ -352,7 +353,7 @@ class NguonCProvider : MainAPI() {
         var hasAnimationGenre = false
 
         try {
-            withTimeoutOrNull(2500L) {
+            withTimeoutOrNull(1200L) {
                 val tmdbObj = movie.optJSONObject("tmdb")
                 tmdbId = tmdbObj?.optInt("id", 0) ?: 0
                 tmdbType = tmdbObj?.optString("type")?.lowercase()?.ifBlank { null }

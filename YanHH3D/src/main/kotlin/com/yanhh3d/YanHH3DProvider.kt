@@ -15,6 +15,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Element
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.URLEncoder
 import java.net.UnknownHostException
@@ -70,7 +71,7 @@ class YanHH3DProvider : MainAPI() {
                 emptyList()
             }
             if (sysAddrs.isNotEmpty() && sysAddrs.none { it.isLoopbackAddress || it.isAnyLocalAddress }) {
-                return sysAddrs
+                return sysAddrs.sortedBy { if (it is Inet4Address) 0 else 1 }
             }
             val dohAddrs = resolveViaDoh(hostname)
             if (dohAddrs.isNotEmpty()) {
@@ -150,7 +151,12 @@ class YanHH3DProvider : MainAPI() {
 
     private suspend fun ensureDomain(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (!force && lastDomainCheck != 0L && now - lastDomainCheck < 10 * 60 * 1000L) return
+        // Chỉ chặn kiểm tra tên miền khi buộc (lúc request lỗi), tránh làm chậm lần mở đầu tiên
+        if (!force) {
+            if (lastDomainCheck == 0L) lastDomainCheck = now
+            return
+        }
+        if (now - lastDomainCheck < 60 * 1000L) return
 
         // 1. Ưu tiên lấy tên miền mới nhất từ link rút gọn chính thức bit.ly/yanhh3d
         val fromShortLink = try {
@@ -235,8 +241,12 @@ class YanHH3DProvider : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        ensureDomain()
-        val doc = http.get("$mainUrl${request.data}?page=$page", headers = headers).document
+        val doc = try {
+            http.get("$mainUrl${request.data}?page=$page", headers = headers, timeout = 8L).document
+        } catch (e: Exception) {
+            ensureDomain(force = true)
+            http.get("$mainUrl${request.data}?page=$page", headers = headers, timeout = 8L).document
+        }
         val items = doc.select(".flw-item").mapNotNull { toSearchResponse(it) }
         val hasNext = doc.selectFirst("ul.pagination a[rel=next], .pagination .page-item.active + .page-item a") != null ||
             items.size >= 20
@@ -244,16 +254,25 @@ class YanHH3DProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        ensureDomain()
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val doc = http.get("$mainUrl/search?keysearch=$encoded", headers = headers).document
+        val doc = try {
+            http.get("$mainUrl/search?keysearch=$encoded", headers = headers, timeout = 8L).document
+        } catch (e: Exception) {
+            ensureDomain(force = true)
+            http.get("$mainUrl/search?keysearch=$encoded", headers = headers, timeout = 8L).document
+        }
         return doc.select(".flw-item").mapNotNull { toSearchResponse(it) }
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        ensureDomain()
-        val targetUrl = normalizeDomainUrl(url)
-        val doc = http.get(targetUrl, headers = headers).document
+        var targetUrl = normalizeDomainUrl(url)
+        val doc = try {
+            http.get(targetUrl, headers = headers, timeout = 8L).document
+        } catch (e: Exception) {
+            ensureDomain(force = true)
+            targetUrl = normalizeDomainUrl(url)
+            http.get(targetUrl, headers = headers, timeout = 8L).document
+        }
         val title = doc.selectFirst("h1.film-name, .film-name")?.text()?.trim() ?: return null
         val img = doc.selectFirst(".anisc-poster img.film-poster-img")
         val poster = fixUrlNull(img?.attr("data-src")?.ifBlank { null } ?: img?.attr("src"))
@@ -622,7 +641,7 @@ class YanHH3DProvider : MainAPI() {
             ".list-severs a[data-src], a.btn3dsv[data-src], " +
             "a[data-src], button[data-src]"
         )
-        val servers = serverElements.mapNotNull { el ->
+        val allServers = serverElements.mapNotNull { el ->
             val src = fixUrlNull(
                 el.attr("data-src").ifBlank { el.attr("data-url") }.ifBlank { el.attr("data-href") }
             )
@@ -630,6 +649,15 @@ class YanHH3DProvider : MainAPI() {
             else Pair(el.text().trim().ifBlank { "Server" }, src)
         }.distinctBy { it.second }
         .sortedByDescending { (rawLabel, srcUrl) -> getServerPriority(rawLabel, srcUrl) }
+
+        // Nếu đã có các server CDN nhanh (TikTok CDN `-` hoặc FB CDN `play-fb`), bỏ qua server chậm để mở phim tức thì
+        val fastServers = allServers.filter { (rawLabel, srcUrl) ->
+            rawLabel.endsWith("-") ||
+                srcUrl.contains("play-fb", true) ||
+                srcUrl.contains("fbcdn", true) ||
+                srcUrl.contains("tiktok", true)
+        }
+        val servers = if (fastServers.isNotEmpty()) fastServers else allServers
 
         var anyExternal = false
         val resolvedLinks = servers.amap { (rawLabel, srcUrl) ->

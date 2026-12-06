@@ -10,6 +10,7 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Element
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.URLEncoder
 import java.net.UnknownHostException
@@ -65,7 +66,7 @@ class XiaoPhimProvider : MainAPI() {
                 emptyList()
             }
             if (sysAddrs.isNotEmpty() && sysAddrs.none { it.isLoopbackAddress || it.isAnyLocalAddress }) {
-                return sysAddrs
+                return sysAddrs.sortedBy { if (it is Inet4Address) 0 else 1 }
             }
             val dohAddrs = resolveViaDoh(hostname)
             if (dohAddrs.isNotEmpty()) {
@@ -123,9 +124,13 @@ class XiaoPhimProvider : MainAPI() {
         "Referer" to "$mainUrl/"
     )
 
-    private suspend fun ensureDomain() {
+    private suspend fun ensureDomain(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (lastDomainCheck != 0L && now - lastDomainCheck < 10 * 60 * 1000L) return
+        if (!force) {
+            if (lastDomainCheck == 0L) lastDomainCheck = now
+            return
+        }
+        if (now - lastDomainCheck < 60 * 1000L) return
         try {
             val cfg = http.get("$domainConfigUrl?t=$now", timeout = 3L)
                 .parsedSafe<Map<String, String>>()
