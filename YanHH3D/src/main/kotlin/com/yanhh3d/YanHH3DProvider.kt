@@ -493,7 +493,7 @@ class YanHH3DProvider : MainAPI() {
                 ),
                 referer = embedUrl,
                 requestBody = postBody,
-                timeout = 25L
+                timeout = 4L
             ).text
 
             val envelope = JSONObject(res)
@@ -527,7 +527,7 @@ class YanHH3DProvider : MainAPI() {
             val resolver = WebViewResolver(
                 interceptUrl = Regex("""(?:streamc|m3u8|/eyJ)"""),
                 useOkhttp = false,
-                timeout = 8_000L
+                timeout = 4_000L
             )
             val intercepted = http.get(embedUrl, referer = "$mainUrl/", interceptor = resolver).url
             intercepted.takeIf { it != embedUrl && (it.contains("/eyJ") || it.contains(".m3u8")) }
@@ -692,8 +692,8 @@ class YanHH3DProvider : MainAPI() {
                     return@amap ResolvedLink(prio, label, srcUrl, "$mainUrl/", quality)
                 }
 
-                // 4. Fetch trang embed / server để giải mã link (timeout 5s để server chậm không kéo dài thời gian mở phim)
-                val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 5L).text
+                // 4. Fetch trang embed / server để giải mã link (timeout 4s để tổng thời gian mở phim ~3-4s)
+                val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 4L).text
                 if (resText.trimStart().startsWith("#EXTM3U")) {
                     val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
                     return@amap ResolvedLink(prio, label, srcUrl, "$mainUrl/", quality)
