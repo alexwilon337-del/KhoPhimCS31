@@ -11,10 +11,11 @@ import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -72,6 +73,32 @@ object HlsStreamProxy {
         val cachedAt: Long
     )
 
+    private class PendingSegment {
+        val latch = CountDownLatch(1)
+        @Volatile
+        var data: ByteArray? = null
+        val cancelled = AtomicBoolean(false)
+
+        fun complete(bytes: ByteArray?) {
+            data = bytes
+            latch.countDown()
+        }
+
+        fun cancel() {
+            cancelled.set(true)
+            latch.countDown()
+        }
+
+        fun awaitBytes(): ByteArray? {
+            return try {
+                latch.await(20, TimeUnit.SECONDS)
+                if (cancelled.get()) null else data
+            } catch (_: InterruptedException) {
+                null
+            }
+        }
+    }
+
     private class PlaylistSession(
         val id: Int,
         val upstreamUrl: String,
@@ -91,11 +118,11 @@ object HlsStreamProxy {
         var auxUrls: List<String> = emptyList()
 
         val segCache = ConcurrentHashMap<Int, CachedSegment>()
-        val inFlight = ConcurrentHashMap<Int, CompletableFuture<ByteArray?>>()
+        val inFlight = ConcurrentHashMap<Int, PendingSegment>()
         val avgSegBytes = AtomicLong(0L)
 
         fun clearAll() {
-            inFlight.values.forEach { it.cancel(true) }
+            inFlight.values.forEach { it.cancel() }
             inFlight.clear()
             for (entry in segCache.values) {
                 totalCachedBytes.addAndGet(-entry.data.size.toLong())
@@ -512,10 +539,10 @@ object HlsStreamProxy {
                 }
             }
         }
-        for ((inFlightIdx, fut) in session.inFlight.entries.toList()) {
+        for ((inFlightIdx, pending) in session.inFlight.entries.toList()) {
             if (inFlightIdx < currentIdx || inFlightIdx > currentIdx + lookahead + 4) {
-                if (session.inFlight.remove(inFlightIdx, fut)) {
-                    fut.cancel(true)
+                if (session.inFlight.remove(inFlightIdx, pending)) {
+                    pending.cancel()
                 }
             }
         }
@@ -529,33 +556,33 @@ object HlsStreamProxy {
         }
     }
 
-    private fun scheduleSegmentFetch(session: PlaylistSession, idx: Int): CompletableFuture<ByteArray?> {
+    private fun scheduleSegmentFetch(session: PlaylistSession, idx: Int): PendingSegment {
         session.inFlight[idx]?.let { return it }
-        val fut = CompletableFuture<ByteArray?>()
-        val prev = session.inFlight.putIfAbsent(idx, fut)
+        val pending = PendingSegment()
+        val prev = session.inFlight.putIfAbsent(idx, pending)
         if (prev != null) return prev
 
         prefetchPool.execute {
             try {
+                if (pending.cancelled.get()) {
+                    pending.complete(null)
+                    return@execute
+                }
                 val bytes = downloadSegmentWithRetry(session, idx)
-                fut.complete(bytes)
+                pending.complete(bytes)
             } catch (_: Throwable) {
-                fut.complete(null)
+                pending.complete(null)
             } finally {
-                session.inFlight.remove(idx, fut)
+                session.inFlight.remove(idx, pending)
             }
         }
-        return fut
+        return pending
     }
 
     private fun getOrFetchSegment(session: PlaylistSession, idx: Int): ByteArray? {
         session.segCache[idx]?.let { return it.data }
-        session.inFlight[idx]?.let { fut ->
-            val res = try {
-                fut.get()
-            } catch (_: Exception) {
-                null
-            }
+        session.inFlight[idx]?.let { pending ->
+            val res = pending.awaitBytes()
             if (res != null) return res
         }
         return downloadSegmentWithRetry(session, idx)

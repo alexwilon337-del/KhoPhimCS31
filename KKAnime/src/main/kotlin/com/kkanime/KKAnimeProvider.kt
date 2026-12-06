@@ -9,6 +9,7 @@ import com.lagradost.nicehttp.Requests
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
 
 class KKAnimeProvider : MainAPI() {
 

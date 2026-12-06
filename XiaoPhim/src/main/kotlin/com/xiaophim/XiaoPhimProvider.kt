@@ -10,6 +10,7 @@ import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Element
+import java.net.URLEncoder
 
 class XiaoPhimProvider : MainAPI() {
 
