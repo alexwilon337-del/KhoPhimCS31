@@ -627,15 +627,30 @@ class YanHH3DProvider : MainAPI() {
         val quality: Int
     )
 
+    private val linkCache = ConcurrentHashMap<String, Pair<Long, List<ResolvedLink>>>()
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        ensureDomain()
         val targetData = normalizeDomainUrl(data)
-        val doc = http.get(targetData, headers = headers).document
+        val now = System.currentTimeMillis()
+        linkCache[targetData]?.let { (ts, cached) ->
+            if (now - ts < 15 * 60 * 1000L && cached.isNotEmpty()) {
+                for (link in cached) {
+                    emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality)
+                }
+                return true
+            }
+        }
+        val doc = try {
+            http.get(targetData, headers = headers, timeout = 8L).document
+        } catch (e: Exception) {
+            ensureDomain(force = true)
+            http.get(normalizeDomainUrl(data), headers = headers, timeout = 8L).document
+        }
         val serverElements = doc.select(
             "#list_sv a[data-src], #list_sv button[data-src], " +
             ".list-severs a[data-src], a.btn3dsv[data-src], " +
@@ -714,6 +729,9 @@ class YanHH3DProvider : MainAPI() {
             }
         }.filterNotNull().sortedByDescending { it.priority }
 
+        if (resolvedLinks.isNotEmpty()) {
+            linkCache[targetData] = now to resolvedLinks
+        }
         for (link in resolvedLinks) {
             emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality)
         }

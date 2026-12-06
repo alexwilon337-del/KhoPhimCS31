@@ -179,22 +179,34 @@ class XiaoPhimProvider : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        ensureDomain()
         val sep = if (request.data.contains("?")) "&" else "?"
-        val doc = http.get("$mainUrl${request.data}${sep}page=$page", headers = headers, timeout = 15L).document
+        val doc = try {
+            http.get("$mainUrl${request.data}${sep}page=$page", headers = headers, timeout = 8L).document
+        } catch (e: Exception) {
+            ensureDomain(force = true)
+            http.get("$mainUrl${request.data}${sep}page=$page", headers = headers, timeout = 8L).document
+        }
         val items = doc.select(".sw-item").mapNotNull { toSearchResponse(it) }
         val hasNext = items.size >= 20
         return newHomePageResponse(request.name, items, hasNext)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        ensureDomain()
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val text = http.get(
-            "$mainUrl/api/search?q=$encoded",
-            headers = headers + ("Accept" to "application/json"),
-            timeout = 15L
-        ).text
+        val text = try {
+            http.get(
+                "$mainUrl/api/search?q=$encoded",
+                headers = headers + ("Accept" to "application/json"),
+                timeout = 8L
+            ).text
+        } catch (e: Exception) {
+            ensureDomain(force = true)
+            http.get(
+                "$mainUrl/api/search?q=$encoded",
+                headers = headers + ("Accept" to "application/json"),
+                timeout = 8L
+            ).text
+        }
         val json = try {
             JSONObject(text)
         } catch (_: Exception) {
@@ -423,8 +435,12 @@ class XiaoPhimProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        ensureDomain()
-        val html = http.get(url, headers = headers, timeout = 25L).text
+        val html = try {
+            http.get(url, headers = headers, timeout = 12L).text
+        } catch (e: Exception) {
+            ensureDomain(force = true)
+            http.get(url, headers = headers, timeout = 12L).text
+        }
         val doc = org.jsoup.Jsoup.parse(html)
 
         val movie = extractMovieJsonFromHtml(doc)

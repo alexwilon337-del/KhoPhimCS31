@@ -200,9 +200,13 @@ class KKAnimeProvider : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        ensureDomain()
         val sep = if (request.data.contains("?")) "&" else "?"
-        val text = http.get("$mainUrl/v1/api/${request.data}${sep}page=$page", headers = apiHeaders, timeout = 15L).text
+        val text = try {
+            http.get("$mainUrl/v1/api/${request.data}${sep}page=$page", headers = apiHeaders, timeout = 8L).text
+        } catch (e: Exception) {
+            ensureDomain(force = true)
+            http.get("$mainUrl/v1/api/${request.data}${sep}page=$page", headers = apiHeaders, timeout = 8L).text
+        }
         val data = JSONObject(text).optJSONObject("data")
             ?: return newHomePageResponse(request.name, emptyList(), false)
         val items = parseSearchItems(data)
@@ -213,21 +217,33 @@ class KKAnimeProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        ensureDomain()
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val text = http.get(
-            "$mainUrl/v1/api/tim-kiem?keyword=$encoded&limit=24",
-            headers = apiHeaders,
-            timeout = 15L
-        ).text
+        val text = try {
+            http.get(
+                "$mainUrl/v1/api/tim-kiem?keyword=$encoded&limit=24",
+                headers = apiHeaders,
+                timeout = 8L
+            ).text
+        } catch (e: Exception) {
+            ensureDomain(force = true)
+            http.get(
+                "$mainUrl/v1/api/tim-kiem?keyword=$encoded&limit=24",
+                headers = apiHeaders,
+                timeout = 8L
+            ).text
+        }
         val data = JSONObject(text).optJSONObject("data") ?: return emptyList()
         return parseSearchItems(data)
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        ensureDomain()
         val slug = url.trimEnd('/').substringAfterLast("/")
-        val text = http.get("$mainUrl/phim/$slug", headers = apiHeaders, timeout = 15L).text
+        val text = try {
+            http.get("$mainUrl/phim/$slug", headers = apiHeaders, timeout = 8L).text
+        } catch (e: Exception) {
+            ensureDomain(force = true)
+            http.get("$mainUrl/phim/$slug", headers = apiHeaders, timeout = 8L).text
+        }
         val root = JSONObject(text)
         val movie = root.optJSONObject("movie") ?: return null
 
