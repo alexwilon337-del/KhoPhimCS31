@@ -41,12 +41,6 @@ subprojects {
     android {
         namespace = "com.example"
 
-        sourceSets {
-            getByName("main") {
-                java.srcDir("../common/src/main/kotlin")
-            }
-        }
-
         defaultConfig {
             minSdk = 21
             compileSdkVersion(35)
@@ -69,6 +63,10 @@ subprojects {
                 )
             }
         }
+    }
+
+    extensions.configure<org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension> {
+        sourceSets.getByName("main").kotlin.srcDir(rootProject.file("common/src/main/kotlin"))
     }
 
     dependencies {

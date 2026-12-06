@@ -40,11 +40,12 @@ object DohDns : Dns {
             if (now - ts < CACHE_TTL_MS && addrs.isNotEmpty()) return addrs
         }
 
-        val sysAddrs = try {
+        val rawSys = try {
             Dns.SYSTEM.lookup(hostname)
         } catch (_: UnknownHostException) {
             emptyList()
-        }.filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
+        }
+        val sysAddrs = rawSys.filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
 
         // Ưu tiên tuyệt đối IPv4 vì một số nhà mạng/TV bị treo khi kết nối IPv6 tới CDN
         val ipv4Only = sysAddrs.filterIsInstance<Inet4Address>()
