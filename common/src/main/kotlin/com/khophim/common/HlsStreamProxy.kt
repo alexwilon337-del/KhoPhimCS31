@@ -37,11 +37,11 @@ object HlsStreamProxy {
         """(?:/convertv\d+/|/v\d+/[0-9a-f]{12,}/segment_|/ads?/|/promo/|/preroll/|/midroll/)""",
         RegexOption.IGNORE_CASE
     )
-    private val keyOrMapUriRegex = Regex("""URI="([^"]+)"""")
+    private val keyOrMapUriRegex = Regex("URI=\"([^\"]+)\"")
 
     private val sessionSeq = AtomicInteger(1)
     private val sessions = ConcurrentHashMap<Int, PlaylistSession>()
-    private val sessionOrder = ArrayDeque<Int>()
+    private val sessionOrder = java.util.ArrayDeque<Int>()
     private val totalCachedBytes = AtomicLong(0L)
 
     @Volatile
@@ -176,7 +176,7 @@ object HlsStreamProxy {
             sessions[sid] = PlaylistSession(sid, upstreamUrl, headers, key)
             sessionOrder.addLast(sid)
             while (sessionOrder.size > MAX_SESSIONS) {
-                val oldId = sessionOrder.removeFirst()
+                val oldId = sessionOrder.pollFirst() ?: break
                 sessions.remove(oldId)?.clearAll()
             }
             return sid
