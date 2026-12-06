@@ -786,7 +786,8 @@ class NguonCProvider : MainAPI() {
 
     private suspend fun resolveEmbed(embedUrl: String): String? {
         return try {
-            val host = embedUrl.substringBefore("/embed.php")
+            val host = Regex("""^(https?://[^/]+)""").find(embedUrl)?.groupValues?.getOrNull(1)
+                ?: embedUrl.substringBefore("/embed.php")
             val postBody = JSONObject().apply {
                 put("action", "bootstrap")
                 put("referrer", "$SITE/")
@@ -810,7 +811,7 @@ class NguonCProvider : MainAPI() {
                 ),
                 referer = embedUrl,
                 requestBody = requestBody,
-                timeout = 10L
+                timeout = 18L
             ).text
 
             val envelope = JSONObject(res)
