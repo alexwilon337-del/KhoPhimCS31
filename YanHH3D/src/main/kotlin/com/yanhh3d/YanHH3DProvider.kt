@@ -1,13 +1,14 @@
 package com.yanhh3d
 
 import android.util.Base64
+import com.khophim.common.DohDns
+import com.khophim.common.HlsStreamProxy
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -15,10 +16,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Element
-import java.net.Inet4Address
-import java.net.InetAddress
-import java.net.URLEncoder
-import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -46,75 +43,8 @@ class YanHH3DProvider : MainAPI() {
     private val domainConfigKey = "yanhh3d"
     private var lastDomainCheck = 0L
 
-    private val dohCache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
-
-    private val dohQueryClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .dns(Dns.SYSTEM)
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .build()
-    }
-
-    private val dohDns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> {
-            if (hostname == "1.1.1.1" || hostname == "8.8.8.8" || hostname == "localhost") {
-                return Dns.SYSTEM.lookup(hostname)
-            }
-            val now = System.currentTimeMillis()
-            dohCache[hostname]?.let { (ts, addrs) ->
-                if (now - ts < 5 * 60 * 1000L && addrs.isNotEmpty()) return addrs
-            }
-            val sysAddrs = try {
-                Dns.SYSTEM.lookup(hostname)
-            } catch (_: UnknownHostException) {
-                emptyList()
-            }
-            if (sysAddrs.isNotEmpty() && sysAddrs.none { it.isLoopbackAddress || it.isAnyLocalAddress }) {
-                return sysAddrs.sortedBy { if (it is Inet4Address) 0 else 1 }
-            }
-            val dohAddrs = resolveViaDoh(hostname)
-            if (dohAddrs.isNotEmpty()) {
-                dohCache[hostname] = now to dohAddrs
-                return dohAddrs
-            }
-            if (sysAddrs.isNotEmpty()) return sysAddrs
-            throw UnknownHostException("Unable to resolve host \"$hostname\" via system DNS or DoH")
-        }
-    }
-
-    private fun resolveViaDoh(hostname: String): List<InetAddress> {
-        val encoded = URLEncoder.encode(hostname, "UTF-8")
-        val endpoints = listOf(
-            "https://1.1.1.1/dns-query?name=$encoded&type=A",
-            "https://8.8.8.8/resolve?name=$encoded&type=A"
-        )
-        for (url in endpoints) {
-            try {
-                val req = Request.Builder()
-                    .url(url)
-                    .header("Accept", "application/dns-json")
-                    .build()
-                dohQueryClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) continue
-                    val body = resp.body?.string() ?: continue
-                    val answers = JSONObject(body).optJSONArray("Answer") ?: continue
-                    val addrs = mutableListOf<InetAddress>()
-                    for (i in 0 until answers.length()) {
-                        val ans = answers.optJSONObject(i) ?: continue
-                        if (ans.optInt("type") == 1) {
-                            val ip = ans.optString("data").trim()
-                            if (ip.isNotEmpty()) {
-                                runCatching { InetAddress.getByName(ip) }.getOrNull()?.let { addrs.add(it) }
-                            }
-                        }
-                    }
-                    if (addrs.isNotEmpty()) return addrs
-                }
-            } catch (_: Exception) {
-            }
-        }
-        return emptyList()
+    private val dohClient: OkHttpClient by lazy {
+        DohDns.buildOptimizedClient(app.baseClient)
     }
 
     private val noRedirectClient: OkHttpClient by lazy {
@@ -123,12 +53,6 @@ class YanHH3DProvider : MainAPI() {
             .followSslRedirects(false)
             .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(3, TimeUnit.SECONDS)
-            .build()
-    }
-
-    private val dohClient: OkHttpClient by lazy {
-        app.baseClient.newBuilder()
-            .dns(dohDns)
             .build()
     }
 
@@ -599,7 +523,8 @@ class YanHH3DProvider : MainAPI() {
         label: String,
         streamUrl: String,
         referer: String,
-        quality: Int
+        quality: Int,
+        isCasting: Boolean
     ) {
         val isMp4 = streamUrl.contains(".mp4", ignoreCase = true) &&
             !streamUrl.contains(".m3u8", ignoreCase = true)
@@ -610,11 +535,16 @@ class YanHH3DProvider : MainAPI() {
         if (effectiveReferer.isNotBlank()) {
             reqHeaders["Referer"] = effectiveReferer
         }
+        val playUrl = if (!isMp4 && !isCasting) {
+            HlsStreamProxy.wrapM3u8(streamUrl, reqHeaders, dohClient)
+        } else {
+            streamUrl
+        }
         callback(
-            newExtractorLink(name, "$name • $label", streamUrl, type) {
-                this.referer = effectiveReferer
+            newExtractorLink(name, "$name • $label", playUrl, type) {
+                this.referer = if (playUrl == streamUrl) effectiveReferer else ""
                 this.quality = quality
-                this.headers = reqHeaders
+                this.headers = if (playUrl == streamUrl) reqHeaders else emptyMap()
             }
         )
     }
@@ -640,7 +570,7 @@ class YanHH3DProvider : MainAPI() {
         linkCache[targetData]?.let { (ts, cached) ->
             if (now - ts < 15 * 60 * 1000L && cached.isNotEmpty()) {
                 for (link in cached) {
-                    emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality)
+                    emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality, isCasting)
                 }
                 return true
             }
@@ -691,7 +621,7 @@ class YanHH3DProvider : MainAPI() {
             linkCache[targetData] = now to resolvedLinks
         }
         for (link in resolvedLinks) {
-            emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality)
+            emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality, isCasting)
         }
         return resolvedLinks.isNotEmpty() || anyExternal
     }

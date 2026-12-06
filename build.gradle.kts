@@ -41,6 +41,12 @@ subprojects {
     android {
         namespace = "com.example"
 
+        sourceSets {
+            getByName("main") {
+                java.srcDir("../common/src/main/kotlin")
+            }
+        }
+
         defaultConfig {
             minSdk = 21
             compileSdkVersion(35)

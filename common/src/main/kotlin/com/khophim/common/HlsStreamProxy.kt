@@ -1,0 +1,718 @@
+package com.khophim.common
+
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.BufferedOutputStream
+import java.io.BufferedReader
+import java.io.IOException
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Proxy HTTP cục bộ trên 127.0.0.1 giúp phát HLS (.m3u8) mượt mà hơn:
+ * 1. Tải trước song song nhiều phân đoạn kế tiếp (tăng tốc ~4x trên CDN bị bóp băng thông đơn luồng).
+ * 2. Lọc bỏ các cụm quảng cáo chèn qua #EXT-X-DISCONTINUITY (convertv9, /v9/.../segment_).
+ * 3. Loại bỏ header ảnh giả mạo (PNG/GIF/JPG/WebP) bọc ngoài phân đoạn MPEG-TS.
+ * 4. Dùng DohDns (IPv4-first + cache) và giữ kết nối HTTP/2 ấm cho mọi phân đoạn.
+ */
+object HlsStreamProxy {
+    private const val MAX_SESSIONS = 4
+    private const val MAX_TOTAL_CACHE_BYTES = 22L * 1024L * 1024L
+    private const val DEFAULT_SMALL_LOOKAHEAD = 5
+    private const val DEFAULT_MEDIUM_LOOKAHEAD = 3
+    private const val DEFAULT_LARGE_LOOKAHEAD = 2
+
+    private val adUrlRegex = Regex(
+        """(?:/convertv\d+/|/v\d+/[0-9a-f]{12,}/segment_|/ads?/|/promo/|/preroll/|/midroll/)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val keyOrMapUriRegex = Regex("""URI="([^"]+)"""")
+
+    private val sessionSeq = AtomicInteger(1)
+    private val sessions = ConcurrentHashMap<Int, PlaylistSession>()
+    private val sessionOrder = ArrayDeque<Int>()
+    private val totalCachedBytes = AtomicLong(0L)
+
+    @Volatile
+    private var proxyClient: OkHttpClient? = null
+
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    private var listenPort: Int = -1
+
+    private val started = AtomicBoolean(false)
+
+    private val socketPool: ExecutorService by lazy {
+        Executors.newCachedThreadPool { r ->
+            Thread(r, "hls-proxy-conn").apply { isDaemon = true }
+        }
+    }
+
+    private val prefetchPool: ExecutorService by lazy {
+        Executors.newFixedThreadPool(6) { r ->
+            Thread(r, "hls-proxy-fetch").apply { isDaemon = true }
+        }
+    }
+
+    private data class CachedSegment(
+        val data: ByteArray,
+        val cachedAt: Long
+    )
+
+    private class PlaylistSession(
+        val id: Int,
+        val upstreamUrl: String,
+        val headers: Map<String, String>,
+        val key: String
+    ) {
+        @Volatile
+        var rewrittenPlaylist: ByteArray? = null
+
+        @Volatile
+        var isVod: Boolean = false
+
+        @Volatile
+        var segUrls: List<String> = emptyList()
+
+        @Volatile
+        var auxUrls: List<String> = emptyList()
+
+        val segCache = ConcurrentHashMap<Int, CachedSegment>()
+        val inFlight = ConcurrentHashMap<Int, CompletableFuture<ByteArray?>>()
+        val avgSegBytes = AtomicLong(0L)
+
+        fun clearAll() {
+            inFlight.values.forEach { it.cancel(true) }
+            inFlight.clear()
+            for (entry in segCache.values) {
+                totalCachedBytes.addAndGet(-entry.data.size.toLong())
+            }
+            segCache.clear()
+        }
+    }
+
+    /**
+     * Đăng ký URL .m3u8 với proxy cục bộ. Trả về URL localhost nếu khởi động thành công,
+     * hoặc trả về nguyên URL gốc nếu có lỗi.
+     */
+    fun wrapM3u8(
+        upstreamUrl: String,
+        headers: Map<String, String>,
+        baseClient: OkHttpClient
+    ): String {
+        if (!upstreamUrl.startsWith("http", ignoreCase = true)) return upstreamUrl
+        return try {
+            ensureClient(baseClient)
+            ensureStarted()
+            val port = listenPort
+            if (port <= 0) return upstreamUrl
+            val sid = registerSession(upstreamUrl, headers)
+            "http://127.0.0.1:$port/p/$sid/index.m3u8"
+        } catch (_: Exception) {
+            upstreamUrl
+        }
+    }
+
+    private fun ensureClient(baseClient: OkHttpClient) {
+        if (proxyClient != null) return
+        synchronized(this) {
+            if (proxyClient == null) {
+                proxyClient = DohDns.buildOptimizedClient(baseClient, connectTimeoutSec = 6L, readTimeoutSec = 12L)
+            }
+        }
+    }
+
+    private fun ensureStarted() {
+        if (started.get() && serverSocket?.isClosed == false) return
+        synchronized(this) {
+            if (started.get() && serverSocket?.isClosed == false) return
+            val ss = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+            serverSocket = ss
+            listenPort = ss.localPort
+            started.set(true)
+            Thread({
+                while (!ss.isClosed) {
+                    try {
+                        val client = ss.accept()
+                        socketPool.execute { handleClient(client) }
+                    } catch (_: IOException) {
+                        if (ss.isClosed) break
+                    } catch (_: Exception) {
+                    }
+                }
+            }, "hls-proxy-accept").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun registerSession(upstreamUrl: String, headers: Map<String, String>): Int {
+        val headerSig = headers.entries.sortedBy { it.key.lowercase() }
+            .joinToString("&") { "${it.key.lowercase()}=${it.value}" }
+        val key = "$upstreamUrl|$headerSig"
+
+        synchronized(sessionOrder) {
+            for (existingId in sessionOrder) {
+                val existing = sessions[existingId]
+                if (existing != null && existing.key == key) {
+                    return existingId
+                }
+            }
+            val sid = sessionSeq.getAndIncrement()
+            sessions[sid] = PlaylistSession(sid, upstreamUrl, headers, key)
+            sessionOrder.addLast(sid)
+            while (sessionOrder.size > MAX_SESSIONS) {
+                val oldId = sessionOrder.removeFirst()
+                sessions.remove(oldId)?.clearAll()
+            }
+            return sid
+        }
+    }
+
+    private fun handleClient(socket: Socket) {
+        try {
+            socket.soTimeout = 30_000
+            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.US_ASCII))
+            val requestLine = reader.readLine() ?: return
+            val parts = requestLine.split(' ')
+            if (parts.size < 2) return
+            val method = parts[0].uppercase()
+            val path = parts[1].substringBefore('?')
+
+            var rangeHeader: String? = null
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+                if (line.startsWith("Range:", ignoreCase = true)) {
+                    rangeHeader = line.substringAfter(':').trim()
+                }
+            }
+
+            if (method != "GET" && method != "HEAD") {
+                writeError(socket, 405, "Method Not Allowed")
+                return
+            }
+
+            val isHead = method == "HEAD"
+            when {
+                path.startsWith("/p/") -> servePlaylist(socket, path, rangeHeader, isHead)
+                path.startsWith("/s/") -> serveSegment(socket, path, rangeHeader, isHead)
+                path.startsWith("/u/") -> serveAux(socket, path, rangeHeader, isHead)
+                else -> writeError(socket, 404, "Not Found")
+            }
+        } catch (_: Exception) {
+        } finally {
+            runCatching { socket.close() }
+        }
+    }
+
+    private fun servePlaylist(socket: Socket, path: String, rangeHeader: String?, isHead: Boolean) {
+        // /p/<sid>/index.m3u8
+        val sid = path.removePrefix("/p/").substringBefore('/').toIntOrNull()
+        val session = sid?.let { sessions[it] } ?: run {
+            writeError(socket, 404, "Session Not Found")
+            return
+        }
+
+        val cached = session.rewrittenPlaylist
+        val body = if (cached != null && session.isVod) {
+            cached
+        } else {
+            val fetched = fetchRaw(session.upstreamUrl, session.headers) ?: run {
+                writeError(socket, 502, "Upstream Playlist Error")
+                return
+            }
+            val (finalUrl, rawBytes) = fetched
+            val rawText = rawBytes.toString(Charsets.UTF_8)
+            if (!rawText.contains("#EXTM3U")) {
+                writeError(socket, 502, "Invalid Upstream Playlist")
+                return
+            }
+            val rewritten = rewritePlaylist(session, rawText, finalUrl)
+            val outBytes = rewritten.toByteArray(Charsets.UTF_8)
+            if (session.isVod) {
+                session.rewrittenPlaylist = outBytes
+            }
+            outBytes
+        }
+
+        if (session.segUrls.isNotEmpty()) {
+            triggerPrefetch(session, -1)
+        }
+        writeBytes(socket, body, "application/vnd.apple.mpegurl; charset=utf-8", rangeHeader, isHead)
+    }
+
+    private fun serveSegment(socket: Socket, path: String, rangeHeader: String?, isHead: Boolean) {
+        // /s/<sid>/<idx>.ts
+        val rest = path.removePrefix("/s/")
+        val sid = rest.substringBefore('/').toIntOrNull()
+        val idx = rest.substringAfter('/').substringBefore('.').toIntOrNull()
+        val session = sid?.let { sessions[it] }
+        if (session == null || idx == null || idx !in session.segUrls.indices) {
+            writeError(socket, 404, "Segment Not Found")
+            return
+        }
+
+        // Bắt đầu tải trước các phân đoạn kế tiếp ngay khi nhận yêu cầu
+        triggerPrefetch(session, idx)
+
+        val bytes = getOrFetchSegment(session, idx) ?: run {
+            writeError(socket, 502, "Segment Fetch Failed")
+            return
+        }
+        writeBytes(socket, bytes, "video/mp2t", rangeHeader, isHead)
+    }
+
+    private fun serveAux(socket: Socket, path: String, rangeHeader: String?, isHead: Boolean) {
+        // /u/<sid>/<auxIdx>
+        val rest = path.removePrefix("/u/")
+        val sid = rest.substringBefore('/').toIntOrNull()
+        val idx = rest.substringAfter('/').toIntOrNull()
+        val session = sid?.let { sessions[it] }
+        if (session == null || idx == null || idx !in session.auxUrls.indices) {
+            writeError(socket, 404, "Aux Not Found")
+            return
+        }
+        val fetched = fetchRaw(session.auxUrls[idx], session.headers) ?: run {
+            writeError(socket, 502, "Aux Fetch Failed")
+            return
+        }
+        writeBytes(socket, fetched.second, "application/octet-stream", rangeHeader, isHead)
+    }
+
+    private fun rewritePlaylist(session: PlaylistSession, rawText: String, finalUrl: String): String {
+        val baseUrl = finalUrl.toHttpUrlOrNull()
+        val lines = rawText.lines()
+        val port = listenPort
+
+        // 1. Master playlist (#EXT-X-STREAM-INF)
+        if (rawText.contains("#EXT-X-STREAM-INF")) {
+            session.isVod = false
+            val out = ArrayList<String>(lines.size)
+            var expectVariantUri = false
+            for (rawLine in lines) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                if (line.startsWith("#EXT-X-MEDIA:") && line.contains("URI=\"")) {
+                    val replaced = keyOrMapUriRegex.replace(line) { m ->
+                        val abs = resolveUri(baseUrl, m.groupValues[1])
+                        val childSid = registerSession(abs, session.headers)
+                        "URI=\"http://127.0.0.1:$port/p/$childSid/index.m3u8\""
+                    }
+                    out.add(replaced)
+                    continue
+                }
+                if (line.startsWith("#EXT-X-STREAM-INF")) {
+                    expectVariantUri = true
+                    out.add(line)
+                    continue
+                }
+                if (expectVariantUri && !line.startsWith("#")) {
+                    expectVariantUri = false
+                    val abs = resolveUri(baseUrl, line)
+                    val childSid = registerSession(abs, session.headers)
+                    out.add("http://127.0.0.1:$port/p/$childSid/index.m3u8")
+                    continue
+                }
+                out.add(line)
+            }
+            return out.joinToString("\n")
+        }
+
+        // 2. Media playlist (#EXTINF:)
+        return rewriteMediaPlaylist(session, lines, baseUrl)
+    }
+
+    private data class SegmentEntry(
+        val resolvedUri: String,
+        val durationSec: Double,
+        val tags: List<String>
+    )
+
+    private class MediaSection {
+        val segments = ArrayList<SegmentEntry>()
+        val postTags = ArrayList<String>()
+        var totalDuration = 0.0
+    }
+
+    private fun rewriteMediaPlaylist(
+        session: PlaylistSession,
+        lines: List<String>,
+        baseUrl: HttpUrl?
+    ): String {
+        val headerLines = ArrayList<String>()
+        val sections = ArrayList<MediaSection>()
+        var currentSection = MediaSection()
+        val pendingTags = ArrayList<String>()
+        var hasEndList = false
+        var startedBody = false
+
+        for (rawLine in lines) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line == "#EXT-X-ENDLIST") {
+                hasEndList = true
+                continue
+            }
+            if (!startedBody &&
+                !line.startsWith("#EXTINF") &&
+                !line.startsWith("#EXT-X-DISCONTINUITY") &&
+                !line.startsWith("#EXT-X-KEY") &&
+                !line.startsWith("#EXT-X-MAP")
+            ) {
+                headerLines.add(line)
+                continue
+            }
+            startedBody = true
+
+            if (line.startsWith("#EXT-X-DISCONTINUITY")) {
+                if (currentSection.segments.isNotEmpty() || pendingTags.isNotEmpty()) {
+                    currentSection.postTags.addAll(pendingTags)
+                    pendingTags.clear()
+                    sections.add(currentSection)
+                    currentSection = MediaSection()
+                }
+                continue
+            }
+
+            if (line.startsWith("#")) {
+                pendingTags.add(line)
+            } else {
+                val abs = resolveUri(baseUrl, line)
+                val dur = pendingTags.lastOrNull { it.startsWith("#EXTINF:") }
+                    ?.substringAfter("#EXTINF:")
+                    ?.substringBefore(',')
+                    ?.toDoubleOrNull() ?: 0.0
+                currentSection.segments.add(SegmentEntry(abs, dur, pendingTags.toList()))
+                currentSection.totalDuration += dur
+                pendingTags.clear()
+            }
+        }
+        if (currentSection.segments.isNotEmpty() || pendingTags.isNotEmpty()) {
+            currentSection.postTags.addAll(pendingTags)
+            sections.add(currentSection)
+        }
+
+        val survivingSections = filterAdSections(sections)
+        val segList = ArrayList<String>()
+        val auxList = ArrayList<String>()
+        val port = listenPort
+        val out = ArrayList<String>(headerLines.size + survivingSections.sumOf { it.segments.size * 2 } + 4)
+        out.addAll(headerLines)
+
+        for (section in survivingSections) {
+            for (seg in section.segments) {
+                val segIndex = segList.size
+                segList.add(seg.resolvedUri)
+                for (tag in seg.tags) {
+                    out.add(rewriteAuxTagUri(tag, baseUrl, auxList, session.id, port))
+                }
+                out.add("http://127.0.0.1:$port/s/${session.id}/$segIndex.ts")
+            }
+        }
+        if (hasEndList) {
+            out.add("#EXT-X-ENDLIST")
+        }
+
+        session.isVod = hasEndList
+        session.auxUrls = auxList
+        session.segUrls = segList
+        return out.joinToString("\n")
+    }
+
+    private fun filterAdSections(sections: List<MediaSection>): List<MediaSection> {
+        val nonEmpty = sections.filter { it.segments.isNotEmpty() }
+        if (nonEmpty.size < 2) return nonEmpty
+
+        val countByDir = HashMap<String, Int>()
+        for (sec in nonEmpty) {
+            val dir = sec.segments.first().resolvedUri.substringBeforeLast('/')
+            countByDir[dir] = (countByDir[dir] ?: 0) + sec.segments.size
+        }
+        val dominantDir = countByDir.maxByOrNull { it.value }?.key
+        val dominantCount = dominantDir?.let { countByDir[it] } ?: 0
+
+        val kept = nonEmpty.filter { sec ->
+            val dir = sec.segments.first().resolvedUri.substringBeforeLast('/')
+            if (dir == dominantDir) return@filter true
+            val matchesExplicitAd = sec.segments.all { adUrlRegex.containsMatchIn(it.resolvedUri) }
+            val shortForeignBlock = sec.segments.size <= 25 &&
+                sec.totalDuration < 90.0 &&
+                dominantCount >= 25
+            !(matchesExplicitAd || shortForeignBlock)
+        }
+        return if (kept.isNotEmpty()) kept else nonEmpty
+    }
+
+    private fun rewriteAuxTagUri(
+        tag: String,
+        baseUrl: HttpUrl?,
+        auxList: MutableList<String>,
+        sid: Int,
+        port: Int
+    ): String {
+        if ((!tag.startsWith("#EXT-X-KEY") && !tag.startsWith("#EXT-X-MAP")) ||
+            !tag.contains("URI=\"")
+        ) {
+            return tag
+        }
+        return keyOrMapUriRegex.replace(tag) { m ->
+            val abs = resolveUri(baseUrl, m.groupValues[1])
+            val auxIdx = auxList.size
+            auxList.add(abs)
+            "URI=\"http://127.0.0.1:$port/u/$sid/$auxIdx\""
+        }
+    }
+
+    private fun resolveUri(baseUrl: HttpUrl?, uri: String): String {
+        val trimmed = uri.trim()
+        if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            return trimmed
+        }
+        return baseUrl?.resolve(trimmed)?.toString() ?: trimmed
+    }
+
+    private fun lookaheadFor(session: PlaylistSession): Int {
+        val avg = session.avgSegBytes.get()
+        return when {
+            avg <= 0L -> DEFAULT_MEDIUM_LOOKAHEAD
+            avg <= 1_500_000L -> DEFAULT_SMALL_LOOKAHEAD
+            avg <= 3_500_000L -> DEFAULT_MEDIUM_LOOKAHEAD
+            else -> DEFAULT_LARGE_LOOKAHEAD
+        }
+    }
+
+    private fun triggerPrefetch(session: PlaylistSession, currentIdx: Int) {
+        val total = session.segUrls.size
+        if (total == 0) return
+        val lookahead = lookaheadFor(session)
+
+        // Dọn các phân đoạn đã phát xong (giữ lại tối đa 1 phân đoạn trước đó)
+        val keepBehind = currentIdx - 1
+        for (cachedIdx in session.segCache.keys.toList()) {
+            if (cachedIdx < keepBehind) {
+                session.segCache.remove(cachedIdx)?.let {
+                    totalCachedBytes.addAndGet(-it.data.size.toLong())
+                }
+            }
+        }
+        for ((inFlightIdx, fut) in session.inFlight.entries.toList()) {
+            if (inFlightIdx < currentIdx || inFlightIdx > currentIdx + lookahead + 4) {
+                if (session.inFlight.remove(inFlightIdx, fut)) {
+                    fut.cancel(true)
+                }
+            }
+        }
+
+        val start = (currentIdx + 1).coerceAtLeast(0)
+        val end = minOf(total - 1, start + lookahead - 1)
+        for (idx in start..end) {
+            if (session.segCache.containsKey(idx) || session.inFlight.containsKey(idx)) continue
+            if (totalCachedBytes.get() >= MAX_TOTAL_CACHE_BYTES) break
+            scheduleSegmentFetch(session, idx)
+        }
+    }
+
+    private fun scheduleSegmentFetch(session: PlaylistSession, idx: Int): CompletableFuture<ByteArray?> {
+        session.inFlight[idx]?.let { return it }
+        val fut = CompletableFuture<ByteArray?>()
+        val prev = session.inFlight.putIfAbsent(idx, fut)
+        if (prev != null) return prev
+
+        prefetchPool.execute {
+            try {
+                val bytes = downloadSegmentWithRetry(session, idx)
+                fut.complete(bytes)
+            } catch (_: Throwable) {
+                fut.complete(null)
+            } finally {
+                session.inFlight.remove(idx, fut)
+            }
+        }
+        return fut
+    }
+
+    private fun getOrFetchSegment(session: PlaylistSession, idx: Int): ByteArray? {
+        session.segCache[idx]?.let { return it.data }
+        session.inFlight[idx]?.let { fut ->
+            val res = try {
+                fut.get()
+            } catch (_: Exception) {
+                null
+            }
+            if (res != null) return res
+        }
+        return downloadSegmentWithRetry(session, idx)
+    }
+
+    private fun downloadSegmentWithRetry(session: PlaylistSession, idx: Int): ByteArray? {
+        session.segCache[idx]?.let { return it.data }
+        val url = session.segUrls.getOrNull(idx) ?: return null
+        for (attempt in 0 until 2) {
+            val raw = fetchRaw(url, session.headers)?.second ?: continue
+            val clean = stripFakeImageHeader(raw)
+            cacheSegment(session, idx, clean)
+            return clean
+        }
+        return null
+    }
+
+    private fun cacheSegment(session: PlaylistSession, idx: Int, data: ByteArray) {
+        val prevAvg = session.avgSegBytes.get()
+        val nextAvg = if (prevAvg == 0L) data.size.toLong() else (prevAvg * 3L + data.size.toLong()) / 4L
+        session.avgSegBytes.set(nextAvg)
+
+        if (data.size.toLong() > MAX_TOTAL_CACHE_BYTES / 2L) return
+        ensureCacheBudget(data.size.toLong())
+        val prev = session.segCache.put(idx, CachedSegment(data, System.currentTimeMillis()))
+        val delta = data.size.toLong() - (prev?.data?.size?.toLong() ?: 0L)
+        totalCachedBytes.addAndGet(delta)
+    }
+
+    private fun ensureCacheBudget(incomingBytes: Long) {
+        if (totalCachedBytes.get() + incomingBytes <= MAX_TOTAL_CACHE_BYTES) return
+        val candidates = ArrayList<Triple<PlaylistSession, Int, Long>>()
+        for (s in sessions.values) {
+            for ((idx, item) in s.segCache) {
+                candidates.add(Triple(s, idx, item.cachedAt))
+            }
+        }
+        candidates.sortBy { it.third }
+        for ((s, idx, _) in candidates) {
+            if (totalCachedBytes.get() + incomingBytes <= MAX_TOTAL_CACHE_BYTES) break
+            s.segCache.remove(idx)?.let {
+                totalCachedBytes.addAndGet(-it.data.size.toLong())
+            }
+        }
+    }
+
+    /**
+     * Cắt bỏ header ảnh giả (PNG/GIF/JPG/WebP) nếu xác nhận có ít nhất 4 sync-byte 0x47 cách đều 188 byte.
+     */
+    private fun stripFakeImageHeader(bytes: ByteArray): ByteArray {
+        if (bytes.size < 768) return bytes
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
+        val looksLikeImage =
+            (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) || // PNG
+                (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) || // JPEG
+                (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) || // GIF
+                (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46) // RIFF/WebP
+        if (!looksLikeImage) return bytes
+
+        val limit = minOf(2048, bytes.size - 188 * 3 - 1)
+        for (off in 8..limit) {
+            if (bytes[off] == 0x47.toByte() &&
+                bytes[off + 188] == 0x47.toByte() &&
+                bytes[off + 376] == 0x47.toByte() &&
+                bytes[off + 564] == 0x47.toByte()
+            ) {
+                return bytes.copyOfRange(off, bytes.size)
+            }
+        }
+        return bytes
+    }
+
+    private fun fetchRaw(url: String, headers: Map<String, String>): Pair<String, ByteArray>? {
+        val client = proxyClient ?: return null
+        return try {
+            val reqBuilder = Request.Builder().url(url)
+            for ((k, v) in headers) {
+                if (v.isNotEmpty()) reqBuilder.header(k, v)
+            }
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val bodyBytes = resp.body?.bytes() ?: return null
+                resp.request.url.toString() to bodyBytes
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseRange(rangeHeader: String?, total: Int): Pair<Int, Int>? {
+        if (rangeHeader.isNullOrBlank() || !rangeHeader.startsWith("bytes=", ignoreCase = true) || total <= 0) {
+            return null
+        }
+        val spec = rangeHeader.substringAfter('=').substringBefore(',').trim()
+        val startStr = spec.substringBefore('-')
+        val endStr = spec.substringAfter('-', "")
+        return if (startStr.isEmpty()) {
+            val suffix = endStr.toIntOrNull()?.coerceAtLeast(1) ?: return null
+            val start = (total - suffix).coerceAtLeast(0)
+            start to (total - 1)
+        } else {
+            val start = startStr.toIntOrNull() ?: return null
+            val end = endStr.toIntOrNull()?.coerceAtMost(total - 1) ?: (total - 1)
+            if (start !in 0 until total || end < start) return -1 to -1
+            start to end
+        }
+    }
+
+    private fun writeBytes(
+        socket: Socket,
+        bytes: ByteArray,
+        contentType: String,
+        rangeHeader: String?,
+        isHead: Boolean
+    ) {
+        val out = BufferedOutputStream(socket.getOutputStream(), 16 * 1024)
+        val range = parseRange(rangeHeader, bytes.size)
+        if (range != null && range.first == -1) {
+            val hdr = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                "Content-Range: bytes */${bytes.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(hdr.toByteArray(Charsets.US_ASCII))
+            out.flush()
+            return
+        }
+
+        if (range != null) {
+            val (start, end) = range
+            val len = end - start + 1
+            val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                "Content-Type: $contentType\r\n" +
+                "Content-Length: $len\r\n" +
+                "Content-Range: bytes $start-$end/${bytes.size}\r\n" +
+                "Accept-Ranges: bytes\r\n" +
+                "Cache-Control: no-store\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(hdr.toByteArray(Charsets.US_ASCII))
+            if (!isHead) out.write(bytes, start, len)
+        } else {
+            val hdr = "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: $contentType\r\n" +
+                "Content-Length: ${bytes.size}\r\n" +
+                "Accept-Ranges: bytes\r\n" +
+                "Cache-Control: no-store\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(hdr.toByteArray(Charsets.US_ASCII))
+            if (!isHead) out.write(bytes)
+        }
+        out.flush()
+    }
+
+    private fun writeError(socket: Socket, code: Int, reason: String) {
+        val hdr = "HTTP/1.1 $code $reason\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        socket.getOutputStream().write(hdr.toByteArray(Charsets.US_ASCII))
+        socket.getOutputStream().flush()
+    }
+}

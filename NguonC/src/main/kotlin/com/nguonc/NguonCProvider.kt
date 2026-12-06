@@ -1,25 +1,20 @@
 package com.nguonc
 
 import android.util.Base64
+import com.khophim.common.DohDns
+import com.khophim.common.HlsStreamProxy
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
-import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.Inet4Address
-import java.net.InetAddress
-import java.net.URLEncoder
-import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -77,82 +72,12 @@ class NguonCProvider : MainAPI() {
 
     // ---------- Hàm phụ ----------
 
-    private val dohCache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
-
-    private val dohQueryClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .dns(Dns.SYSTEM)
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .build()
-    }
-
-    private val dohDns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> {
-            if (hostname == "1.1.1.1" || hostname == "8.8.8.8" || hostname == "localhost") {
-                return Dns.SYSTEM.lookup(hostname)
-            }
-            val now = System.currentTimeMillis()
-            dohCache[hostname]?.let { (ts, addrs) ->
-                if (now - ts < 5 * 60 * 1000L && addrs.isNotEmpty()) return addrs
-            }
-            val sysAddrs = try {
-                Dns.SYSTEM.lookup(hostname)
-            } catch (_: UnknownHostException) {
-                emptyList()
-            }
-            if (sysAddrs.isNotEmpty() && sysAddrs.none { it.isLoopbackAddress || it.isAnyLocalAddress }) {
-                return sysAddrs.sortedBy { if (it is Inet4Address) 0 else 1 }
-            }
-            val dohAddrs = resolveViaDoh(hostname)
-            if (dohAddrs.isNotEmpty()) {
-                dohCache[hostname] = now to dohAddrs
-                return dohAddrs
-            }
-            if (sysAddrs.isNotEmpty()) return sysAddrs
-            throw UnknownHostException("Unable to resolve host \"$hostname\" via system DNS or DoH")
-        }
-    }
-
-    private fun resolveViaDoh(hostname: String): List<InetAddress> {
-        val encoded = URLEncoder.encode(hostname, "UTF-8")
-        val endpoints = listOf(
-            "https://1.1.1.1/dns-query?name=$encoded&type=A",
-            "https://8.8.8.8/resolve?name=$encoded&type=A"
-        )
-        for (url in endpoints) {
-            try {
-                val req = Request.Builder()
-                    .url(url)
-                    .header("Accept", "application/dns-json")
-                    .build()
-                dohQueryClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) continue
-                    val body = resp.body?.string() ?: continue
-                    val answers = JSONObject(body).optJSONArray("Answer") ?: continue
-                    val addrs = mutableListOf<InetAddress>()
-                    for (i in 0 until answers.length()) {
-                        val ans = answers.optJSONObject(i) ?: continue
-                        if (ans.optInt("type") == 1) {
-                            val ip = ans.optString("data").trim()
-                            if (ip.isNotEmpty()) {
-                                runCatching { InetAddress.getByName(ip) }.getOrNull()?.let { addrs.add(it) }
-                            }
-                        }
-                    }
-                    if (addrs.isNotEmpty()) return addrs
-                }
-            } catch (_: Exception) {
-            }
-        }
-        return emptyList()
+    private val optimizedClient: OkHttpClient by lazy {
+        DohDns.buildOptimizedClient(app.baseClient)
     }
 
     private val http: Requests by lazy {
-        val client = app.baseClient.newBuilder()
-            .dns(dohDns)
-            .build()
-        Requests(client)
+        Requests(optimizedClient)
     }
 
     // Đọc chuỗi từ JSON, trả về null nếu rỗng hoặc là null
@@ -572,7 +497,7 @@ class NguonCProvider : MainAPI() {
     private suspend fun resolveEmbed(embedUrl: String): String? {
         val now = System.currentTimeMillis()
         embedCache[embedUrl]?.let { (ts, cachedUrl) ->
-            if (now - ts < 15 * 60 * 1000L) return cachedUrl
+            if (now - ts < 45 * 60 * 1000L) return cachedUrl
         }
         return try {
             val host = Regex("""^(https?://[^/]+)""").find(embedUrl)?.groupValues?.getOrNull(1)
@@ -651,19 +576,21 @@ class NguonCProvider : MainAPI() {
             val embed = obj.str("embed")
 
             if (!m3u8.isNullOrBlank()) {
+                val reqHeaders = mapOf(
+                    "User-Agent" to CHROME_UA,
+                    "Referer" to "$mainUrl/"
+                )
+                val playUrl = if (isCasting) m3u8 else HlsStreamProxy.wrapM3u8(m3u8, reqHeaders, optimizedClient)
                 callback(
                     newExtractorLink(
                         source = name,
                         name = serverName,
-                        url = m3u8,
+                        url = playUrl,
                         type = ExtractorLinkType.M3U8
                     ) {
-                        this.referer = "$mainUrl/"
+                        this.referer = if (playUrl == m3u8) "$mainUrl/" else ""
                         this.quality = Qualities.Unknown.value
-                        this.headers = mapOf(
-                            "User-Agent" to CHROME_UA,
-                            "Referer" to "$mainUrl/"
-                        )
+                        this.headers = if (playUrl == m3u8) reqHeaders else emptyMap()
                     }
                 )
                 true
@@ -681,20 +608,26 @@ class NguonCProvider : MainAPI() {
                 }
                 if (streamUrl != null) {
                     val embedOrigin = Regex("""^(https?://[^/]+)""").find(embed)?.groupValues?.getOrNull(1) ?: mainUrl
+                    val reqHeaders = mapOf(
+                        "User-Agent" to CHROME_UA,
+                        "Referer" to embed,
+                        "Origin" to embedOrigin
+                    )
+                    val playUrl = if (isCasting) {
+                        streamUrl
+                    } else {
+                        HlsStreamProxy.wrapM3u8(streamUrl, reqHeaders, optimizedClient)
+                    }
                     callback(
                         newExtractorLink(
                             source = name,
                             name = "$name • $serverName",
-                            url = streamUrl,
+                            url = playUrl,
                             type = ExtractorLinkType.M3U8
                         ) {
-                            this.referer = embed
+                            this.referer = if (playUrl == streamUrl) embed else ""
                             this.quality = Qualities.Unknown.value
-                            this.headers = mapOf(
-                                "User-Agent" to CHROME_UA,
-                                "Referer" to embed,
-                                "Origin" to embedOrigin
-                            )
+                            this.headers = if (playUrl == streamUrl) reqHeaders else emptyMap()
                         }
                     )
                     true

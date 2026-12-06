@@ -1,21 +1,15 @@
 package com.xiaophim
 
+import com.khophim.common.DohDns
+import com.khophim.common.HlsStreamProxy
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
-import okhttp3.Dns
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Element
-import java.net.Inet4Address
-import java.net.InetAddress
-import java.net.URLEncoder
-import java.net.UnknownHostException
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
 class XiaoPhimProvider : MainAPI() {
 
@@ -41,82 +35,12 @@ class XiaoPhimProvider : MainAPI() {
     private val domainConfigKey = "xiaophim"
     private var lastDomainCheck = 0L
 
-    private val dohCache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
-
-    private val dohQueryClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .dns(Dns.SYSTEM)
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .build()
-    }
-
-    private val dohDns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> {
-            if (hostname == "1.1.1.1" || hostname == "8.8.8.8" || hostname == "localhost") {
-                return Dns.SYSTEM.lookup(hostname)
-            }
-            val now = System.currentTimeMillis()
-            dohCache[hostname]?.let { (ts, addrs) ->
-                if (now - ts < 5 * 60 * 1000L && addrs.isNotEmpty()) return addrs
-            }
-            val sysAddrs = try {
-                Dns.SYSTEM.lookup(hostname)
-            } catch (_: UnknownHostException) {
-                emptyList()
-            }
-            if (sysAddrs.isNotEmpty() && sysAddrs.none { it.isLoopbackAddress || it.isAnyLocalAddress }) {
-                return sysAddrs.sortedBy { if (it is Inet4Address) 0 else 1 }
-            }
-            val dohAddrs = resolveViaDoh(hostname)
-            if (dohAddrs.isNotEmpty()) {
-                dohCache[hostname] = now to dohAddrs
-                return dohAddrs
-            }
-            if (sysAddrs.isNotEmpty()) return sysAddrs
-            throw UnknownHostException("Unable to resolve host \"$hostname\" via system DNS or DoH")
-        }
-    }
-
-    private fun resolveViaDoh(hostname: String): List<InetAddress> {
-        val encoded = URLEncoder.encode(hostname, "UTF-8")
-        val endpoints = listOf(
-            "https://1.1.1.1/dns-query?name=$encoded&type=A",
-            "https://8.8.8.8/resolve?name=$encoded&type=A"
-        )
-        for (url in endpoints) {
-            try {
-                val req = Request.Builder()
-                    .url(url)
-                    .header("Accept", "application/dns-json")
-                    .build()
-                dohQueryClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) continue
-                    val body = resp.body?.string() ?: continue
-                    val answers = JSONObject(body).optJSONArray("Answer") ?: continue
-                    val addrs = mutableListOf<InetAddress>()
-                    for (i in 0 until answers.length()) {
-                        val ans = answers.optJSONObject(i) ?: continue
-                        if (ans.optInt("type") == 1) {
-                            val ip = ans.optString("data").trim()
-                            if (ip.isNotEmpty()) {
-                                runCatching { InetAddress.getByName(ip) }.getOrNull()?.let { addrs.add(it) }
-                            }
-                        }
-                    }
-                    if (addrs.isNotEmpty()) return addrs
-                }
-            } catch (_: Exception) {
-            }
-        }
-        return emptyList()
+    private val optimizedClient: OkHttpClient by lazy {
+        DohDns.buildOptimizedClient(app.baseClient)
     }
 
     private val http: Requests by lazy {
-        val client = app.baseClient.newBuilder()
-            .dns(dohDns)
-            .build()
-        Requests(client)
+        Requests(optimizedClient)
     }
 
     private val headers get() = mapOf(
@@ -632,19 +556,22 @@ class XiaoPhimProvider : MainAPI() {
             }
 
             if (m3u8.startsWith("http")) {
+                val reqHeaders = mapOf(
+                    "User-Agent" to CHROME_UA,
+                    "Referer" to "$mainUrl/"
+                )
+                val useProxy = !isCasting && !m3u8.contains("secure-play/media4k", ignoreCase = true)
+                val playUrl = if (useProxy) HlsStreamProxy.wrapM3u8(m3u8, reqHeaders, optimizedClient) else m3u8
                 callback(
                     newExtractorLink(
                         source = name,
                         name = "$name • $label",
-                        url = m3u8,
+                        url = playUrl,
                         type = ExtractorLinkType.M3U8
                     ) {
-                        this.referer = "$mainUrl/"
+                        this.referer = if (playUrl == m3u8) "$mainUrl/" else ""
                         this.quality = Qualities.P1080.value
-                        this.headers = mapOf(
-                            "User-Agent" to CHROME_UA,
-                            "Referer" to "$mainUrl/"
-                        )
+                        this.headers = if (playUrl == m3u8) reqHeaders else emptyMap()
                     }
                 )
                 found = true
