@@ -537,7 +537,7 @@ class YanHH3DProvider : MainAPI() {
     }
 
     private fun extractStreamUrlFromHtml(srcUrl: String, html: String): String? {
-        Regex("""data-(?:stream-)?url=["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
+        Regex("""data-(?:stream-url|stream|url)=["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
             ?.let { raw ->
                 val url = cleanStreamUrl(raw)
                 if (url.startsWith("http")) return url
