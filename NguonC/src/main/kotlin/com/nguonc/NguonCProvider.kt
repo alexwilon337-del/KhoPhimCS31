@@ -2,13 +2,10 @@ package com.nguonc
 
 import android.util.Base64
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.LoadResponse.Companion.addAniListId
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
-import com.lagradost.cloudstream3.LoadResponse.Companion.addMalId
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
-import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -31,15 +28,16 @@ import javax.crypto.spec.SecretKeySpec
 class NguonCProvider : MainAPI() {
 
     companion object {
-        // Nếu NguonC đổi tên miền thì chỉ cần sửa dòng này
-        const val SITE = "https://phim.nguonc.com"
-        private const val TMDB_API_KEY = "e6333b32409e02a4a6eba6fb7ff866bb"
         private const val CHROME_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     }
 
-    override var mainUrl = SITE
+    override var mainUrl = "https://phim.nguonc.com"
+    private val domainConfigUrl =
+        "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/master/domains.json"
+    private val domainConfigKey = "nguonc"
+    private var lastDomainCheck = 0L
     override var name = "NguonC"
     override var lang = "vi"
     override val hasMainPage = true
@@ -163,27 +161,36 @@ class NguonCProvider : MainAPI() {
         return optString(key).trim().takeIf { it.isNotEmpty() }
     }
 
-    // Gọi API, lỗi thì trả về null (không làm sập app)
-    private suspend fun apiGet(path: String): JSONObject? {
-        return try {
-            JSONObject(http.get("$SITE$path", headers = apiHeaders, timeout = 8L).text)
-        } catch (e: Exception) {
-            null
+    private suspend fun ensureDomain(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force) {
+            if (lastDomainCheck == 0L) lastDomainCheck = now
+            return
+        }
+        if (now - lastDomainCheck < 60 * 1000L) return
+        try {
+            val cfg = http.get("$domainConfigUrl?t=$now", timeout = 3L)
+                .parsedSafe<Map<String, String>>()
+            val d = cfg?.get(domainConfigKey)?.trim()?.trimEnd('/')
+            if (!d.isNullOrBlank() && d.startsWith("http")) {
+                mainUrl = d
+                lastDomainCheck = now
+            }
+        } catch (_: Exception) {
         }
     }
 
-    private suspend fun tmdbGet(path: String, params: Map<String, String> = emptyMap()): JSONObject? {
+    // Gọi API, lỗi thì thử cập nhật domain từ domains.json rồi thử lại 1 lần
+    private suspend fun apiGet(path: String): JSONObject? {
         return try {
-            val queryParams = HashMap(params)
-            queryParams["api_key"] = TMDB_API_KEY
-            val text = app.get(
-                url = "https://api.themoviedb.org/3$path",
-                params = queryParams,
-                timeout = 3L
-            ).text
-            JSONObject(text)
+            JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 8L).text)
         } catch (_: Exception) {
-            null
+            ensureDomain(force = true)
+            try {
+                JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 8L).text)
+            } catch (_: Exception) {
+                null
+            }
         }
     }
 
@@ -192,12 +199,8 @@ class NguonCProvider : MainAPI() {
         val tmdbId: Int = 0,
         val tmdbType: String? = null,
         val imdbId: String? = null,
-        val malId: Int? = null,
-        val aniListId: Int? = null,
         val engName: String? = null,
-        val japName: String? = null,
-        val duration: Int? = null,
-        val hasAnimationGenre: Boolean = false
+        val japName: String? = null
     )
 
     private fun parseSeasonFromTitle(vararg names: String?): Int? {
@@ -220,122 +223,9 @@ class NguonCProvider : MainAPI() {
         return letters.isNotEmpty() && letters.all { it.code < 0x0180 }
     }
 
-    private suspend fun findTmdbByImdb(imdbId: String): Pair<Int, String>? {
-        val findJson = tmdbGet("/find/$imdbId", mapOf("external_source" to "imdb_id")) ?: return null
-        val movies = findJson.optJSONArray("movie_results")
-        if (movies != null && movies.length() > 0) {
-            val id = movies.getJSONObject(0).optInt("id", 0)
-            if (id > 0) return id to "movie"
-        }
-        val tvs = findJson.optJSONArray("tv_results")
-        if (tvs != null && tvs.length() > 0) {
-            val id = tvs.getJSONObject(0).optInt("id", 0)
-            if (id > 0) return id to "tv"
-        }
-        return null
-    }
-
-    private suspend fun searchTmdbMulti(query: String, year: Int?, typeHint: String?): Pair<Int, String>? {
-        val searchJson = tmdbGet("/search/multi", mapOf("query" to query)) ?: return null
-        val results = searchJson.optJSONArray("results") ?: return null
-        var firstMatch: Pair<Int, String>? = null
-        val yearStr = year?.toString()
-        for (i in 0 until results.length()) {
-            val item = results.optJSONObject(i) ?: continue
-            val mediaType = item.optString("media_type")
-            if (mediaType != "movie" && mediaType != "tv") continue
-            val id = item.optInt("id", 0)
-            if (id <= 0) continue
-            if (firstMatch == null) firstMatch = id to mediaType
-
-            val itemYear = (item.optString("release_date").ifBlank { item.optString("first_air_date") })
-                .take(4)
-            val yearOk = yearStr == null || itemYear == yearStr
-            val typeOk = typeHint == null || mediaType == typeHint
-            if (yearOk && typeOk) return id to mediaType
-        }
-        return firstMatch
-    }
-
-    private fun parseCastList(castArr: JSONArray?): List<ActorData> {
-        if (castArr == null || castArr.length() == 0) return emptyList()
-        val list = ArrayList<ActorData>()
-        val count = minOf(castArr.length(), 30)
-        for (i in 0 until count) {
-            val c = castArr.optJSONObject(i) ?: continue
-            val name = c.optString("name").trim()
-            if (name.isEmpty()) continue
-            val character = c.optString("character").trim().ifBlank { null }
-            val profilePath = c.optString("profile_path").trim().ifBlank { null }
-            val image = profilePath?.let { "https://image.tmdb.org/t/p/w500$it" }
-            list.add(ActorData(Actor(name, image), roleString = character))
-        }
-        return list
-    }
-
-    private suspend fun armByTmdb(tmdbId: Int, seasonHint: Int?): Pair<Int?, Int?>? {
-        return try {
-            val text = app.get(
-                "https://arm.haglund.dev/api/v2/themoviedb?id=$tmdbId",
-                timeout = 2L
-            ).text.trim()
-            if (!text.startsWith("[")) return null
-            val arr = JSONArray(text)
-            if (arr.length() == 0) return null
-
-            var picked: JSONObject? = null
-            if (seasonHint != null && seasonHint > 0) {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    if (obj.optInt("themoviedb-season", -1) == seasonHint) {
-                        picked = obj
-                        break
-                    }
-                }
-            }
-            if (picked == null && (seasonHint == null || seasonHint <= 1)) {
-                picked = arr.optJSONObject(0)
-            }
-            picked ?: return null
-            val mal = if (picked.isNull("myanimelist")) null else picked.optInt("myanimelist", 0).takeIf { it > 0 }
-            val ani = if (picked.isNull("anilist")) null else picked.optInt("anilist", 0).takeIf { it > 0 }
-            if (mal != null || ani != null) mal to ani else null
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private suspend fun aniListByTitle(title: String): Triple<Int?, Int?, String?>? {
-        return try {
-            val payload = JSONObject().apply {
-                put("query", "query(\$search:String){Media(search:\$search,type:ANIME){id idMal title{romaji english}}}")
-                put("variables", JSONObject().put("search", title))
-            }.toString().toRequestBody("application/json".toMediaTypeOrNull())
-            val text = app.post(
-                "https://graphql.anilist.co",
-                headers = mapOf("Accept" to "application/json", "Content-Type" to "application/json"),
-                requestBody = payload,
-                timeout = 2L
-            ).text
-            val media = JSONObject(text).optJSONObject("data")?.optJSONObject("Media") ?: return null
-            val ani = if (media.isNull("id")) null else media.optInt("id", 0).takeIf { it > 0 }
-            val mal = if (media.isNull("idMal")) null else media.optInt("idMal", 0).takeIf { it > 0 }
-            val tObj = media.optJSONObject("title")
-            val romajiOrEng = tObj?.optString("english")?.ifBlank { null }
-                ?: tObj?.optString("romaji")?.ifBlank { null }
-            Triple(mal, ani, romajiOrEng)
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     private fun resolveMeta(
         movie: JSONObject,
-        fallbackCasts: List<String>,
-        year: Int?,
-        isAnimeHint: Boolean,
-        isSingleMovie: Boolean,
-        seasonHint: Int?
+        fallbackCasts: List<String>
     ): ResolvedMeta {
         val actors = fallbackCasts.map { ActorData(Actor(it, null), roleString = null) }
         val origName = movie.str("original_name")
@@ -368,10 +258,6 @@ class NguonCProvider : MainAPI() {
                 SimklSyncServices.Tmdb,
                 meta.tmdbId.toString()
             )?.let { this.syncData[prefix] = it }
-        }
-        if (this is AnimeLoadResponse) {
-            if (meta.malId != null && meta.malId > 0) addMalId(meta.malId)
-            if (meta.aniListId != null && meta.aniListId > 0) addAniListId(meta.aniListId)
         }
     }
 
@@ -407,7 +293,7 @@ class NguonCProvider : MainAPI() {
         val epCount = Regex("\\d+").find(rawEp)?.value?.toIntOrNull()
             ?: if (rawEp.contains("full", ignoreCase = true) || total <= 1) total else null
 
-        return newAnimeSearchResponse(title, "$SITE/phim/$slug", TvType.Anime) {
+        return newAnimeSearchResponse(title, "$mainUrl/phim/$slug", TvType.Anime) {
             this.posterUrl = poster
             addDubStatus(
                 hasDub,
@@ -586,18 +472,14 @@ class NguonCProvider : MainAPI() {
 
         val meta = resolveMeta(
             movie = movie,
-            fallbackCasts = rawActors,
-            year = year,
-            isAnimeHint = isAnimeHint,
-            isSingleMovie = isSingleMovie,
-            seasonHint = seasonHint
+            fallbackCasts = rawActors
         )
 
-        val isAnime = isAnimeHint || (!isSingleMovie && meta.hasAnimationGenre)
-        val fullUrl = "$SITE/phim/$slug"
+        val isAnime = isAnimeHint
+        val fullUrl = "$mainUrl/phim/$slug"
 
         if (isSingleMovie) {
-            val movieType = if (isAnime || meta.hasAnimationGenre) TvType.AnimeMovie else TvType.Movie
+            val movieType = if (isAnime) TvType.AnimeMovie else TvType.Movie
             val dataPayload = if (allLinks.length() > 0) allLinks.toString() else ""
             return newMovieLoadResponse(title, fullUrl, movieType, dataPayload) {
                 this.posterUrl = poster
@@ -605,7 +487,6 @@ class NguonCProvider : MainAPI() {
                 this.plot = plot
                 this.year = year
                 this.tags = tags
-                this.duration = meta.duration
                 this.actors = meta.actors
                 applyMetadataIds(meta)
             }
@@ -627,7 +508,6 @@ class NguonCProvider : MainAPI() {
             this.plot = plot
             this.year = year
             this.tags = tags
-            this.duration = meta.duration
             this.actors = meta.actors
             applyMetadataIds(meta)
             if (dubEpisodes.isNotEmpty()) addEpisodes(DubStatus.Dubbed, dubEpisodes)
@@ -699,8 +579,8 @@ class NguonCProvider : MainAPI() {
                 ?: embedUrl.substringBefore("/embed.php")
             val postBody = JSONObject().apply {
                 put("action", "bootstrap")
-                put("referrer", "$SITE/")
-                put("frame_origins", JSONArray().put(SITE))
+                put("referrer", "$mainUrl/")
+                put("frame_origins", JSONArray().put(mainUrl))
                 put("request_grant", true)
                 put("playlist_format", "hls")
                 put("pretty_url", true)
@@ -778,11 +658,11 @@ class NguonCProvider : MainAPI() {
                         url = m3u8,
                         type = ExtractorLinkType.M3U8
                     ) {
-                        this.referer = "$SITE/"
+                        this.referer = "$mainUrl/"
                         this.quality = Qualities.Unknown.value
                         this.headers = mapOf(
                             "User-Agent" to CHROME_UA,
-                            "Referer" to "$SITE/"
+                            "Referer" to "$mainUrl/"
                         )
                     }
                 )
@@ -794,13 +674,13 @@ class NguonCProvider : MainAPI() {
                         useOkhttp = false,
                         timeout = 5_000L
                     )
-                    val intercepted = http.get(embed, referer = "$SITE/", interceptor = resolver).url
+                    val intercepted = http.get(embed, referer = "$mainUrl/", interceptor = resolver).url
                     intercepted.takeIf { it != embed && (it.contains("/eyJ") || it.contains(".m3u8")) }
                 } catch (_: Exception) {
                     null
                 }
                 if (streamUrl != null) {
-                    val embedOrigin = Regex("""^(https?://[^/]+)""").find(embed)?.groupValues?.getOrNull(1) ?: SITE
+                    val embedOrigin = Regex("""^(https?://[^/]+)""").find(embed)?.groupValues?.getOrNull(1) ?: mainUrl
                     callback(
                         newExtractorLink(
                             source = name,
@@ -819,7 +699,7 @@ class NguonCProvider : MainAPI() {
                     )
                     true
                 } else {
-                    loadExtractor(embed, "$SITE/", subtitleCallback, callback)
+                    loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)
                 }
             } else {
                 false

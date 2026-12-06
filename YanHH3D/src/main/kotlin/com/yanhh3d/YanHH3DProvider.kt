@@ -144,7 +144,7 @@ class YanHH3DProvider : MainAPI() {
 
     private fun normalizeDomainUrl(url: String): String {
         return url.replace(
-            Regex("""^https?://(?:www\.)?yanhh3d\.[^/]+""", RegexOption.IGNORE_CASE),
+            Regex("""^https?://(?:www\.)?yanhh[^/]*\.[^/]+""", RegexOption.IGNORE_CASE),
             mainUrl
         )
     }
@@ -672,9 +672,37 @@ class YanHH3DProvider : MainAPI() {
                 srcUrl.contains("fbcdn", true) ||
                 srcUrl.contains("tiktok", true)
         }
-        val servers = if (fastServers.isNotEmpty()) fastServers else allServers
+        val initialServers = if (fastServers.isNotEmpty()) fastServers else allServers
+        var (resolvedLinks, anyExternal) = resolveServerBatch(
+            initialServers, targetData, subtitleCallback, callback
+        )
+        if (resolvedLinks.isEmpty() && !anyExternal && fastServers.isNotEmpty()) {
+            val fallbackServers = allServers.filterNot { it in fastServers }
+            if (fallbackServers.isNotEmpty()) {
+                val fallbackResult = resolveServerBatch(
+                    fallbackServers, targetData, subtitleCallback, callback
+                )
+                resolvedLinks = fallbackResult.first
+                anyExternal = fallbackResult.second
+            }
+        }
 
-        var anyExternal = false
+        if (resolvedLinks.isNotEmpty()) {
+            linkCache[targetData] = now to resolvedLinks
+        }
+        for (link in resolvedLinks) {
+            emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality)
+        }
+        return resolvedLinks.isNotEmpty() || anyExternal
+    }
+
+    private suspend fun resolveServerBatch(
+        servers: List<Pair<String, String>>,
+        targetData: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Pair<List<ResolvedLink>, Boolean> {
+        val anyExternal = java.util.concurrent.atomic.AtomicBoolean(false)
         val resolvedLinks = servers.amap { (rawLabel, srcUrl) ->
             val prio = getServerPriority(rawLabel, srcUrl)
             try {
@@ -687,7 +715,7 @@ class YanHH3DProvider : MainAPI() {
                     srcUrl.contains("vk.com", ignoreCase = true)
                 ) {
                     if (loadExtractor(srcUrl, "$mainUrl/", subtitleCallback, callback)) {
-                        anyExternal = true
+                        anyExternal.set(true)
                     }
                     return@amap null
                 }
@@ -721,20 +749,13 @@ class YanHH3DProvider : MainAPI() {
                 }
 
                 if (loadExtractor(srcUrl, targetData, subtitleCallback, callback)) {
-                    anyExternal = true
+                    anyExternal.set(true)
                 }
                 null
             } catch (_: Exception) {
                 null
             }
         }.filterNotNull().sortedByDescending { it.priority }
-
-        if (resolvedLinks.isNotEmpty()) {
-            linkCache[targetData] = now to resolvedLinks
-        }
-        for (link in resolvedLinks) {
-            emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality)
-        }
-        return resolvedLinks.isNotEmpty() || anyExternal
+        return resolvedLinks to anyExternal.get()
     }
 }

@@ -124,6 +124,13 @@ class XiaoPhimProvider : MainAPI() {
         "Referer" to "$mainUrl/"
     )
 
+    private fun normalizeDomainUrl(url: String): String {
+        return url.replace(
+            Regex("""^https?://(?:www\.)?xiaophim\.[^/]+""", RegexOption.IGNORE_CASE),
+            mainUrl
+        )
+    }
+
     private suspend fun ensureDomain(force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force) {
@@ -435,11 +442,13 @@ class XiaoPhimProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse? {
+        var targetUrl = normalizeDomainUrl(url)
         val html = try {
-            http.get(url, headers = headers, timeout = 12L).text
+            http.get(targetUrl, headers = headers, timeout = 12L).text
         } catch (e: Exception) {
             ensureDomain(force = true)
-            http.get(url, headers = headers, timeout = 12L).text
+            targetUrl = normalizeDomainUrl(url)
+            http.get(targetUrl, headers = headers, timeout = 12L).text
         }
         val doc = org.jsoup.Jsoup.parse(html)
 
