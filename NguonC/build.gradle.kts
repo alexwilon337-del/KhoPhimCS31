@@ -1,5 +1,5 @@
 // Số phiên bản của plugin: mỗi lần sửa code phải tăng lên (2, 3, 4...) thì app mới báo cập nhật
-version = 13
+version = 14
 
 android {
     namespace = "com.nguonc"

@@ -811,7 +811,7 @@ class NguonCProvider : MainAPI() {
                 ),
                 referer = embedUrl,
                 requestBody = requestBody,
-                timeout = 4L
+                timeout = 15L
             ).text
 
             val envelope = JSONObject(res)
@@ -879,7 +879,7 @@ class NguonCProvider : MainAPI() {
                     val resolver = WebViewResolver(
                         interceptUrl = Regex("""streamc\.xyz/eyJ|\.m3u8"""),
                         useOkhttp = false,
-                        timeout = 4_000L
+                        timeout = 8_000L
                     )
                     val intercepted = http.get(embed, referer = "$SITE/", interceptor = resolver).url
                     intercepted.takeIf { it != embed && (it.contains("/eyJ") || it.contains(".m3u8")) }
