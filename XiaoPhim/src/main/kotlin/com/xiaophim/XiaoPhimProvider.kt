@@ -125,17 +125,19 @@ class XiaoPhimProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val encoded = URLEncoder.encode(query, "UTF-8")
+        // Dùng Accept */* để tránh lỗi 406 Not Acceptable từ Apache mod_negotiation trên /api/search
+        val searchHeaders = headers + ("Accept" to "*/*")
         val text = try {
             http.get(
                 "$mainUrl/api/search?q=$encoded",
-                headers = headers + ("Accept" to "application/json"),
+                headers = searchHeaders,
                 timeout = 8L
             ).text
         } catch (e: Exception) {
             ensureDomain(force = true)
             http.get(
                 "$mainUrl/api/search?q=$encoded",
-                headers = headers + ("Accept" to "application/json"),
+                headers = headers + ("Accept" to "*/*"),
                 timeout = 8L
             ).text
         }
