@@ -120,6 +120,7 @@ object HlsStreamProxy {
         val segCache = ConcurrentHashMap<Int, CachedSegment>()
         val inFlight = ConcurrentHashMap<Int, PendingSegment>()
         val avgSegBytes = AtomicLong(0L)
+        val playlistLock = Any()
 
         fun clearAll() {
             inFlight.values.forEach { it.cancel() }
@@ -247,6 +248,34 @@ object HlsStreamProxy {
         }
     }
 
+    private fun loadAndRewritePlaylist(session: PlaylistSession): ByteArray? {
+        session.rewrittenPlaylist?.let { cached ->
+            if (session.isVod) {
+                if (session.segUrls.isNotEmpty()) triggerPrefetch(session, -1)
+                return cached
+            }
+        }
+        val outBytes = synchronized(session.playlistLock) {
+            session.rewrittenPlaylist?.let { cached ->
+                if (session.isVod) return@synchronized cached
+            }
+            val fetched = fetchRaw(session.upstreamUrl, session.headers) ?: return null
+            val (finalUrl, rawBytes) = fetched
+            val rawText = rawBytes.toString(Charsets.UTF_8)
+            if (!rawText.contains("#EXTM3U")) return null
+            val rewritten = rewritePlaylist(session, rawText, finalUrl)
+            val bytes = rewritten.toByteArray(Charsets.UTF_8)
+            if (session.isVod) {
+                session.rewrittenPlaylist = bytes
+            }
+            bytes
+        }
+        if (session.segUrls.isNotEmpty()) {
+            triggerPrefetch(session, -1)
+        }
+        return outBytes
+    }
+
     private fun servePlaylist(socket: Socket, path: String, rangeHeader: String?, isHead: Boolean) {
         // /p/<sid>/index.m3u8
         val sid = path.removePrefix("/p/").substringBefore('/').toIntOrNull()
@@ -255,30 +284,9 @@ object HlsStreamProxy {
             return
         }
 
-        val cached = session.rewrittenPlaylist
-        val body = if (cached != null && session.isVod) {
-            cached
-        } else {
-            val fetched = fetchRaw(session.upstreamUrl, session.headers) ?: run {
-                writeError(socket, 502, "Upstream Playlist Error")
-                return
-            }
-            val (finalUrl, rawBytes) = fetched
-            val rawText = rawBytes.toString(Charsets.UTF_8)
-            if (!rawText.contains("#EXTM3U")) {
-                writeError(socket, 502, "Invalid Upstream Playlist")
-                return
-            }
-            val rewritten = rewritePlaylist(session, rawText, finalUrl)
-            val outBytes = rewritten.toByteArray(Charsets.UTF_8)
-            if (session.isVod) {
-                session.rewrittenPlaylist = outBytes
-            }
-            outBytes
-        }
-
-        if (session.segUrls.isNotEmpty()) {
-            triggerPrefetch(session, -1)
+        val body = loadAndRewritePlaylist(session) ?: run {
+            writeError(socket, 502, "Upstream Playlist Error")
+            return
         }
         writeBytes(socket, body, "application/vnd.apple.mpegurl; charset=utf-8", rangeHeader, isHead)
     }
@@ -330,6 +338,7 @@ object HlsStreamProxy {
         if (rawText.contains("#EXT-X-STREAM-INF")) {
             session.isVod = false
             val out = ArrayList<String>(lines.size)
+            val variantSids = ArrayList<Int>()
             var expectVariantUri = false
             for (rawLine in lines) {
                 val line = rawLine.trim()
@@ -352,10 +361,18 @@ object HlsStreamProxy {
                     expectVariantUri = false
                     val abs = resolveUri(baseUrl, line)
                     val childSid = registerSession(abs, session.headers)
+                    variantSids.add(childSid)
                     out.add("http://127.0.0.1:$port/p/$childSid/index.m3u8")
                     continue
                 }
                 out.add(line)
+            }
+            // Nếu chỉ có 1 chất lượng duy nhất, tải trước playlist con và các đoạn đầu ngay lập tức
+            if (variantSids.size == 1) {
+                val singleSid = variantSids[0]
+                prefetchPool.execute {
+                    sessions[singleSid]?.let { loadAndRewritePlaylist(it) }
+                }
             }
             return out.joinToString("\n")
         }

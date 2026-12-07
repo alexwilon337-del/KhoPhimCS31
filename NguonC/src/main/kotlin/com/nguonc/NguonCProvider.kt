@@ -109,11 +109,11 @@ class NguonCProvider : MainAPI() {
     // Gọi API, lỗi thì thử cập nhật domain từ domains.json rồi thử lại 1 lần
     private suspend fun apiGet(path: String): JSONObject? {
         return try {
-            JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 8L).text)
+            JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 5L).text)
         } catch (_: Exception) {
             ensureDomain(force = true)
             try {
-                JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 8L).text)
+                JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 5L).text)
             } catch (_: Exception) {
                 null
             }
@@ -258,11 +258,14 @@ class NguonCProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val reqData = request.data
         if (reqData == "phim-dang-chieu" || reqData == "danh-sach/phim-dang-chieu") {
-            val results = ArrayList<SearchResponse>()
             val startPage = (page - 1) * 2 + 1
+            val pageResponses = listOf(startPage, startPage + 1).amap { p ->
+                p to apiGet("/api/films/phim-moi-cap-nhat?page=$p")
+            }
+            val results = ArrayList<SearchResponse>()
             var hasMore = false
-            for (p in startPage..(startPage + 1)) {
-                val json = apiGet("/api/films/phim-moi-cap-nhat?page=$p") ?: continue
+            for ((p, json) in pageResponses) {
+                if (json == null) continue
                 val arr = json.optJSONArray("items")
                     ?: json.optJSONObject("data")?.optJSONArray("items")
                     ?: continue
@@ -526,7 +529,7 @@ class NguonCProvider : MainAPI() {
                 ),
                 referer = embedUrl,
                 requestBody = requestBody,
-                timeout = 12L
+                timeout = 6L
             ).text
 
             val envelope = JSONObject(res)

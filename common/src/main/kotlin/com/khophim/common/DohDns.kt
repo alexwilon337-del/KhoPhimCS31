@@ -10,21 +10,27 @@ import java.net.InetAddress
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
- * DNS ưu tiên IPv4 (tránh nghẽn/treo trên tuyến IPv6 lỗi) kết hợp fallback sang DoH (Cloudflare/Google)
- * và cache kết quả 5 phút cho cả API lẫn stream video.
+ * DNS ưu tiên IPv4 (tránh nghẽn/treo trên tuyến IPv6 lỗi) kết hợp fallback nhanh sang DoH
+ * khi DNS hệ thống chậm (> 1.2s) và cache kết quả 10 phút cho cả API lẫn stream video.
  */
 object DohDns : Dns {
-    private const val CACHE_TTL_MS = 5 * 60 * 1000L
+    private const val CACHE_TTL_MS = 10 * 60 * 1000L
+    private const val SYSTEM_DNS_TIMEOUT_MS = 1200L
     private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
+    private val dnsPool = Executors.newCachedThreadPool { r ->
+        Thread(r, "doh-sys-dns").apply { isDaemon = true }
+    }
 
     private val dohQueryClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .dns(Dns.SYSTEM)
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
+            .connectTimeout(2500, TimeUnit.MILLISECONDS)
+            .readTimeout(2500, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -40,11 +46,7 @@ object DohDns : Dns {
             if (now - ts < CACHE_TTL_MS && addrs.isNotEmpty()) return addrs
         }
 
-        val rawSys = try {
-            Dns.SYSTEM.lookup(hostname)
-        } catch (_: UnknownHostException) {
-            emptyList()
-        }
+        val rawSys = lookupSystemBounded(hostname)
         val sysAddrs = rawSys.filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
 
         // Ưu tiên tuyệt đối IPv4 vì một số nhà mạng/TV bị treo khi kết nối IPv6 tới CDN
@@ -66,6 +68,21 @@ object DohDns : Dns {
         }
 
         throw UnknownHostException("Unable to resolve host \"$hostname\" via system DNS or DoH")
+    }
+
+    private fun lookupSystemBounded(hostname: String): List<InetAddress> {
+        return try {
+            val fut = dnsPool.submit<List<InetAddress>> {
+                try {
+                    Dns.SYSTEM.lookup(hostname)
+                } catch (_: UnknownHostException) {
+                    emptyList()
+                }
+            }
+            fut.get(SYSTEM_DNS_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     private fun resolveViaDoh(hostname: String): List<InetAddress> {

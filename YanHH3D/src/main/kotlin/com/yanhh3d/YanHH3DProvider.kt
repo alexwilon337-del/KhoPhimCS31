@@ -582,17 +582,28 @@ class YanHH3DProvider : MainAPI() {
             ensureDomain(force = true)
             http.get(normalizeDomainUrl(data), headers = headers, timeout = 8L).document
         }
-        val serverElements = doc.select(
+        val primaryElements = doc.select(
             "#list_sv a[data-src], #list_sv button[data-src], " +
-            ".list-severs a[data-src], a.btn3dsv[data-src], " +
-            "a[data-src], button[data-src]"
+            ".list-severs a[data-src], a.btn3dsv[data-src]"
         )
+        val serverElements = if (primaryElements.isNotEmpty()) {
+            primaryElements
+        } else {
+            doc.select("a[data-src], button[data-src]")
+        }
+        val imageUrlRegex = Regex("""\.(?:jpe?g|png|webp|gif|svg)(?:\?.*)?$""", RegexOption.IGNORE_CASE)
         val allServers = serverElements.mapNotNull { el ->
             val src = fixUrlNull(
                 el.attr("data-src").ifBlank { el.attr("data-url") }.ifBlank { el.attr("data-href") }
             )
-            if (src.isNullOrBlank() || src == "#" || src.startsWith("javascript:")) null
-            else Pair(el.text().trim().ifBlank { "Server" }, src)
+            if (src.isNullOrBlank() || src == "#" || src.startsWith("javascript:") ||
+                src.contains("/storage/", ignoreCase = true) ||
+                imageUrlRegex.containsMatchIn(src)
+            ) {
+                null
+            } else {
+                Pair(el.text().trim().ifBlank { "Server" }, src)
+            }
         }.distinctBy { it.second }
         .sortedByDescending { (rawLabel, srcUrl) -> getServerPriority(rawLabel, srcUrl) }
 
