@@ -318,6 +318,17 @@ class XiaoPhimProvider : MainAPI() {
 
         val epSub = ep.str("subtitle_url") ?: ""
         val versions = ep.optJSONArray("versions")
+        val topM3u8 = ep.str("link_m3u8") ?: ""
+        val topEmbed = ep.str("link_embed") ?: ""
+        val hasPlayableNon4k = (!topM3u8.contains("secure-play/media4k", ignoreCase = true) &&
+            (topM3u8.isNotBlank() || topEmbed.isNotBlank())) ||
+            (versions != null && (0 until versions.length()).any { idx ->
+                val v = versions.optJSONObject(idx) ?: return@any false
+                val m = v.str("link_m3u8") ?: ""
+                val e = v.str("link_embed") ?: ""
+                !m.contains("secure-play/media4k", ignoreCase = true) && (m.isNotBlank() || e.isNotBlank())
+            })
+
         if (versions != null) {
             for (i in 0 until versions.length()) {
                 val v = versions.optJSONObject(i) ?: continue
@@ -333,6 +344,9 @@ class XiaoPhimProvider : MainAPI() {
                 ).joinToString(" ")
                 val m3u8 = v.str("link_m3u8") ?: ""
                 val embed = v.str("link_embed") ?: ""
+                if (hasPlayableNon4k && m3u8.contains("secure-play/media4k", ignoreCase = true)) {
+                    continue
+                }
                 val sub = v.str("subtitle_url") ?: epSub
 
                 val isDub = isDubServer(hint)
@@ -346,10 +360,11 @@ class XiaoPhimProvider : MainAPI() {
             }
         }
 
-        val topM3u8 = ep.str("link_m3u8") ?: ""
-        val topEmbed = ep.str("link_embed") ?: ""
         val topKey = topM3u8.ifBlank { topEmbed }
-        if (topKey.isNotBlank() && !seenHdDub.contains(topKey) && !seenK4Dub.contains(topKey)) {
+        if (topKey.isNotBlank() &&
+            !(hasPlayableNon4k && topM3u8.contains("secure-play/media4k", ignoreCase = true)) &&
+            !seenHdDub.contains(topKey) && !seenK4Dub.contains(topKey)
+        ) {
             if (is4kServer("", topM3u8)) {
                 k4SubArr.addUniqueSource(seenK4Sub, "Server 4K", topM3u8, topEmbed, epSub)
             } else {
