@@ -525,7 +525,8 @@ class YanHH3DProvider : MainAPI() {
         streamUrl: String,
         referer: String,
         quality: Int,
-        isCasting: Boolean
+        isCasting: Boolean,
+        prewarm: Boolean = false
     ) {
         val isMp4 = streamUrl.contains(".mp4", ignoreCase = true) &&
             !streamUrl.contains(".m3u8", ignoreCase = true)
@@ -537,7 +538,7 @@ class YanHH3DProvider : MainAPI() {
             reqHeaders["Referer"] = effectiveReferer
         }
         val playUrl = if (!isMp4 && !isCasting) {
-            HlsStreamProxy.wrapM3u8(streamUrl, reqHeaders, dohClient)
+            HlsStreamProxy.wrapM3u8(streamUrl, reqHeaders, dohClient, prewarm = prewarm)
         } else {
             streamUrl
         }
@@ -570,8 +571,8 @@ class YanHH3DProvider : MainAPI() {
         val now = System.currentTimeMillis()
         linkCache[targetData]?.let { (ts, cached) ->
             if (now - ts < 15 * 60 * 1000L && cached.isNotEmpty()) {
-                for (link in cached) {
-                    emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality, isCasting)
+                for ((idx, link) in cached.withIndex()) {
+                    emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality, isCasting, prewarm = (idx == 0))
                 }
                 return true
             }
@@ -632,8 +633,8 @@ class YanHH3DProvider : MainAPI() {
         if (resolvedLinks.isNotEmpty()) {
             linkCache[targetData] = now to resolvedLinks
         }
-        for (link in resolvedLinks) {
-            emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality, isCasting)
+        for ((idx, link) in resolvedLinks.withIndex()) {
+            emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality, isCasting, prewarm = (idx == 0))
         }
         return resolvedLinks.isNotEmpty() || anyExternal
     }

@@ -297,7 +297,7 @@ class KKAnimeProvider : MainAPI() {
 
             if (m3u8.startsWith("http")) {
                 val reqHeaders = mapOf("User-Agent" to CHROME_UA)
-                val playUrl = if (isCasting) m3u8 else HlsStreamProxy.wrapM3u8(m3u8, reqHeaders, optimizedClient)
+                val playUrl = if (isCasting) m3u8 else HlsStreamProxy.wrapM3u8(m3u8, reqHeaders, optimizedClient, prewarm = !found)
                 callback(
                     newExtractorLink(
                         source = name,

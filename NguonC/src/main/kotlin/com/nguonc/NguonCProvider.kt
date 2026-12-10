@@ -574,6 +574,7 @@ class NguonCProvider : MainAPI() {
         }
 
         val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+        val prewarmed = java.util.concurrent.atomic.AtomicBoolean(false)
         val results = items.amap { obj ->
             val serverName = obj.str("server") ?: name
             val m3u8 = obj.str("m3u8")
@@ -584,7 +585,11 @@ class NguonCProvider : MainAPI() {
                     "User-Agent" to CHROME_UA,
                     "Referer" to "$mainUrl/"
                 )
-                val playUrl = if (isCasting) m3u8 else HlsStreamProxy.wrapM3u8(m3u8, reqHeaders, optimizedClient)
+                val playUrl = if (isCasting) {
+                    m3u8
+                } else {
+                    HlsStreamProxy.wrapM3u8(m3u8, reqHeaders, optimizedClient, prewarm = prewarmed.compareAndSet(false, true))
+                }
                 callback(
                     newExtractorLink(
                         source = name,
@@ -620,7 +625,7 @@ class NguonCProvider : MainAPI() {
                     val playUrl = if (isCasting) {
                         streamUrl
                     } else {
-                        HlsStreamProxy.wrapM3u8(streamUrl, reqHeaders, optimizedClient)
+                        HlsStreamProxy.wrapM3u8(streamUrl, reqHeaders, optimizedClient, prewarm = prewarmed.compareAndSet(false, true))
                     }
                     callback(
                         newExtractorLink(

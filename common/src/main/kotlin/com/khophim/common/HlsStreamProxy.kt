@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicLong
 object HlsStreamProxy {
     private const val MAX_SESSIONS = 4
     private const val MAX_TOTAL_CACHE_BYTES = 22L * 1024L * 1024L
-    private const val DEFAULT_SMALL_LOOKAHEAD = 5
+    private const val DEFAULT_SMALL_LOOKAHEAD = 6
     private const val DEFAULT_MEDIUM_LOOKAHEAD = 3
     private const val DEFAULT_LARGE_LOOKAHEAD = 2
 
@@ -63,7 +63,7 @@ object HlsStreamProxy {
     }
 
     private val prefetchPool: ExecutorService by lazy {
-        Executors.newFixedThreadPool(6) { r ->
+        Executors.newFixedThreadPool(8) { r ->
             Thread(r, "hls-proxy-fetch").apply { isDaemon = true }
         }
     }
@@ -139,7 +139,8 @@ object HlsStreamProxy {
     fun wrapM3u8(
         upstreamUrl: String,
         headers: Map<String, String>,
-        baseClient: OkHttpClient
+        baseClient: OkHttpClient,
+        prewarm: Boolean = false
     ): String {
         if (!upstreamUrl.startsWith("http", ignoreCase = true)) return upstreamUrl
         return try {
@@ -148,6 +149,11 @@ object HlsStreamProxy {
             val port = listenPort
             if (port <= 0) return upstreamUrl
             val sid = registerSession(upstreamUrl, headers)
+            if (prewarm) {
+                prefetchPool.execute {
+                    sessions[sid]?.let { loadAndRewritePlaylist(it) }
+                }
+            }
             "http://127.0.0.1:$port/p/$sid/index.m3u8"
         } catch (_: Exception) {
             upstreamUrl

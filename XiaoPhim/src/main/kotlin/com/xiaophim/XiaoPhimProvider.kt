@@ -564,7 +564,7 @@ class XiaoPhimProvider : MainAPI() {
                     "Referer" to "$mainUrl/"
                 )
                 val useProxy = !isCasting && !m3u8.contains("secure-play/media4k", ignoreCase = true)
-                val playUrl = if (useProxy) HlsStreamProxy.wrapM3u8(m3u8, reqHeaders, optimizedClient) else m3u8
+                val playUrl = if (useProxy) HlsStreamProxy.wrapM3u8(m3u8, reqHeaders, optimizedClient, prewarm = !found) else m3u8
                 callback(
                     newExtractorLink(
                         source = name,
