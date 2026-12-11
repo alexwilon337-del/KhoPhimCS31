@@ -178,19 +178,19 @@ class XiaoPhimProvider : MainAPI() {
      * Trích xuất JSON object của phim (chứa mảng `seasons`) từ script `self.__next_f.push([1,"..."])` của Next.js.
      */
     private fun extractMovieJsonFromHtml(doc: org.jsoup.nodes.Document): JSONObject? {
-        val pushRegex = Regex("""self\.__next_f\.push\(\[1,(".*")\]\)""", RegexOption.DOT_MATCHES_ALL)
+        val pushRegex = Regex("""self\.__next_f\.push\(\[1,("(?:\\.|[^"\\])*")\]\)""")
         for (script in doc.select("script")) {
             val data = script.data()
             if (!data.contains("seasons")) continue
-            val m = pushRegex.find(data) ?: continue
-            val rawLiteral = m.groupValues[1]
-            val unescaped = try {
-                JSONArray("[$rawLiteral]").getString(0)
-            } catch (_: Exception) {
-                continue
-            }
-            val seasonsKeyIdx = unescaped.indexOf("\"seasons\":")
-            if (seasonsKeyIdx == -1) continue
+            for (m in pushRegex.findAll(data)) {
+                val rawLiteral = m.groupValues[1]
+                val unescaped = try {
+                    JSONArray("[$rawLiteral]").getString(0)
+                } catch (_: Exception) {
+                    continue
+                }
+                val seasonsKeyIdx = unescaped.indexOf("\"seasons\":")
+                if (seasonsKeyIdx == -1) continue
 
             // Lùi về dấu `{` mở của object chứa `"seasons":`
             var depth = 0
@@ -251,11 +251,13 @@ class XiaoPhimProvider : MainAPI() {
                 }
             }
             if (endIdx > startIdx) {
-                return try {
+                val parsed = try {
                     JSONObject(unescaped.substring(startIdx, endIdx + 1))
                 } catch (_: Exception) {
                     null
                 }
+                if (parsed != null) return parsed
+            }
             }
         }
         return null
