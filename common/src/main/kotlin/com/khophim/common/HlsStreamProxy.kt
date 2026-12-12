@@ -1,5 +1,6 @@
 package com.khophim.common
 
+import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -19,6 +20,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Proxy HTTP cục bộ trên 127.0.0.1 giúp phát HLS (.m3u8) mượt mà hơn:
@@ -29,7 +31,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object HlsStreamProxy {
     private const val MAX_SESSIONS = 16
-    private const val MAX_TOTAL_CACHE_BYTES = 22L * 1024L * 1024L
+    private const val MAX_TOTAL_CACHE_BYTES = 28L * 1024L * 1024L
     private const val DEFAULT_SMALL_LOOKAHEAD = 6
     private const val DEFAULT_MEDIUM_LOOKAHEAD = 3
     private const val DEFAULT_LARGE_LOOKAHEAD = 2
@@ -78,14 +80,17 @@ object HlsStreamProxy {
         @Volatile
         var data: ByteArray? = null
         val cancelled = AtomicBoolean(false)
+        val activeCall = AtomicReference<Call?>(null)
 
         fun complete(bytes: ByteArray?) {
+            activeCall.set(null)
             data = bytes
             latch.countDown()
         }
 
         fun cancel() {
             cancelled.set(true)
+            activeCall.getAndSet(null)?.cancel()
             latch.countDown()
         }
 
@@ -150,6 +155,13 @@ object HlsStreamProxy {
             if (port <= 0) return upstreamUrl
             val sid = registerSession(upstreamUrl, headers)
             if (prewarm) {
+                // Hủy các tác vụ tải trước của tập/kênh cũ để dồn toàn bộ băng thông cho luồng mới
+                for ((otherId, otherSession) in sessions) {
+                    if (otherId != sid) {
+                        otherSession.inFlight.values.forEach { it.cancel() }
+                        otherSession.inFlight.clear()
+                    }
+                }
                 prefetchPool.execute {
                     sessions[sid]?.let { loadAndRewritePlaylist(it) }
                 }
@@ -553,8 +565,8 @@ object HlsStreamProxy {
         if (total == 0) return
         val lookahead = lookaheadFor(session)
 
-        // Dọn các phân đoạn đã phát xong (giữ lại tối đa 1 phân đoạn trước đó)
-        val keepBehind = currentIdx - 1
+        // Dọn các phân đoạn đã phát xong; với phân đoạn lớn (> 2MB) giải phóng ngay để dành RAM cho tải trước
+        val keepBehind = if (session.avgSegBytes.get() > 2_000_000L) currentIdx else currentIdx - 1
         for (cachedIdx in session.segCache.keys.toList()) {
             if (cachedIdx < keepBehind) {
                 session.segCache.remove(cachedIdx)?.let {
@@ -591,7 +603,7 @@ object HlsStreamProxy {
                     pending.complete(null)
                     return@execute
                 }
-                val bytes = downloadSegmentWithRetry(session, idx)
+                val bytes = downloadSegmentWithRetry(session, idx, pending)
                 pending.complete(bytes)
             } catch (_: Throwable) {
                 pending.complete(null)
@@ -611,17 +623,24 @@ object HlsStreamProxy {
         return downloadSegmentWithRetry(session, idx)
     }
 
-    private fun downloadSegmentWithRetry(session: PlaylistSession, idx: Int): ByteArray? {
+    private fun downloadSegmentWithRetry(
+        session: PlaylistSession,
+        idx: Int,
+        pending: PendingSegment? = null
+    ): ByteArray? {
         session.segCache[idx]?.let { return it.data }
         val url = session.segUrls.getOrNull(idx) ?: return null
         val backoffs = longArrayOf(150L, 400L, 900L)
         for (attempt in 0 until 4) {
-            val raw = fetchRaw(url, session.headers)?.second
+            if (pending?.cancelled?.get() == true) return null
+            val raw = fetchRaw(url, session.headers, pending)?.second
             if (raw != null) {
+                if (pending?.cancelled?.get() == true) return null
                 val clean = stripFakeImageHeader(raw)
                 cacheSegment(session, idx, clean)
                 return clean
             }
+            if (pending?.cancelled?.get() == true) return null
             if (attempt < backoffs.size) {
                 try {
                     Thread.sleep(backoffs[attempt])
@@ -691,17 +710,34 @@ object HlsStreamProxy {
         return bytes
     }
 
-    private fun fetchRaw(url: String, headers: Map<String, String>): Pair<String, ByteArray>? {
+    private fun fetchRaw(
+        url: String,
+        headers: Map<String, String>,
+        pending: PendingSegment? = null
+    ): Pair<String, ByteArray>? {
         val client = proxyClient ?: return null
         return try {
             val reqBuilder = Request.Builder().url(url)
             for ((k, v) in headers) {
                 if (v.isNotEmpty()) reqBuilder.header(k, v)
             }
-            client.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val bodyBytes = resp.body?.bytes() ?: return null
-                resp.request.url.toString() to bodyBytes
+            val call = client.newCall(reqBuilder.build())
+            if (pending != null) {
+                pending.activeCall.set(call)
+                if (pending.cancelled.get()) {
+                    call.cancel()
+                    pending.activeCall.compareAndSet(call, null)
+                    return null
+                }
+            }
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) return null
+                    val bodyBytes = resp.body?.bytes() ?: return null
+                    resp.request.url.toString() to bodyBytes
+                }
+            } finally {
+                pending?.activeCall?.compareAndSet(call, null)
             }
         } catch (_: Exception) {
             null
