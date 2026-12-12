@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit
  * khi DNS hệ thống chậm (> 1.2s) và cache kết quả 10 phút cho cả API lẫn stream video.
  */
 object DohDns : Dns {
-    private const val CACHE_TTL_MS = 10 * 60 * 1000L
+    private const val CACHE_TTL_MS = 5 * 60 * 1000L
     private const val SYSTEM_DNS_TIMEOUT_MS = 1200L
     private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
     private val dnsPool = Executors.newCachedThreadPool { r ->

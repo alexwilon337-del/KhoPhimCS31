@@ -28,7 +28,7 @@ import java.util.concurrent.atomic.AtomicLong
  * 4. Dùng DohDns (IPv4-first + cache) và giữ kết nối HTTP/2 ấm cho mọi phân đoạn.
  */
 object HlsStreamProxy {
-    private const val MAX_SESSIONS = 4
+    private const val MAX_SESSIONS = 16
     private const val MAX_TOTAL_CACHE_BYTES = 22L * 1024L * 1024L
     private const val DEFAULT_SMALL_LOOKAHEAD = 6
     private const val DEFAULT_MEDIUM_LOOKAHEAD = 3
@@ -614,11 +614,21 @@ object HlsStreamProxy {
     private fun downloadSegmentWithRetry(session: PlaylistSession, idx: Int): ByteArray? {
         session.segCache[idx]?.let { return it.data }
         val url = session.segUrls.getOrNull(idx) ?: return null
-        for (attempt in 0 until 2) {
-            val raw = fetchRaw(url, session.headers)?.second ?: continue
-            val clean = stripFakeImageHeader(raw)
-            cacheSegment(session, idx, clean)
-            return clean
+        val backoffs = longArrayOf(150L, 400L, 900L)
+        for (attempt in 0 until 4) {
+            val raw = fetchRaw(url, session.headers)?.second
+            if (raw != null) {
+                val clean = stripFakeImageHeader(raw)
+                cacheSegment(session, idx, clean)
+                return clean
+            }
+            if (attempt < backoffs.size) {
+                try {
+                    Thread.sleep(backoffs[attempt])
+                } catch (_: InterruptedException) {
+                    return null
+                }
+            }
         }
         return null
     }

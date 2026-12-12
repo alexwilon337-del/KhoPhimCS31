@@ -106,7 +106,7 @@ class YanHH3DProvider : MainAPI() {
 
         // 2. Fallback sang domains.json trên GitHub
         try {
-            val cfg = http.get("$domainConfigUrl?t=$now", timeout = 10L)
+            val cfg = http.get("$domainConfigUrl?t=$now", timeout = 4L)
                 .parsedSafe<Map<String, String>>()
             val d = extractOrigin(cfg?.get(domainConfigKey))
             if (!d.isNullOrBlank()) {
@@ -217,9 +217,18 @@ class YanHH3DProvider : MainAPI() {
         val dubMap = LinkedHashMap<Int, Episode>()
         val subMap = LinkedHashMap<Int, Episode>()
 
-        for (watchUrl in watchUrls) {
+        val watchDocs = watchUrls.amap { watchUrl ->
             try {
-                val watchDoc = if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers, timeout = 5L).document
+                if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers, timeout = 5L).document
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        for ((idx, watchDoc) in watchDocs.withIndex()) {
+            if (watchDoc == null) continue
+            val watchUrl = watchUrls[idx]
+            try {
                 val isWatchUrlSub = watchUrl.contains("/sever2/", ignoreCase = true) ||
                     watchDoc.select("a.btn-play.active, .btn-play").any { it.text().contains("vietsub", ignoreCase = true) }
 
