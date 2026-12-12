@@ -2,6 +2,7 @@ package com.xiaophim
 
 import com.khophim.common.DohDns
 import com.khophim.common.HlsStreamProxy
+import com.khophim.common.TmdbCreditsHelper
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
 import com.lagradost.cloudstream3.utils.*
@@ -415,6 +416,7 @@ class XiaoPhimProvider : MainAPI() {
 
         val year = movie?.optInt("year", 0)?.takeIf { it > 1900 }
         val imdbId = movie?.str("imdb_id")?.takeIf { it.startsWith("tt") }
+        val tmdbId = movie?.optInt("tmdb_id", 0) ?: 0
         val rawActors = movie?.str("actor")?.split(",")
             ?.mapNotNull { it.trim().takeIf { a -> a.isNotEmpty() } }
             ?: emptyList()
@@ -493,6 +495,9 @@ class XiaoPhimProvider : MainAPI() {
         val rawType = (movie?.str("type") ?: "").lowercase()
         val isSingle = (rawType == "single" || allEpisodes.all { it.name == "Full" }) &&
             !multiSeason && seasonNames.size <= 1
+        val isMovieForTmdb = rawType == "single" || rawType == "1" || rawType == "movie" ||
+            allEpisodes.all { it.name == "Full" }
+        val actorList = TmdbCreditsHelper.fetchCast(http, tmdbId, isMovieForTmdb, rawActors)
 
         if (isSingle && allEpisodes.size == 1) {
             return newMovieLoadResponse(title, url, TvType.Movie, allEpisodes[0].data) {
@@ -500,8 +505,8 @@ class XiaoPhimProvider : MainAPI() {
                 this.backgroundPosterUrl = background
                 this.plot = plot
                 this.year = year
-                if (rawActors.isNotEmpty()) {
-                    this.actors = rawActors.map { ActorData(Actor(it)) }
+                if (actorList.isNotEmpty()) {
+                    this.actors = actorList
                 }
                 if (imdbId != null) addImdbId(imdbId)
             }
@@ -513,8 +518,8 @@ class XiaoPhimProvider : MainAPI() {
             this.backgroundPosterUrl = background
             this.plot = plot
             this.year = year
-            if (rawActors.isNotEmpty()) {
-                this.actors = rawActors.map { ActorData(Actor(it)) }
+            if (actorList.isNotEmpty()) {
+                this.actors = actorList
             }
             if (imdbId != null) addImdbId(imdbId)
             if (seasonNames.isNotEmpty()) {

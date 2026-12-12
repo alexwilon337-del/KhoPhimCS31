@@ -3,6 +3,7 @@ package com.nguonc
 import android.util.Base64
 import com.khophim.common.DohDns
 import com.khophim.common.HlsStreamProxy
+import com.khophim.common.TmdbCreditsHelper
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
 import com.lagradost.cloudstream3.network.WebViewResolver
@@ -149,16 +150,21 @@ class NguonCProvider : MainAPI() {
         return letters.isNotEmpty() && letters.all { it.code < 0x0180 }
     }
 
-    private fun resolveMeta(
+    private suspend fun resolveMeta(
         movie: JSONObject,
         fallbackCasts: List<String>
     ): ResolvedMeta {
-        val actors = fallbackCasts.map { ActorData(Actor(it, null), roleString = null) }
         val origName = movie.str("original_name")
         val tmdbObj = movie.optJSONObject("tmdb")
         val tmdbId = tmdbObj?.optInt("id", 0) ?: 0
         val tmdbType = tmdbObj?.optString("type")?.lowercase()?.ifBlank { null }
         val imdbId = movie.optJSONObject("imdb")?.optString("id")?.trim()?.ifBlank { null }
+        val actors = TmdbCreditsHelper.fetchCast(
+            http = http,
+            tmdbId = tmdbId,
+            isMovie = (tmdbType == "movie"),
+            fallbackNames = fallbackCasts
+        )
 
         val engName = origName?.takeIf { isMostlyAsciiLatin(it) }
         val japName = origName?.takeIf { !isMostlyAsciiLatin(it) }
