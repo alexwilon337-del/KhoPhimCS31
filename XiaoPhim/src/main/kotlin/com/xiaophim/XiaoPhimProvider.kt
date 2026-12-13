@@ -5,6 +5,7 @@ import com.khophim.common.HlsStreamProxy
 import com.khophim.common.TmdbCreditsHelper
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTMDbId
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
 import okhttp3.OkHttpClient
@@ -509,6 +510,7 @@ class XiaoPhimProvider : MainAPI() {
                     this.actors = actorList
                 }
                 if (imdbId != null) addImdbId(imdbId)
+                if (tmdbId > 0) addTMDbId(tmdbId.toString())
             }
         }
 
@@ -522,6 +524,7 @@ class XiaoPhimProvider : MainAPI() {
                 this.actors = actorList
             }
             if (imdbId != null) addImdbId(imdbId)
+            if (tmdbId > 0) addTMDbId(tmdbId.toString())
             if (seasonNames.isNotEmpty()) {
                 addSeasonNames(seasonNames)
             }

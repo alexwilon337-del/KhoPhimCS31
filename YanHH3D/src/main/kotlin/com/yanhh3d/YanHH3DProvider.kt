@@ -250,6 +250,7 @@ class YanHH3DProvider : MainAPI() {
                         target[epNum] = newEpisode(epUrl) {
                             this.name = epLabel
                             this.episode = epNum
+                            this.season = 1
                         }
                     }
                 }
@@ -264,6 +265,7 @@ class YanHH3DProvider : MainAPI() {
                 dubMap[num] = newEpisode(ep.data) {
                     this.name = "${ep.name} [Vietsub]"
                     this.episode = num
+                    this.season = 1
                 }
             }
         }
@@ -272,6 +274,7 @@ class YanHH3DProvider : MainAPI() {
                 subMap[num] = newEpisode(ep.data) {
                     this.name = "${ep.name} [Thuyết Minh]"
                     this.episode = num
+                    this.season = 1
                 }
             }
         }
@@ -294,6 +297,7 @@ class YanHH3DProvider : MainAPI() {
                         newEpisode(fallbackUrl) {
                             this.name = "Full"
                             this.episode = 1
+                            this.season = 1
                         }
                     )
                 )

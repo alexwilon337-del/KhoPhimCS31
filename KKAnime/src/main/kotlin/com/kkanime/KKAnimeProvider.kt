@@ -4,6 +4,7 @@ import com.khophim.common.DohDns
 import com.khophim.common.HlsStreamProxy
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTMDbId
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
 import okhttp3.OkHttpClient
@@ -195,6 +196,7 @@ class KKAnimeProvider : MainAPI() {
         }
 
         val tmdbObj = movie.optJSONObject("tmdb")
+        val tmdbId = tmdbObj?.str("id")?.toIntOrNull()?.takeIf { it > 0 }
         val seasonHint = tmdbObj?.optInt("season", 0)?.takeIf { it > 0 } ?: 1
         val imdbId = movie.optJSONObject("imdb")?.str("id")?.takeIf { it.startsWith("tt") }
 
@@ -236,6 +238,7 @@ class KKAnimeProvider : MainAPI() {
                 this.tags = tags
                 this.actors = actors
                 if (imdbId != null) addImdbId(imdbId)
+                if (tmdbId != null) addTMDbId(tmdbId.toString())
             }
         }
 
@@ -271,6 +274,7 @@ class KKAnimeProvider : MainAPI() {
             this.tags = tags
             this.actors = actors
             if (imdbId != null) addImdbId(imdbId)
+            if (tmdbId != null) addTMDbId(tmdbId.toString())
             if (dubEpisodes.isNotEmpty()) addEpisodes(DubStatus.Dubbed, dubEpisodes)
             if (subEpisodes.isNotEmpty()) addEpisodes(DubStatus.Subbed, subEpisodes)
         }
