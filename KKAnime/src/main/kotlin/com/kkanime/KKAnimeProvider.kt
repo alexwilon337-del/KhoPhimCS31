@@ -293,6 +293,7 @@ class KKAnimeProvider : MainAPI() {
         }
 
         var found = false
+        val embedOnly = ArrayList<String>()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             val serverName = obj.str("server") ?: "Server ${i + 1}"
@@ -316,10 +317,14 @@ class KKAnimeProvider : MainAPI() {
                 )
                 found = true
             } else if (embed.startsWith("http")) {
-                if (loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)) {
-                    found = true
-                }
+                embedOnly.add(embed)
             }
+        }
+        if (embedOnly.isNotEmpty()) {
+            val extResults = embedOnly.amap { embedUrl ->
+                runCatching { loadExtractor(embedUrl, "$mainUrl/", subtitleCallback, callback) }.getOrDefault(false)
+            }
+            if (extResults.any { it }) found = true
         }
         return found
     }

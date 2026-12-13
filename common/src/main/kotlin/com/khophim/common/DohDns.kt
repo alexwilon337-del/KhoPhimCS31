@@ -1,6 +1,7 @@
 package com.khophim.common
 
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -18,7 +19,7 @@ import java.util.concurrent.TimeUnit
  * khi DNS hệ thống chậm (> 1.2s) và cache kết quả 10 phút cho cả API lẫn stream video.
  */
 object DohDns : Dns {
-    private const val CACHE_TTL_MS = 5 * 60 * 1000L
+    private const val CACHE_TTL_MS = 10 * 60 * 1000L
     private const val SYSTEM_DNS_TIMEOUT_MS = 1200L
     private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
     private val dnsPool = Executors.newCachedThreadPool { r ->
@@ -42,8 +43,9 @@ object DohDns : Dns {
         }
 
         val now = System.currentTimeMillis()
-        cache[hostname]?.let { (ts, addrs) ->
-            if (now - ts < CACHE_TTL_MS && addrs.isNotEmpty()) return addrs
+        val cachedEntry = cache[hostname]
+        if (cachedEntry != null && now - cachedEntry.first < CACHE_TTL_MS && cachedEntry.second.isNotEmpty()) {
+            return cachedEntry.second
         }
 
         val rawSys = lookupSystemBounded(hostname)
@@ -67,20 +69,30 @@ object DohDns : Dns {
             return sysAddrs
         }
 
+        // Fallback về IP đã cache trước đó nếu DNS mạng/DoH chập chờn tạm thời giữa lúc phát
+        if (cachedEntry != null && cachedEntry.second.isNotEmpty()) {
+            return cachedEntry.second
+        }
+
         throw UnknownHostException("Unable to resolve host \"$hostname\" via system DNS or DoH")
     }
 
     private fun lookupSystemBounded(hostname: String): List<InetAddress> {
-        return try {
-            val fut = dnsPool.submit<List<InetAddress>> {
+        val fut = try {
+            dnsPool.submit<List<InetAddress>> {
                 try {
                     Dns.SYSTEM.lookup(hostname)
                 } catch (_: UnknownHostException) {
                     emptyList()
                 }
             }
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        return try {
             fut.get(SYSTEM_DNS_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         } catch (_: Exception) {
+            fut.cancel(true)
             emptyList()
         }
     }
@@ -122,11 +134,17 @@ object DohDns : Dns {
     fun buildOptimizedClient(
         baseClient: OkHttpClient,
         connectTimeoutSec: Long = 6L,
-        readTimeoutSec: Long = 12L
+        readTimeoutSec: Long = 12L,
+        maxRequestsPerHost: Int = 12
     ): OkHttpClient {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 64
+            this.maxRequestsPerHost = maxRequestsPerHost
+        }
         return baseClient.newBuilder()
             .dns(this)
-            .connectionPool(ConnectionPool(10, 2, TimeUnit.MINUTES))
+            .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
             .retryOnConnectionFailure(true)
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)

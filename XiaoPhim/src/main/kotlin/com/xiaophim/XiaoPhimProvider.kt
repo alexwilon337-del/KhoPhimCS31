@@ -390,11 +390,11 @@ class XiaoPhimProvider : MainAPI() {
     override suspend fun load(url: String): LoadResponse? {
         var targetUrl = normalizeDomainUrl(url)
         val html = try {
-            http.get(targetUrl, headers = headers, timeout = 12L).text
+            http.get(targetUrl, headers = headers, timeout = 8L).text
         } catch (e: Exception) {
             ensureDomain(force = true)
             targetUrl = normalizeDomainUrl(url)
-            http.get(targetUrl, headers = headers, timeout = 12L).text
+            http.get(targetUrl, headers = headers, timeout = 8L).text
         }
         val doc = org.jsoup.Jsoup.parse(html)
 
@@ -559,6 +559,7 @@ class XiaoPhimProvider : MainAPI() {
             }
         }
 
+        val embedOnly = ArrayList<String>()
         for ((i, src) in sourceList.withIndex()) {
             val label = src.str("name") ?: "Server ${i + 1}"
             val rawM3u8 = src.str("m3u8") ?: ""
@@ -603,11 +604,15 @@ class XiaoPhimProvider : MainAPI() {
                     }
                 )
                 found = true
-            } else if (embed.startsWith("http")) {
-                if (loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)) {
-                    found = true
-                }
+            } else if (embed.startsWith("http") && !embed.contains("secure-play/media4k", ignoreCase = true)) {
+                embedOnly.add(embed)
             }
+        }
+        if (embedOnly.isNotEmpty()) {
+            val extResults = embedOnly.amap { embedUrl ->
+                runCatching { loadExtractor(embedUrl, "$mainUrl/", subtitleCallback, callback) }.getOrDefault(false)
+            }
+            if (extResults.any { it }) found = true
         }
         return found
     }
