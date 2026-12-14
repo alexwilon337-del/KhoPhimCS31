@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicReference
  * 4. Dùng DohDns (IPv4-first + cache) và giữ kết nối HTTP/2 ấm cho mọi phân đoạn.
  */
 object HlsStreamProxy {
-    private const val MAX_SESSIONS = 16
+    private const val MAX_SESSIONS = 48
     private const val MAX_TOTAL_CACHE_BYTES = 28L * 1024L * 1024L
     private const val DEFAULT_SMALL_LOOKAHEAD = 6
     private const val DEFAULT_MEDIUM_LOOKAHEAD = 3
@@ -124,6 +124,12 @@ object HlsStreamProxy {
         var isVod: Boolean = false
 
         @Volatile
+        var isMaster: Boolean = false
+
+        @Volatile
+        var hasEncryption: Boolean = false
+
+        @Volatile
         var segUrls: List<String> = emptyList()
 
         @Volatile
@@ -186,8 +192,8 @@ object HlsStreamProxy {
             if (proxyClient == null) {
                 proxyClient = DohDns.buildOptimizedClient(
                     baseClient,
-                    connectTimeoutSec = 4L,
-                    readTimeoutSec = 7L,
+                    connectTimeoutSec = 5L,
+                    readTimeoutSec = 10L,
                     maxRequestsPerHost = 12
                 )
             }
@@ -228,6 +234,8 @@ object HlsStreamProxy {
             for (existingId in sessionOrder) {
                 val existing = sessions[existingId]
                 if (existing != null && existing.key == key) {
+                    sessionOrder.remove(existingId)
+                    sessionOrder.addLast(existingId)
                     return existingId
                 }
             }
@@ -269,11 +277,15 @@ object HlsStreamProxy {
             }
 
             val isHead = method == "HEAD"
-            when {
-                path.startsWith("/p/") -> servePlaylist(socket, path, rangeHeader, isHead)
-                path.startsWith("/s/") -> serveSegment(socket, path, rangeHeader, isHead)
-                path.startsWith("/u/") -> serveAux(socket, path, rangeHeader, isHead)
-                else -> writeError(socket, 404, "Not Found")
+            try {
+                when {
+                    path.startsWith("/p/") -> servePlaylist(socket, path, rangeHeader, isHead)
+                    path.startsWith("/s/") -> serveSegment(socket, path, rangeHeader, isHead)
+                    path.startsWith("/u/") -> serveAux(socket, path, rangeHeader, isHead)
+                    else -> writeError(socket, 404, "Not Found")
+                }
+            } catch (_: Throwable) {
+                runCatching { writeError(socket, 500, "Internal Proxy Error") }
             }
         } catch (_: Exception) {
         } finally {
@@ -283,7 +295,7 @@ object HlsStreamProxy {
 
     private fun loadAndRewritePlaylist(session: PlaylistSession, prefetchLimit: Int = Int.MAX_VALUE): ByteArray? {
         session.rewrittenPlaylist?.let { cached ->
-            if (session.isVod) {
+            if (session.isVod || session.isMaster) {
                 if (session.segUrls.isNotEmpty() && prefetchLimit > 0) {
                     triggerPrefetch(session, -1, prefetchLimit)
                 }
@@ -292,19 +304,28 @@ object HlsStreamProxy {
         }
         val outBytes = synchronized(session.playlistLock) {
             session.rewrittenPlaylist?.let { cached ->
-                if (session.isVod) return@synchronized cached
+                if (session.isVod || session.isMaster) return@synchronized cached
             }
-            val fetched = fetchRaw(session.upstreamUrl, session.headers)
-            val rawBytes = fetched.bytes ?: return null
+            var fetched: FetchResult? = null
+            for (attempt in 0 until 2) {
+                val res = fetchRaw(session.upstreamUrl, session.headers)
+                fetched = res
+                if (res.bytes != null || res.permanentError) break
+                if (attempt == 0) {
+                    runCatching { Thread.sleep(120L) }
+                }
+            }
+            val finalResult = fetched ?: return null
+            val rawBytes = finalResult.bytes ?: return null
             val rawText = rawBytes.toString(Charsets.UTF_8)
             if (!rawText.contains("#EXTM3U")) return null
             val prevUrls = session.segUrls
-            val rewritten = rewritePlaylist(session, rawText, fetched.finalUrl)
-            if (!session.isVod && prevUrls.isNotEmpty() && prevUrls != session.segUrls) {
+            val rewritten = rewritePlaylist(session, rawText, finalResult.finalUrl)
+            if (!session.isVod && !session.isMaster && prevUrls.isNotEmpty() && prevUrls != session.segUrls) {
                 session.clearAll()
             }
             val bytes = rewritten.toByteArray(Charsets.UTF_8)
-            if (session.isVod) {
+            if (session.isVod || session.isMaster) {
                 session.rewrittenPlaylist = bytes
             }
             bytes
@@ -398,6 +419,7 @@ object HlsStreamProxy {
         // 1. Master playlist (#EXT-X-STREAM-INF)
         if (rawText.contains("#EXT-X-STREAM-INF")) {
             session.isVod = false
+            session.isMaster = true
             val out = ArrayList<String>(lines.size)
             val variantSids = ArrayList<Int>()
             var expectVariantUri = false
@@ -535,9 +557,22 @@ object HlsStreamProxy {
         }
 
         session.isVod = hasEndList
+        session.isMaster = false
+        session.hasEncryption = auxList.isNotEmpty() || rawTextHasKey(survivingSections)
         session.auxUrls = auxList
         session.segUrls = segList
         return out.joinToString("\n")
+    }
+
+    private fun rawTextHasKey(sections: List<MediaSection>): Boolean {
+        return sections.any { sec ->
+            sec.segments.any { seg ->
+                seg.tags.any { t ->
+                    t.startsWith("#EXT-X-KEY:", ignoreCase = true) &&
+                        !t.contains("METHOD=NONE", ignoreCase = true)
+                }
+            }
+        }
     }
 
     private fun filterAdSections(sections: List<MediaSection>): List<MediaSection> {
@@ -724,8 +759,10 @@ object HlsStreamProxy {
             if (res.bytes != null) {
                 if (pending?.cancelled?.get() == true) return null
                 val clean = stripFakeImageHeader(res.bytes)
-                cacheSegment(session, idx, clean)
-                return clean
+                if (!isTextErrorPayload(clean)) {
+                    cacheSegment(session, idx, clean)
+                    return clean
+                }
             }
             if (res.permanentError) {
                 pending?.permanentFailure?.set(true)
@@ -775,11 +812,24 @@ object HlsStreamProxy {
         }
     }
 
+    private fun isTextErrorPayload(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return true
+        val sampleLen = minOf(bytes.size, 64)
+        val prefix = String(bytes, 0, sampleLen, Charsets.US_ASCII).trimStart().lowercase()
+        return prefix.startsWith("<!doctype") ||
+            prefix.startsWith("<html") ||
+            prefix.startsWith("<head") ||
+            prefix.startsWith("<?xml") ||
+            prefix.startsWith("{\"error") ||
+            prefix.startsWith("{\"message") ||
+            prefix.startsWith("{\"status")
+    }
+
     /**
      * Cắt bỏ header ảnh giả (PNG/GIF/JPG/WebP) nếu xác nhận có ít nhất 4 sync-byte 0x47 cách đều 188 byte.
      */
     private fun stripFakeImageHeader(bytes: ByteArray): ByteArray {
-        if (bytes.size < 768) return bytes
+        if (bytes.size < 576) return bytes
         val b0 = bytes[0].toInt() and 0xFF
         val b1 = bytes[1].toInt() and 0xFF
         val b2 = bytes[2].toInt() and 0xFF
@@ -791,7 +841,7 @@ object HlsStreamProxy {
                 (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46) // RIFF/WebP
         if (!looksLikeImage) return bytes
 
-        val limit = minOf(2048, bytes.size - 188 * 3 - 1)
+        val limit = minOf(16384, bytes.size - 188 * 3 - 1)
         for (off in 8..limit) {
             if (bytes[off] == 0x47.toByte() &&
                 bytes[off + 188] == 0x47.toByte() &&
@@ -830,7 +880,8 @@ object HlsStreamProxy {
                         val isPerm = resp.code == 401 || resp.code == 403 || resp.code == 404 || resp.code == 410
                         return FetchResult(resp.request.url.toString(), null, permanentError = isPerm)
                     }
-                    val bodyBytes = resp.body?.bytes() ?: return FetchResult(resp.request.url.toString(), null)
+                    val bodyBytes = resp.body?.bytes()?.takeIf { it.isNotEmpty() }
+                        ?: return FetchResult(resp.request.url.toString(), null)
                     FetchResult(resp.request.url.toString(), bodyBytes)
                 }
             } finally {

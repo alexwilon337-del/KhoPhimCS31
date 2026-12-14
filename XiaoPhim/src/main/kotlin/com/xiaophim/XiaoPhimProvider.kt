@@ -572,7 +572,7 @@ class XiaoPhimProvider : MainAPI() {
                 when {
                     !fromQuery.isNullOrBlank() -> fromQuery
                     embed.contains("streamvsmov.com/video/", ignoreCase = true) ->
-                        "${embed.trimEnd('/')}/master.m3u8"
+                        "${embed.substringBefore('?').trimEnd('/')}/master.m3u8"
                     else -> ""
                 }
             }
