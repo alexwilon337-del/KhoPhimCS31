@@ -115,10 +115,10 @@ class XiaoPhimProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val sep = if (request.data.contains("?")) "&" else "?"
         val doc = try {
-            http.get("$mainUrl${request.data}${sep}page=$page", headers = headers, timeout = 8L).document
+            http.get("$mainUrl${request.data}${sep}page=$page", headers = headers, timeout = 10L).document
         } catch (e: Exception) {
             ensureDomain(force = true)
-            http.get("$mainUrl${request.data}${sep}page=$page", headers = headers, timeout = 8L).document
+            http.get("$mainUrl${request.data}${sep}page=$page", headers = headers, timeout = 10L).document
         }
         val items = doc.select(".sw-item").mapNotNull { toSearchResponse(it) }
         val hasNext = items.size >= 20
@@ -390,11 +390,11 @@ class XiaoPhimProvider : MainAPI() {
     override suspend fun load(url: String): LoadResponse? {
         var targetUrl = normalizeDomainUrl(url)
         val html = try {
-            http.get(targetUrl, headers = headers, timeout = 8L).text
+            http.get(targetUrl, headers = headers, timeout = 15L).text
         } catch (e: Exception) {
             ensureDomain(force = true)
             targetUrl = normalizeDomainUrl(url)
-            http.get(targetUrl, headers = headers, timeout = 8L).text
+            http.get(targetUrl, headers = headers, timeout = 15L).text
         }
         val doc = org.jsoup.Jsoup.parse(html)
 

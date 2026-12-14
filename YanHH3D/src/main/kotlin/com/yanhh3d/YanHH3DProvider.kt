@@ -219,7 +219,7 @@ class YanHH3DProvider : MainAPI() {
 
         val watchDocs = watchUrls.amap { watchUrl ->
             try {
-                if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers, timeout = 5L).document
+                if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers, timeout = 8L).document
             } catch (_: Exception) {
                 null
             }
@@ -695,7 +695,7 @@ class YanHH3DProvider : MainAPI() {
                 }
 
                 // 4. Fetch trang embed / server để giải mã link (timeout 4s để tổng thời gian mở phim ~3-4s)
-                val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 4L).text
+                val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 6L).text
                 if (resText.trimStart().startsWith("#EXTM3U")) {
                     val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
                     return@amap ResolvedLink(prio, label, srcUrl, "$mainUrl/", quality)
