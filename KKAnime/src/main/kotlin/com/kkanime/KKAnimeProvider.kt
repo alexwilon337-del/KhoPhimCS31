@@ -57,7 +57,11 @@ class KKAnimeProvider : MainAPI() {
 
     private fun resolveImage(raw: String?, cdnBase: String): String? {
         val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        return if (clean.startsWith("http")) clean else "${cdnBase.trimEnd('/')}/${clean.trimStart('/')}"
+        return when {
+            clean.startsWith("//") -> "https:$clean"
+            clean.startsWith("http", ignoreCase = true) -> clean
+            else -> "${cdnBase.trimEnd('/')}/${clean.trimStart('/')}"
+        }
     }
 
     private suspend fun ensureDomain(force: Boolean = false) {
@@ -163,7 +167,7 @@ class KKAnimeProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val slug = url.trimEnd('/').substringAfterLast("/")
+        val slug = url.trimEnd('/').substringAfterLast("/").substringBefore("?")
         val text = try {
             http.get("$mainUrl/phim/$slug", headers = apiHeaders, timeout = 8L).text
         } catch (e: Exception) {
@@ -200,9 +204,19 @@ class KKAnimeProvider : MainAPI() {
         val seasonHint = tmdbObj?.optInt("season", 0)?.takeIf { it > 0 } ?: 1
         val imdbId = movie.optJSONObject("imdb")?.str("id")?.takeIf { it.startsWith("tt") }
 
-        val subMap = LinkedHashMap<String, JSONArray>()
-        val dubMap = LinkedHashMap<String, JSONArray>()
+        val subMap = LinkedHashMap<String, Pair<String, JSONArray>>()
+        val dubMap = LinkedHashMap<String, Pair<String, JSONArray>>()
         val allLinks = JSONArray()
+
+        fun normalizeEpKey(rawName: String): String {
+            val trimmed = rawName.trim()
+            if (trimmed.equals("Full", ignoreCase = true)) return "full"
+            val stripped = trimmed.replace(Regex("""^(?:tập|tap|ep|episode)\s*""", RegexOption.IGNORE_CASE), "")
+            if (stripped.all { it.isDigit() } && stripped.isNotEmpty()) {
+                return (stripped.toIntOrNull() ?: stripped).toString()
+            }
+            return trimmed.lowercase()
+        }
 
         val servers = root.optJSONArray("episodes")
         if (servers != null) {
@@ -222,7 +236,8 @@ class KKAnimeProvider : MainAPI() {
                         put("m3u8", m3u8)
                         put("embed", embed)
                     }
-                    targetMap.getOrPut(epName) { JSONArray() }.put(linkObj)
+                    val epKey = normalizeEpKey(epName)
+                    targetMap.getOrPut(epKey) { epName to JSONArray() }.second.put(linkObj)
                     allLinks.put(linkObj)
                 }
             }
@@ -242,9 +257,10 @@ class KKAnimeProvider : MainAPI() {
             }
         }
 
-        fun buildEpisodes(map: Map<String, JSONArray>): List<Episode> {
+        fun buildEpisodes(map: Map<String, Pair<String, JSONArray>>): List<Episode> {
             val eps = ArrayList<Episode>(map.size)
-            for ((epName, links) in map) {
+            for ((_, entry) in map) {
+                val (epName, links) = entry
                 val epNum = Regex("""(\d+)""").find(epName)?.groupValues?.getOrNull(1)?.toIntOrNull()
                 val label = when {
                     epName.equals("Full", ignoreCase = true) -> "Full"

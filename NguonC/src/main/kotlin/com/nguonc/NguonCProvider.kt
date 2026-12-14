@@ -157,8 +157,8 @@ class NguonCProvider : MainAPI() {
         val origName = movie.str("original_name")
         val tmdbObj = movie.optJSONObject("tmdb")
         val tmdbId = tmdbObj?.optInt("id", 0) ?: 0
-        val tmdbType = tmdbObj?.optString("type")?.lowercase()?.ifBlank { null }
-        val imdbId = movie.optJSONObject("imdb")?.optString("id")?.trim()?.ifBlank { null }
+        val tmdbType = tmdbObj?.str("type")?.lowercase()
+        val imdbId = movie.optJSONObject("imdb")?.str("id")?.takeIf { it.startsWith("tt") }
         val actors = TmdbCreditsHelper.fetchCast(
             http = http,
             tmdbId = tmdbId,
@@ -269,6 +269,7 @@ class NguonCProvider : MainAPI() {
                 p to apiGet("/api/films/phim-moi-cap-nhat?page=$p")
             }
             val results = ArrayList<SearchResponse>()
+            val seenUrls = HashSet<String>()
             var hasMore = false
             for ((p, json) in pageResponses) {
                 if (json == null) continue
@@ -278,7 +279,9 @@ class NguonCProvider : MainAPI() {
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
                     if (isOngoing(obj)) {
-                        toSearchResponse(obj)?.let { results.add(it) }
+                        toSearchResponse(obj)?.let { res ->
+                            if (seenUrls.add(res.url)) results.add(res)
+                        }
                     }
                 }
                 val paginate = json.optJSONObject("paginate")
@@ -375,10 +378,13 @@ class NguonCProvider : MainAPI() {
                 for (i in 0 until items.length()) {
                     val ep = items.optJSONObject(i) ?: continue
                     val epName = ep.str("name") ?: "${i + 1}"
+                    val epM3u8 = ep.str("m3u8") ?: ep.str("link_m3u8") ?: ""
+                    val epEmbed = ep.str("embed") ?: ep.str("link_embed") ?: ""
+                    if (epM3u8.isEmpty() && epEmbed.isEmpty()) continue
                     val link = JSONObject()
                     link.put("server", serverName)
-                    link.put("m3u8", ep.str("m3u8") ?: ep.str("link_m3u8") ?: "")
-                    link.put("embed", ep.str("embed") ?: ep.str("link_embed") ?: "")
+                    link.put("m3u8", epM3u8)
+                    link.put("embed", epEmbed)
                     target.getOrPut(epName) { JSONArray() }.put(link)
                     allLinks.put(link)
                 }
@@ -386,7 +392,7 @@ class NguonCProvider : MainAPI() {
         }
 
         val tmdbObj = movie.optJSONObject("tmdb")
-        val tmdbRawType = tmdbObj?.optString("type")?.lowercase()?.ifBlank { null }
+        val tmdbRawType = tmdbObj?.str("type")?.lowercase()
         val tmdbSeason = tmdbObj?.optInt("season", 0) ?: 0
         val isMovieFormat = formatName.contains("Phim lẻ", ignoreCase = true) ||
             (tmdbRawType == "movie" && !formatName.contains("Phim bộ", ignoreCase = true))
@@ -559,6 +565,7 @@ class NguonCProvider : MainAPI() {
 
             val playlist = decryptedJson.optJSONObject("preissued")?.optString("playlist")?.takeIf { it.isNotBlank() }
             if (playlist != null) {
+                if (embedCache.size >= 120) embedCache.clear()
                 embedCache[embedUrl] = now to playlist
             }
             playlist

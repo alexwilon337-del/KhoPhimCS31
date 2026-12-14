@@ -590,11 +590,13 @@ class YanHH3DProvider : MainAPI() {
                 return true
             }
         }
+        var resolvedDataUrl = targetData
         val doc = try {
             http.get(targetData, headers = headers, timeout = 8L).document
         } catch (e: Exception) {
             ensureDomain(force = true)
-            http.get(normalizeDomainUrl(data), headers = headers, timeout = 8L).document
+            resolvedDataUrl = normalizeDomainUrl(data)
+            http.get(resolvedDataUrl, headers = headers, timeout = 8L).document
         }
         val primaryElements = doc.select(
             "#list_sv a[data-src], #list_sv button[data-src], " +
@@ -644,7 +646,8 @@ class YanHH3DProvider : MainAPI() {
         }
 
         if (resolvedLinks.isNotEmpty()) {
-            linkCache[targetData] = now to resolvedLinks
+            if (linkCache.size >= 120) linkCache.clear()
+            linkCache[resolvedDataUrl] = now to resolvedLinks
         }
         for ((idx, link) in resolvedLinks.withIndex()) {
             emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality, isCasting, prewarm = (idx == 0))

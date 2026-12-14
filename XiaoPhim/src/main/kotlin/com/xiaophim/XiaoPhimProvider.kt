@@ -412,8 +412,9 @@ class XiaoPhimProvider : MainAPI() {
             movie?.str("poster_url") ?: movie?.str("tmdb_backdrop_url")
         ) ?: poster
 
-        val plot = movie?.str("content")
+        val rawPlot = movie?.str("content")
             ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()
+        val plot = rawPlot?.let { org.jsoup.Jsoup.parse(it).text().trim() }?.takeIf { it.isNotEmpty() }
 
         val year = movie?.optInt("year", 0)?.takeIf { it > 1900 }
         val imdbId = movie?.str("imdb_id")?.takeIf { it.startsWith("tt") }
