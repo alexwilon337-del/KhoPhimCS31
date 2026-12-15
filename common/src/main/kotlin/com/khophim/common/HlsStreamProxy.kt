@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object HlsStreamProxy {
     private const val MAX_SESSIONS = 48
-    private const val MAX_TOTAL_CACHE_BYTES = 28L * 1024L * 1024L
+    private const val MAX_TOTAL_CACHE_BYTES = 24L * 1024L * 1024L
     private const val DEFAULT_SMALL_LOOKAHEAD = 6
     private const val DEFAULT_MEDIUM_LOOKAHEAD = 3
     private const val DEFAULT_LARGE_LOOKAHEAD = 2
@@ -65,7 +65,7 @@ object HlsStreamProxy {
     }
 
     private val prefetchPool: ExecutorService by lazy {
-        Executors.newFixedThreadPool(8) { r ->
+        Executors.newFixedThreadPool(5) { r ->
             Thread(r, "hls-proxy-fetch").apply { isDaemon = true }
         }
     }
@@ -97,7 +97,7 @@ object HlsStreamProxy {
 
         fun awaitBytes(): ByteArray? {
             return try {
-                latch.await(15, TimeUnit.SECONDS)
+                latch.await(12, TimeUnit.SECONDS)
                 if (cancelled.get()) null else data
             } catch (_: InterruptedException) {
                 null
@@ -192,10 +192,12 @@ object HlsStreamProxy {
             if (proxyClient == null) {
                 proxyClient = DohDns.buildOptimizedClient(
                     baseClient,
-                    connectTimeoutSec = 5L,
-                    readTimeoutSec = 10L,
+                    connectTimeoutSec = 4L,
+                    readTimeoutSec = 6L,
                     maxRequestsPerHost = 12
-                )
+                ).newBuilder()
+                    .callTimeout(12, TimeUnit.SECONDS)
+                    .build()
             }
         }
     }
@@ -748,11 +750,11 @@ object HlsStreamProxy {
         session: PlaylistSession,
         idx: Int,
         pending: PendingSegment? = null,
-        maxAttempts: Int = 3
+        maxAttempts: Int = 2
     ): ByteArray? {
         session.segCache[idx]?.let { return it.data }
         val url = session.segUrls.getOrNull(idx) ?: return null
-        val backoffs = longArrayOf(100L, 300L)
+        val backoffs = longArrayOf(150L)
         for (attempt in 0 until maxAttempts) {
             if (pending?.cancelled?.get() == true) return null
             val res = fetchRaw(url, session.headers, pending)

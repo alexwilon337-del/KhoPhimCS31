@@ -145,6 +145,7 @@ object DohDns : Dns {
             .dns(this)
             .dispatcher(dispatcher)
             .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
+            .pingInterval(20, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
