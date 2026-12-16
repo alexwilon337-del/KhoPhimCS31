@@ -36,7 +36,10 @@ class KKAnimeProvider : MainAPI() {
     private val domainConfigUrl =
         "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/master/domains.json"
     private val domainConfigKey = "kkanime"
+    @Volatile
     private var lastDomainCheck = 0L
+
+    private val domainCheckLock = Any()
 
     private val optimizedClient: OkHttpClient by lazy {
         DohDns.buildOptimizedClient(app.baseClient)
@@ -67,18 +70,20 @@ class KKAnimeProvider : MainAPI() {
 
     private suspend fun ensureDomain(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (!force) {
-            if (lastDomainCheck == 0L) lastDomainCheck = now
-            return
+        synchronized(domainCheckLock) {
+            if (!force) {
+                if (lastDomainCheck == 0L) lastDomainCheck = now
+                return
+            }
+            if (now - lastDomainCheck < 60 * 1000L) return
+            lastDomainCheck = now
         }
-        if (now - lastDomainCheck < 60 * 1000L) return
         try {
             val cfg = http.get("$domainConfigUrl?t=$now", timeout = 3L)
                 .parsedSafe<Map<String, String>>()
             val d = cfg?.get(domainConfigKey)?.trim()?.trimEnd('/')
             if (!d.isNullOrBlank() && d.startsWith("http")) {
                 mainUrl = d
-                lastDomainCheck = now
             }
         } catch (_: Exception) {
         }
@@ -133,10 +138,10 @@ class KKAnimeProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val sep = if (request.data.contains("?")) "&" else "?"
         val text = try {
-            http.get("$mainUrl/v1/api/${request.data}${sep}page=$page", headers = apiHeaders, timeout = 8L).text
+            http.get("$mainUrl/v1/api/${request.data}${sep}page=$page", headers = apiHeaders, timeout = 12L).text
         } catch (e: Exception) {
             ensureDomain(force = true)
-            http.get("$mainUrl/v1/api/${request.data}${sep}page=$page", headers = apiHeaders, timeout = 8L).text
+            http.get("$mainUrl/v1/api/${request.data}${sep}page=$page", headers = apiHeaders, timeout = 12L).text
         }
         val data = JSONObject(text).optJSONObject("data")
             ?: return newHomePageResponse(request.name, emptyList(), false)
@@ -153,14 +158,14 @@ class KKAnimeProvider : MainAPI() {
             http.get(
                 "$mainUrl/v1/api/tim-kiem?keyword=$encoded&limit=24",
                 headers = apiHeaders,
-                timeout = 8L
+                timeout = 12L
             ).text
         } catch (e: Exception) {
             ensureDomain(force = true)
             http.get(
                 "$mainUrl/v1/api/tim-kiem?keyword=$encoded&limit=24",
                 headers = apiHeaders,
-                timeout = 8L
+                timeout = 12L
             ).text
         }
         val data = JSONObject(text).optJSONObject("data") ?: return emptyList()
@@ -170,10 +175,10 @@ class KKAnimeProvider : MainAPI() {
     override suspend fun load(url: String): LoadResponse? {
         val slug = url.trimEnd('/').substringAfterLast("/").substringBefore("?")
         val text = try {
-            http.get("$mainUrl/phim/$slug", headers = apiHeaders, timeout = 8L).text
+            http.get("$mainUrl/phim/$slug", headers = apiHeaders, timeout = 12L).text
         } catch (e: Exception) {
             ensureDomain(force = true)
-            http.get("$mainUrl/phim/$slug", headers = apiHeaders, timeout = 8L).text
+            http.get("$mainUrl/phim/$slug", headers = apiHeaders, timeout = 12L).text
         }
         val root = JSONObject(text)
         val movie = root.optJSONObject("movie") ?: return null

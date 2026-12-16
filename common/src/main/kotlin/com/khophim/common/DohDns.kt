@@ -26,12 +26,15 @@ object DohDns : Dns {
         Thread(r, "doh-sys-dns").apply { isDaemon = true }
     }
 
+    @Volatile
+    private var preferGoogleDoh = false
+
     private val dohQueryClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .dns(Dns.SYSTEM)
             .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
-            .connectTimeout(2500, TimeUnit.MILLISECONDS)
-            .readTimeout(2500, TimeUnit.MILLISECONDS)
+            .connectTimeout(1800, TimeUnit.MILLISECONDS)
+            .readTimeout(2000, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -99,10 +102,9 @@ object DohDns : Dns {
 
     private fun resolveViaDoh(hostname: String): List<InetAddress> {
         val encoded = URLEncoder.encode(hostname, "UTF-8")
-        val endpoints = listOf(
-            "https://1.1.1.1/dns-query?name=$encoded&type=A",
-            "https://8.8.8.8/resolve?name=$encoded&type=A"
-        )
+        val cfUrl = "https://1.1.1.1/dns-query?name=$encoded&type=A"
+        val ggUrl = "https://8.8.8.8/resolve?name=$encoded&type=A"
+        val endpoints = if (preferGoogleDoh) listOf(ggUrl, cfUrl) else listOf(cfUrl, ggUrl)
         for (url in endpoints) {
             try {
                 val req = Request.Builder()
@@ -123,7 +125,10 @@ object DohDns : Dns {
                             }
                         }
                     }
-                    if (addrs.isNotEmpty()) return addrs
+                    if (addrs.isNotEmpty()) {
+                        preferGoogleDoh = url.startsWith("https://8.8.8.8")
+                        return addrs
+                    }
                 }
             } catch (_: Exception) {
             }

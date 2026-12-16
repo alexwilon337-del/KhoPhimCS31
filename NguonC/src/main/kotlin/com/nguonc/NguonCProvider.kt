@@ -35,7 +35,10 @@ class NguonCProvider : MainAPI() {
     private val domainConfigUrl =
         "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/master/domains.json"
     private val domainConfigKey = "nguonc"
+    @Volatile
     private var lastDomainCheck = 0L
+
+    private val domainCheckLock = Any()
     override var name = "NguonC"
     override var lang = "vi"
     override val hasMainPage = true
@@ -91,18 +94,20 @@ class NguonCProvider : MainAPI() {
 
     private suspend fun ensureDomain(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (!force) {
-            if (lastDomainCheck == 0L) lastDomainCheck = now
-            return
+        synchronized(domainCheckLock) {
+            if (!force) {
+                if (lastDomainCheck == 0L) lastDomainCheck = now
+                return
+            }
+            if (now - lastDomainCheck < 60 * 1000L) return
+            lastDomainCheck = now
         }
-        if (now - lastDomainCheck < 60 * 1000L) return
         try {
             val cfg = http.get("$domainConfigUrl?t=$now", timeout = 3L)
                 .parsedSafe<Map<String, String>>()
             val d = cfg?.get(domainConfigKey)?.trim()?.trimEnd('/')
             if (!d.isNullOrBlank() && d.startsWith("http")) {
                 mainUrl = d
-                lastDomainCheck = now
             }
         } catch (_: Exception) {
         }
@@ -111,11 +116,11 @@ class NguonCProvider : MainAPI() {
     // Gọi API, lỗi thì thử cập nhật domain từ domains.json rồi thử lại 1 lần
     private suspend fun apiGet(path: String): JSONObject? {
         return try {
-            JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 8L).text)
+            JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 12L).text)
         } catch (_: Exception) {
             ensureDomain(force = true)
             try {
-                JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 8L).text)
+                JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 12L).text)
             } catch (_: Exception) {
                 null
             }

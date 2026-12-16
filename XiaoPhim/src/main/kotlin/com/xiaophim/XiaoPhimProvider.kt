@@ -37,7 +37,10 @@ class XiaoPhimProvider : MainAPI() {
     private val domainConfigUrl =
         "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/master/domains.json"
     private val domainConfigKey = "xiaophim"
+    @Volatile
     private var lastDomainCheck = 0L
+
+    private val domainCheckLock = Any()
 
     private val optimizedClient: OkHttpClient by lazy {
         DohDns.buildOptimizedClient(app.baseClient)
@@ -61,18 +64,20 @@ class XiaoPhimProvider : MainAPI() {
 
     private suspend fun ensureDomain(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (!force) {
-            if (lastDomainCheck == 0L) lastDomainCheck = now
-            return
+        synchronized(domainCheckLock) {
+            if (!force) {
+                if (lastDomainCheck == 0L) lastDomainCheck = now
+                return
+            }
+            if (now - lastDomainCheck < 60 * 1000L) return
+            lastDomainCheck = now
         }
-        if (now - lastDomainCheck < 60 * 1000L) return
         try {
             val cfg = http.get("$domainConfigUrl?t=$now", timeout = 3L)
                 .parsedSafe<Map<String, String>>()
             val d = cfg?.get(domainConfigKey)?.trim()?.trimEnd('/')
             if (!d.isNullOrBlank() && d.startsWith("http")) {
                 mainUrl = d
-                lastDomainCheck = now
             }
         } catch (_: Exception) {
         }
@@ -134,14 +139,14 @@ class XiaoPhimProvider : MainAPI() {
             http.get(
                 "$mainUrl/api/search?q=$encoded",
                 headers = searchHeaders,
-                timeout = 8L
+                timeout = 10L
             ).text
         } catch (e: Exception) {
             ensureDomain(force = true)
             http.get(
                 "$mainUrl/api/search?q=$encoded",
                 headers = headers + ("Accept" to "*/*"),
-                timeout = 8L
+                timeout = 10L
             ).text
         }
         val json = try {

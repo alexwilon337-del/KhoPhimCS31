@@ -43,7 +43,10 @@ class YanHH3DProvider : MainAPI() {
     private val domainConfigUrl =
         "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/master/domains.json"
     private val domainConfigKey = "yanhh3d"
+    @Volatile
     private var lastDomainCheck = 0L
+
+    private val domainCheckLock = Any()
 
     private val dohClient: OkHttpClient by lazy {
         DohDns.buildOptimizedClient(app.baseClient)
@@ -78,11 +81,14 @@ class YanHH3DProvider : MainAPI() {
     private suspend fun ensureDomain(force: Boolean = false) {
         val now = System.currentTimeMillis()
         // Chỉ chặn kiểm tra tên miền khi buộc (lúc request lỗi), tránh làm chậm lần mở đầu tiên
-        if (!force) {
-            if (lastDomainCheck == 0L) lastDomainCheck = now
-            return
+        synchronized(domainCheckLock) {
+            if (!force) {
+                if (lastDomainCheck == 0L) lastDomainCheck = now
+                return
+            }
+            if (now - lastDomainCheck < 60 * 1000L) return
+            lastDomainCheck = now
         }
-        if (now - lastDomainCheck < 60 * 1000L) return
 
         // 1. Ưu tiên lấy tên miền mới nhất từ link rút gọn chính thức bit.ly/yanhh3d
         val fromShortLink = try {
@@ -101,7 +107,6 @@ class YanHH3DProvider : MainAPI() {
         }
         if (!fromShortLink.isNullOrBlank() && !fromShortLink.contains("bit.ly", ignoreCase = true)) {
             mainUrl = fromShortLink
-            lastDomainCheck = now
             return
         }
 
@@ -112,7 +117,6 @@ class YanHH3DProvider : MainAPI() {
             val d = extractOrigin(cfg?.get(domainConfigKey))
             if (!d.isNullOrBlank()) {
                 mainUrl = d
-                lastDomainCheck = now
             }
         } catch (_: Exception) {
         }
