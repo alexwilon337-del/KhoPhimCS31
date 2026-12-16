@@ -553,7 +553,10 @@ object HlsStreamProxy {
         val out = ArrayList<String>(headerLines.size + survivingSections.sumOf { it.segments.size * 2 } + 4)
         out.addAll(headerLines)
 
-        for (section in survivingSections) {
+        for ((secIdx, section) in survivingSections.withIndex()) {
+            if (secIdx > 0) {
+                out.add("#EXT-X-DISCONTINUITY")
+            }
             for (seg in section.segments) {
                 val segIndex = segList.size
                 segList.add(seg.resolvedUri)
@@ -590,22 +593,9 @@ object HlsStreamProxy {
         val nonEmpty = sections.filter { it.segments.isNotEmpty() }
         if (nonEmpty.size < 2) return nonEmpty
 
-        val countByDir = HashMap<String, Int>()
-        for (sec in nonEmpty) {
-            val dir = sec.segments.first().resolvedUri.substringBeforeLast('/')
-            countByDir[dir] = (countByDir[dir] ?: 0) + sec.segments.size
-        }
-        val dominantDir = countByDir.maxByOrNull { it.value }?.key
-        val dominantCount = dominantDir?.let { countByDir[it] } ?: 0
-
+        // Chỉ cắt các cụm khớp rõ ràng đường dẫn quảng cáo để tránh xóa nhầm đoạn phim thật
         val kept = nonEmpty.filter { sec ->
-            val dir = sec.segments.first().resolvedUri.substringBeforeLast('/')
-            if (dir == dominantDir) return@filter true
-            val matchesExplicitAd = sec.segments.all { adUrlRegex.containsMatchIn(it.resolvedUri) }
-            val shortForeignBlock = sec.segments.size <= 25 &&
-                sec.totalDuration < 90.0 &&
-                dominantCount >= 25
-            !(matchesExplicitAd || shortForeignBlock)
+            !sec.segments.all { adUrlRegex.containsMatchIn(it.resolvedUri) }
         }
         return if (kept.isNotEmpty()) kept else nonEmpty
     }
