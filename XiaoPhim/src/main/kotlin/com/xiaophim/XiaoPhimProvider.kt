@@ -619,7 +619,7 @@ class XiaoPhimProvider : MainAPI() {
                         type = ExtractorLinkType.M3U8
                     ) {
                         this.referer = if (playUrl == m3u8) "$mainUrl/" else ""
-                        this.quality = Qualities.P1080.value
+                        this.quality = if (is4kServer(label, m3u8)) Qualities.P2160.value else Qualities.P1080.value
                         this.headers = if (playUrl == m3u8) reqHeaders else emptyMap()
                     }
                 )

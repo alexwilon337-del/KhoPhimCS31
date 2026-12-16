@@ -627,7 +627,7 @@ class NguonCProvider : MainAPI() {
                         type = ExtractorLinkType.M3U8
                     ) {
                         this.referer = if (playUrl == m3u8) "$mainUrl/" else ""
-                        this.quality = Qualities.Unknown.value
+                        this.quality = Qualities.P1080.value
                         this.headers = if (playUrl == m3u8) reqHeaders else emptyMap()
                     }
                 )
@@ -664,7 +664,7 @@ class NguonCProvider : MainAPI() {
                             type = ExtractorLinkType.M3U8
                         ) {
                             this.referer = if (playUrl == streamUrl) embed else ""
-                            this.quality = Qualities.Unknown.value
+                            this.quality = Qualities.P1080.value
                             this.headers = if (playUrl == streamUrl) reqHeaders else emptyMap()
                         }
                     )

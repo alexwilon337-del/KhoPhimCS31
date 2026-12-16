@@ -366,8 +366,9 @@ object HlsStreamProxy {
 
         val isCacheOrFlightHit = session.segCache.containsKey(idx) || session.inFlight.containsKey(idx)
         if (isCacheOrFlightHit) {
-            // Đã có sẵn hoặc đang tải: đẩy ngay lookahead tiếp theo trong khi trả về tức thì
-            triggerPrefetch(session, idx)
+            // Đã có sẵn hoặc đang tải: nếu đoạn 0 chưa tải xong thì chỉ mớm nhẹ tối đa 2 đoạn sau để không giành băng thông
+            val cap = if (idx == 0 && !session.segCache.containsKey(0)) 2 else Int.MAX_VALUE
+            triggerPrefetch(session, idx, maxToSchedule = cap)
         } else {
             // Miss (mới mở phim hoặc tua): dọn các phân đoạn ngoài vùng tua trước, ưu tiên tải idx trước rồi mới mở rộng prefetch
             trimSessionState(session, idx, lookaheadFor(session))
@@ -425,6 +426,9 @@ object HlsStreamProxy {
             val out = ArrayList<String>(lines.size)
             val variantSids = ArrayList<Int>()
             var expectVariantUri = false
+            var pendingBandwidth = 0L
+            var bestVariantSid = -1
+            var bestBandwidth = -1L
             for (rawLine in lines) {
                 val line = rawLine.trim()
                 if (line.isEmpty()) continue
@@ -439,6 +443,7 @@ object HlsStreamProxy {
                 }
                 if (line.startsWith("#EXT-X-STREAM-INF")) {
                     expectVariantUri = true
+                    pendingBandwidth = Regex("""BANDWIDTH=(\d+)""").find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
                     out.add(line)
                     continue
                 }
@@ -447,14 +452,18 @@ object HlsStreamProxy {
                     val abs = resolveUri(baseUrl, line)
                     val childSid = registerSession(abs, session.headers)
                     variantSids.add(childSid)
+                    if (bestVariantSid == -1 || (pendingBandwidth in (bestBandwidth + 1)..8_000_000L)) {
+                        bestVariantSid = childSid
+                        bestBandwidth = pendingBandwidth
+                    }
                     out.add("http://127.0.0.1:$port/p/$childSid/index.m3u8")
                     continue
                 }
                 out.add(line)
             }
-            // Làm ấm playlist con (chỉ tải trước toàn bộ nếu có 1 luồng, hoặc làm ấm playlist + đoạn đầu nếu có nhiều chất lượng)
+            // Làm ấm playlist con ưu tiên độ phân giải cao nhất (<= 8Mbps) để khớp track ExoPlayer hay chọn
             if (variantSids.isNotEmpty()) {
-                val primarySid = variantSids[0]
+                val primarySid = if (bestVariantSid != -1) bestVariantSid else variantSids[0]
                 val limit = if (variantSids.size == 1) Int.MAX_VALUE else 1
                 prefetchPool.execute {
                     sessions[primarySid]?.let { loadAndRewritePlaylist(it, prefetchLimit = limit) }
@@ -828,10 +837,10 @@ object HlsStreamProxy {
     }
 
     /**
-     * Cắt bỏ header ảnh giả (PNG/GIF/JPG/WebP) nếu xác nhận có ít nhất 4 sync-byte 0x47 cách đều 188 byte.
+     * Cắt bỏ header ảnh giả (PNG/GIF/JPG/WebP) bằng cách dò sync-byte 0x47 cách đều 188 byte.
      */
     private fun stripFakeImageHeader(bytes: ByteArray): ByteArray {
-        if (bytes.size < 576) return bytes
+        if (bytes.size < 384) return bytes
         val b0 = bytes[0].toInt() and 0xFF
         val b1 = bytes[1].toInt() and 0xFF
         val b2 = bytes[2].toInt() and 0xFF
@@ -843,14 +852,14 @@ object HlsStreamProxy {
                 (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46) // RIFF/WebP
         if (!looksLikeImage) return bytes
 
-        val limit = minOf(16384, bytes.size - 188 * 3 - 1)
+        val limit = minOf(16384, bytes.size - 188 - 1)
         for (off in 8..limit) {
-            if (bytes[off] == 0x47.toByte() &&
-                bytes[off + 188] == 0x47.toByte() &&
-                bytes[off + 376] == 0x47.toByte() &&
-                bytes[off + 564] == 0x47.toByte()
-            ) {
-                return bytes.copyOfRange(off, bytes.size)
+            if (bytes[off] == 0x47.toByte() && bytes[off + 188] == 0x47.toByte()) {
+                val ok3 = off + 376 >= bytes.size || bytes[off + 376] == 0x47.toByte()
+                val ok4 = off + 564 >= bytes.size || bytes[off + 564] == 0x47.toByte()
+                if (ok3 && ok4) {
+                    return bytes.copyOfRange(off, bytes.size)
+                }
             }
         }
         return bytes
