@@ -2,6 +2,7 @@ package com.nguonc
 
 import android.util.Base64
 import com.khophim.common.DohDns
+import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
 import com.khophim.common.TmdbCreditsHelper
 import com.lagradost.cloudstream3.*
@@ -222,8 +223,10 @@ class NguonCProvider : MainAPI() {
         val hasDub = dubWords.any { langText.contains(it) }
         val hasSub = subWords.any { langText.contains(it) } || !hasDub
         val rawEp = item.str("current_episode") ?: ""
-        val epCount = Regex("\\d+").find(rawEp)?.value?.toIntOrNull()
-            ?: if (rawEp.contains("full", ignoreCase = true) || total <= 1) total else null
+        val epCount = EpisodeProgressHelper.parseEpCountFromBadge(
+            rawEp,
+            isMovie = (total <= 1 && rawEp.contains("full", ignoreCase = true))
+        ) ?: if (rawEp.contains("full", ignoreCase = true) && total <= 1) total else null
 
         return newAnimeSearchResponse(title, "$mainUrl/phim/$slug", TvType.Anime) {
             this.posterUrl = poster
@@ -440,16 +443,29 @@ class NguonCProvider : MainAPI() {
         }
         val dubEpisodes = buildEpisodes(dubMap, episodeSeason)
         val subEpisodes = buildEpisodes(subMap, episodeSeason)
+        val actualMaxEp = maxOf(
+            dubEpisodes.maxOfOrNull { it.episode ?: 0 } ?: 0,
+            subEpisodes.maxOfOrNull { it.episode ?: 0 } ?: 0
+        )
+        val progress = EpisodeProgressHelper.resolve(
+            rawStatus = null,
+            rawCurrentText = movie.str("current_episode"),
+            rawTotal = totalEpisodes.takeIf { it > 0 },
+            actualMaxEp = actualMaxEp,
+            isSingleMovie = false
+        )
+        progress.shortTag?.let { if (!tags.contains(it)) tags.add(0, it) }
 
         return newAnimeLoadResponse(title, fullUrl, seriesType) {
             this.engName = meta.engName
             this.japName = meta.japName
             this.posterUrl = poster
             this.backgroundPosterUrl = background
-            this.plot = plot
+            this.plot = EpisodeProgressHelper.prependProgressToPlot(plot, progress.progressText)
             this.year = year
             this.tags = tags
             this.actors = meta.actors
+            this.showStatus = progress.showStatus
             applyMetadataIds(meta)
             if (dubEpisodes.isNotEmpty()) addEpisodes(DubStatus.Dubbed, dubEpisodes)
             if (subEpisodes.isNotEmpty()) addEpisodes(DubStatus.Subbed, subEpisodes)

@@ -1,0 +1,117 @@
+package com.khophim.common
+
+import com.lagradost.cloudstream3.ShowStatus
+
+/**
+ * Chuẩn hóa số tập trên thẻ phim, tính tiến độ (ví dụ: 21/40) và xác định trạng thái
+ * Hoàn thành / Đang tiến hành cho trang chi tiết Cloudstream.
+ */
+object EpisodeProgressHelper {
+    private val trailerKeywords = listOf("trailer", "sắp chiếu", "sap chieu", "teaser", "preview")
+    private val pairRegex = Regex("""(\d+)\s*/\s*(\d+)""")
+    private val labeledEpRegex = Regex("""(?:tập|tap|ep|episode)\s*(\d+)""", RegexOption.IGNORE_CASE)
+    private val firstNumRegex = Regex("""\b(\d+)\b""")
+
+    data class ProgressResult(
+        val showStatus: ShowStatus?,
+        val progressText: String?,
+        val shortTag: String?
+    )
+
+    fun parseEpCountFromBadge(raw: String?, isMovie: Boolean = false): Int? {
+        val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val lower = clean.lowercase()
+        if (trailerKeywords.any { lower.contains(it) }) return null
+        if (lower == "full" || lower == "tập full" || lower == "tap full") {
+            return if (isMovie) 1 else null
+        }
+
+        pairRegex.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+            return it.takeIf { n -> n > 0 }
+        }
+        labeledEpRegex.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+            return it.takeIf { n -> n > 0 }
+        }
+        return firstNumRegex.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
+    }
+
+    fun resolve(
+        rawStatus: String?,
+        rawCurrentText: String?,
+        rawTotal: Int?,
+        actualMaxEp: Int,
+        isSingleMovie: Boolean = false
+    ): ProgressResult {
+        if (isSingleMovie) {
+            return ProgressResult(showStatus = null, progressText = null, shortTag = null)
+        }
+
+        val currClean = rawCurrentText?.trim().orEmpty()
+        val currLower = currClean.lowercase()
+        val statusLower = rawStatus?.trim()?.lowercase().orEmpty()
+        val isTrailer = trailerKeywords.any { currLower.contains(it) || statusLower.contains(it) }
+
+        val pair = if (!isTrailer) pairRegex.find(currClean) else null
+        val currFromText = pair?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: parseEpCountFromBadge(currClean, isMovie = false)
+        val totalFromText = pair?.groupValues?.getOrNull(2)?.toIntOrNull()
+
+        val currentEp = maxOf(actualMaxEp, currFromText ?: 0)
+        val parsedTotal = maxOf(rawTotal ?: 0, totalFromText ?: 0)
+        val totalEp = if (parsedTotal > 0) maxOf(parsedTotal, currentEp) else 0
+
+        val explicitCompleted = statusLower.contains("complet") ||
+            statusLower.contains("hoàn thành") ||
+            statusLower.contains("hoan thanh") ||
+            statusLower.contains("hoàn tất") ||
+            statusLower.contains("hoan tat") ||
+            currLower.contains("hoàn tất") ||
+            currLower.contains("hoàn thành") ||
+            currLower.contains("hoan tat") ||
+            currLower.contains("hoan thanh") ||
+            currLower == "full"
+
+        val explicitOngoing = statusLower.contains("ongoing") ||
+            statusLower.contains("đang") ||
+            statusLower.contains("dang")
+
+        val isCompleted = !isTrailer && (
+            explicitCompleted ||
+                (!explicitOngoing && totalEp > 0 && currentEp >= totalEp && currentEp > 0)
+            )
+
+        val showStatus = when {
+            isCompleted -> ShowStatus.Completed
+            currentEp > 0 || explicitOngoing -> ShowStatus.Ongoing
+            else -> null
+        }
+
+        val progressText = when {
+            totalEp > 0 && currentEp > 0 ->
+                if (isCompleted) "Hoàn thành ($currentEp/$totalEp tập)" else "Tập $currentEp/$totalEp"
+            currentEp > 0 ->
+                if (isCompleted) "Hoàn thành ($currentEp tập)" else "Đang chiếu: Tập $currentEp"
+            else -> null
+        }
+
+        val shortTag = when {
+            totalEp > 0 && currentEp > 0 ->
+                if (isCompleted) "Hoàn thành $currentEp/$totalEp" else "$currentEp/$totalEp tập"
+            currentEp > 0 ->
+                if (isCompleted) "Hoàn thành $currentEp tập" else "$currentEp tập"
+            else -> null
+        }
+
+        return ProgressResult(showStatus = showStatus, progressText = progressText, shortTag = shortTag)
+    }
+
+    fun prependProgressToPlot(plot: String?, progressText: String?): String? {
+        if (progressText.isNullOrBlank()) return plot
+        val cleanPlot = plot?.trim()?.takeIf { it.isNotEmpty() }
+        return if (cleanPlot == null) {
+            "📺 Tiến độ: $progressText"
+        } else {
+            "📺 Tiến độ: $progressText\n\n$cleanPlot"
+        }
+    }
+}

@@ -2,6 +2,7 @@ package com.yanhh3d
 
 import android.util.Base64
 import com.khophim.common.DohDns
+import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
@@ -149,10 +150,12 @@ class YanHH3DProvider : MainAPI() {
         )
 
         val rate = el.selectFirst(".tick-rate")?.text()?.trim() ?: ""
-        val epCount = Regex("\\d+").find(rate)?.value?.toIntOrNull()
+        val epCount = EpisodeProgressHelper.parseEpCountFromBadge(rate)
+        val tickText = el.select(".tick").text().lowercase()
 
-        val hasSub = href.contains("vietsub", true) || title.contains("vietsub", true)
-        val hasDub = !hasSub || title.contains("thuyết minh", true) || href.contains("thuyet-minh", true)
+        val hasBoth = tickText.contains("tm-vs") || tickText.contains("tm - vs")
+        val hasSub = hasBoth || href.contains("vietsub", true) || title.contains("vietsub", true) || tickText.contains("vs")
+        val hasDub = hasBoth || !hasSub || title.contains("thuyết minh", true) || href.contains("thuyet-minh", true) || tickText.contains("tm")
 
         return newAnimeSearchResponse(title, href, TvType.Anime) {
             this.posterUrl = poster
@@ -209,6 +212,18 @@ class YanHH3DProvider : MainAPI() {
         val tags = doc.select(".anisc-info .item-list a, .anisc-info .item a")
             .mapNotNull { it.text().trim().takeIf { t -> t.isNotEmpty() } }
             .distinct()
+            .toMutableList()
+
+        var infoDuration: String? = null
+        var infoStatus: String? = null
+        for (item in doc.select(".anisc-info .item")) {
+            val head = item.selectFirst(".item-head")?.text()?.trim()?.lowercase() ?: continue
+            val value = item.selectFirst(".name")?.text()?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            when {
+                head.contains("thời lượng") -> infoDuration = value
+                head.contains("trạng thái") -> infoStatus = value
+            }
+        }
 
         val playBtns = doc.select("a.btn-play")
         val watchUrls = playBtns.mapNotNull { fixUrlNull(it.attr("href")) }.distinct()
@@ -236,9 +251,10 @@ class YanHH3DProvider : MainAPI() {
                     val epUrl = fixUrlNull(epEl.attr("href")) ?: continue
                     val epOrderText = epEl.selectFirst(".ssli-order")?.text()?.trim()
                         ?: epEl.attr("title").trim()
+                    if (epOrderText.contains("trailer", true) || epUrl.contains("trailer", true)) continue
                     val isSub = epUrl.contains("/sever2/", ignoreCase = true) || isWatchUrlSub
                     val target = if (isSub) subMap else dubMap
-                    val epNum = Regex("\\d+").find(epOrderText)?.value?.toIntOrNull()
+                    val epNum = Regex("""\b(\d+)\b""").find(epOrderText)?.groupValues?.getOrNull(1)?.toIntOrNull()
                         ?: (target.size + 1)
                     val epLabel = if (epOrderText.isNotEmpty() && epOrderText.all { it.isDigit() }) {
                         "Tập $epOrderText"
@@ -281,12 +297,25 @@ class YanHH3DProvider : MainAPI() {
 
         val dubEpisodes = dubMap.values.sortedBy { it.episode ?: Int.MAX_VALUE }
         val subEpisodes = subMap.values.sortedBy { it.episode ?: Int.MAX_VALUE }
+        val actualMaxEp = maxOf(
+            dubEpisodes.maxOfOrNull { it.episode ?: 0 } ?: 0,
+            subEpisodes.maxOfOrNull { it.episode ?: 0 } ?: 0
+        )
+        val progress = EpisodeProgressHelper.resolve(
+            rawStatus = infoStatus,
+            rawCurrentText = infoDuration,
+            rawTotal = null,
+            actualMaxEp = actualMaxEp,
+            isSingleMovie = (dubEpisodes.isEmpty() && subEpisodes.isEmpty())
+        )
+        progress.shortTag?.let { if (!tags.contains(it)) tags.add(0, it) }
 
         return newAnimeLoadResponse(title, targetUrl, TvType.Anime) {
             this.posterUrl = poster
             this.backgroundPosterUrl = background
-            this.plot = plot
+            this.plot = EpisodeProgressHelper.prependProgressToPlot(plot, progress.progressText)
             this.tags = tags
+            this.showStatus = progress.showStatus
             if (dubEpisodes.isNotEmpty()) addEpisodes(DubStatus.Dubbed, dubEpisodes)
             if (subEpisodes.isNotEmpty()) addEpisodes(DubStatus.Subbed, subEpisodes)
             if (dubEpisodes.isEmpty() && subEpisodes.isEmpty()) {

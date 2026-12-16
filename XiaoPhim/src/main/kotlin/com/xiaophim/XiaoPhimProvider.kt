@@ -1,6 +1,7 @@
 package com.xiaophim
 
 import com.khophim.common.DohDns
+import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
 import com.khophim.common.TmdbCreditsHelper
 import com.lagradost.cloudstream3.*
@@ -102,7 +103,7 @@ class XiaoPhimProvider : MainAPI() {
         val img = el.selectFirst("img")
         val poster = fixUrlNull(img?.attr("src")?.ifBlank { null } ?: img?.attr("data-src"))
         val badgeText = el.selectFirst(".pin-new strong")?.text()?.trim() ?: ""
-        val epNum = Regex("\\d+").find(badgeText)?.value?.toIntOrNull()
+        val epNum = EpisodeProgressHelper.parseEpCountFromBadge(badgeText)
 
         return newAnimeSearchResponse(title, href, TvType.TvSeries) {
             this.posterUrl = poster
@@ -162,7 +163,7 @@ class XiaoPhimProvider : MainAPI() {
                 else -> TvType.TvSeries
             }
             val epCurr = m.str("episode_current") ?: ""
-            val epNum = Regex("""(\d+)""").find(epCurr)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val epNum = EpisodeProgressHelper.parseEpCountFromBadge(epCurr, isMovie = (tvType == TvType.Movie))
 
             list.add(
                 newAnimeSearchResponse(title, "$mainUrl/phim/$slug", tvType) {
@@ -442,8 +443,10 @@ class XiaoPhimProvider : MainAPI() {
 
                 for (eIdx in 0 until epsArr.length()) {
                     val ep = epsArr.optJSONObject(eIdx) ?: continue
-                    val epNum = ep.optInt("episode_number", eIdx + 1)
                     val epRawName = ep.str("name") ?: ""
+                    val epNum = ep.optInt("episode_number", 0).takeIf { it > 0 }
+                        ?: Regex("""\b(\d+)\b""").find(epRawName)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                        ?: (eIdx + 1)
                     val epLabel = when {
                         epRawName.equals("Full", ignoreCase = true) -> "Full"
                         epRawName.isNotEmpty() && epRawName.all { it.isDigit() } -> "Tập $epRawName"
@@ -515,12 +518,28 @@ class XiaoPhimProvider : MainAPI() {
             }
         }
 
+        val actualMaxEp = allEpisodes.maxOfOrNull { it.episode ?: 0 } ?: 0
+        val rawStatus = movie?.str("status")
+        val rawCurrEp = movie?.str("episode_current")
+        val rawTotalEp = movie?.optInt("episode_total", 0)?.takeIf { it > 0 }
+            ?: movie?.str("episode_total")?.toIntOrNull()?.takeIf { it > 0 }
+            ?: movie?.optInt("total_episodes", 0)?.takeIf { it > 0 }
+        val progress = EpisodeProgressHelper.resolve(
+            rawStatus = rawStatus,
+            rawCurrentText = rawCurrEp,
+            rawTotal = rawTotalEp,
+            actualMaxEp = actualMaxEp,
+            isSingleMovie = (isSingle && allEpisodes.size == 1)
+        )
+
         val tvType = if (rawType == "hoathinh") TvType.Anime else TvType.TvSeries
         return newTvSeriesLoadResponse(title, url, tvType, allEpisodes) {
             this.posterUrl = poster
             this.backgroundPosterUrl = background
-            this.plot = plot
+            this.plot = EpisodeProgressHelper.prependProgressToPlot(plot, progress.progressText)
             this.year = year
+            this.showStatus = progress.showStatus
+            progress.shortTag?.let { this.tags = listOf(it) }
             if (actorList.isNotEmpty()) {
                 this.actors = actorList
             }

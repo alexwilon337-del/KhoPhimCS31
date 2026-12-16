@@ -1,6 +1,7 @@
 package com.kkanime
 
 import com.khophim.common.DohDns
+import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
@@ -109,10 +110,10 @@ class KKAnimeProvider : MainAPI() {
             val poster = resolveImage(item.str("poster_url") ?: item.str("thumb_url"), cdnBase)
             val langText = item.str("lang") ?: ""
             val epCurr = item.str("episode_current") ?: ""
-            val epNum = Regex("""(\d+)""").find(epCurr)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val tvType = if (item.str("type") == "single") TvType.AnimeMovie else TvType.Anime
+            val epNum = EpisodeProgressHelper.parseEpCountFromBadge(epCurr, isMovie = (tvType == TvType.AnimeMovie))
             val hasDub = isDubText(langText)
             val hasSub = !hasDub || langText.contains("vietsub", ignoreCase = true)
-            val tvType = if (item.str("type") == "single") TvType.AnimeMovie else TvType.Anime
 
             list.add(
                 newAnimeSearchResponse(title, "$mainUrl/phim/$slug", tvType) {
@@ -280,15 +281,32 @@ class KKAnimeProvider : MainAPI() {
 
         val dubEpisodes = buildEpisodes(dubMap)
         val subEpisodes = buildEpisodes(subMap)
+        val actualMaxEp = maxOf(
+            dubEpisodes.maxOfOrNull { it.episode ?: 0 } ?: 0,
+            subEpisodes.maxOfOrNull { it.episode ?: 0 } ?: 0
+        )
+        val rawStatus = movie.str("status")
+        val rawCurrEp = movie.str("episode_current")
+        val rawTotalEp = movie.optInt("episode_total", 0).takeIf { it > 0 }
+            ?: movie.str("episode_total")?.toIntOrNull()?.takeIf { it > 0 }
+        val progress = EpisodeProgressHelper.resolve(
+            rawStatus = rawStatus,
+            rawCurrentText = rawCurrEp,
+            rawTotal = rawTotalEp,
+            actualMaxEp = actualMaxEp,
+            isSingleMovie = false
+        )
+        progress.shortTag?.let { if (!tags.contains(it)) tags.add(0, it) }
 
         return newAnimeLoadResponse(title, url, TvType.Anime) {
             this.engName = movie.str("origin_name")
             this.posterUrl = poster
             this.backgroundPosterUrl = background
-            this.plot = plot
+            this.plot = EpisodeProgressHelper.prependProgressToPlot(plot, progress.progressText)
             this.year = year
             this.tags = tags
             this.actors = actors
+            this.showStatus = progress.showStatus
             if (imdbId != null) addImdbId(imdbId)
             if (tmdbId != null) addTMDbId(tmdbId.toString())
             if (dubEpisodes.isNotEmpty()) addEpisodes(DubStatus.Dubbed, dubEpisodes)
