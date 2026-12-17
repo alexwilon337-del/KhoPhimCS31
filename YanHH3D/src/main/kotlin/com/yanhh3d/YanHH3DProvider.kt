@@ -396,11 +396,13 @@ class YanHH3DProvider : MainAPI() {
         val is1080 = lower.contains("1080")
         val isFb = srcUrl.contains("play-fb", true) || srcUrl.contains("fbcdn", true)
         val isTikTok = label.endsWith("-") || srcUrl.contains("tiktok", true)
+        val isDrive = label.endsWith("+") || srcUrl.contains("/embed/", true)
         val isStreamc = srcUrl.contains("streamc", true)
         return when {
             is4k && isTikTok -> 100 // 4K TikTok CDN lên đầu
             isFb -> 95               // FB CDN siêu mượt
             is1080 && isTikTok -> 90 // 1080 TikTok CDN
+            isDrive -> 85            // Google Drive CDN (+ /embed/)
             isTikTok -> 80
             isStreamc -> 60
             else -> 10               // Defifa / proxy chậm xuống cuối
@@ -417,8 +419,14 @@ class YanHH3DProvider : MainAPI() {
             srcUrl.contains("play-fb", ignoreCase = true)
         val isTikTok = rawLabel.endsWith("-") ||
             streamUrl.contains("tiktokcdn.com", ignoreCase = true)
+        val isDrive = !isFb && !isTikTok && (
+            rawLabel.endsWith("+") ||
+                srcUrl.contains("/embed/", ignoreCase = true) ||
+                streamUrl.contains("storage=drive", ignoreCase = true)
+            )
         val isStreamc = srcUrl.contains("streamc", ignoreCase = true)
-        val isDefifa = !isFb && !isTikTok && !isStreamc && srcUrl.contains("streamrpt", ignoreCase = true)
+        val isDefifa = !isFb && !isTikTok && !isDrive && !isStreamc &&
+            srcUrl.contains("streamrpt", ignoreCase = true)
 
         val serverLabel = when {
             isFb -> {
@@ -426,6 +434,7 @@ class YanHH3DProvider : MainAPI() {
                 "$tag [FB CDN - Siêu Mượt]"
             }
             isTikTok -> "$cleanName [TikTok CDN - Nhanh]"
+            isDrive -> "$cleanName [Google Drive - Nhanh]"
             isStreamc -> "$cleanName [StreamC]"
             isDefifa -> "$cleanName [Defifa - Dự phòng]"
             else -> cleanName.ifBlank { "Server" }
@@ -698,9 +707,11 @@ class YanHH3DProvider : MainAPI() {
             }
         }
 
-        // Nếu đã có các server CDN nhanh (TikTok CDN `-` hoặc FB CDN `play-fb`), bỏ qua server chậm để mở phim tức thì
+        // Nếu đã có các server CDN nhanh (TikTok `-`, Google Drive `+`, FB CDN `play-fb`), bỏ qua Defifa chậm
         val fastServers = allServers.filter { (rawLabel, srcUrl) ->
             rawLabel.endsWith("-") ||
+                rawLabel.endsWith("+") ||
+                srcUrl.contains("/embed/", true) ||
                 srcUrl.contains("play-fb", true) ||
                 srcUrl.contains("fbcdn", true) ||
                 srcUrl.contains("tiktok", true)

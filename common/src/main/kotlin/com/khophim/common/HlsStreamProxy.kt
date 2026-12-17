@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object HlsStreamProxy {
     private const val MAX_SESSIONS = 48
-    private const val MAX_TOTAL_CACHE_BYTES = 24L * 1024L * 1024L
+    private const val MAX_TOTAL_CACHE_BYTES = 32L * 1024L * 1024L
     private const val DEFAULT_SMALL_LOOKAHEAD = 6
     private const val DEFAULT_MEDIUM_LOOKAHEAD = 3
     private const val DEFAULT_LARGE_LOOKAHEAD = 2
@@ -823,7 +823,7 @@ object HlsStreamProxy {
         session.avgSegBytes.set(nextAvg)
 
         val entry = CachedSegment(data, offset, System.currentTimeMillis())
-        if (data.size.toLong() > MAX_TOTAL_CACHE_BYTES / 2L) return entry
+        if (data.size.toLong() > MAX_TOTAL_CACHE_BYTES - 4L * 1024L * 1024L) return entry
         ensureCacheBudget(data.size.toLong(), preferOtherSessionId = session.id)
         val prev = session.segCache.put(idx, entry)
         val delta = data.size.toLong() - (prev?.data?.size?.toLong() ?: 0L)

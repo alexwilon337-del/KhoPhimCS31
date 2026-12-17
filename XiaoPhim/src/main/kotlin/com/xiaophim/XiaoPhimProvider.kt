@@ -99,7 +99,7 @@ class XiaoPhimProvider : MainAPI() {
         return optString(key).trim().takeIf { it.isNotEmpty() }
     }
 
-    private fun toSearchResponse(el: Element): SearchResponse? {
+    private fun toSearchResponse(el: Element, isMoviePage: Boolean = false): SearchResponse? {
         val link = el.selectFirst("h4.item-title a, a.v-thumbnail") ?: return null
         val href = fixUrlNull(link.attr("href")) ?: return null
         val title = el.selectFirst("h4.item-title a")?.attr("title")?.trim()?.ifBlank { null }
@@ -108,11 +108,12 @@ class XiaoPhimProvider : MainAPI() {
         val img = el.selectFirst("img")
         val poster = fixUrlNull(img?.attr("src")?.ifBlank { null } ?: img?.attr("data-src"))
         val badgeText = el.selectFirst(".pin-new strong")?.text()?.trim() ?: ""
-        val epNum = EpisodeProgressHelper.parseEpCountFromBadge(badgeText)
+        val tvType = if (isMoviePage) TvType.Movie else TvType.TvSeries
+        val epNum = EpisodeProgressHelper.parseEpCountFromBadge(badgeText, isMovie = isMoviePage)
 
-        return newAnimeSearchResponse(title, href, TvType.TvSeries) {
+        return newAnimeSearchResponse(title, href, tvType) {
             this.posterUrl = poster
-            if (epNum != null) {
+            if (epNum != null && !isMoviePage) {
                 addDubStatus(dubExist = false, subExist = true, subEpisodes = epNum)
             }
         }
@@ -126,7 +127,8 @@ class XiaoPhimProvider : MainAPI() {
             ensureDomain(force = true)
             http.get("$mainUrl${request.data}${sep}page=$page", headers = headers, timeout = 10L).document
         }
-        val items = doc.select(".sw-item").mapNotNull { toSearchResponse(it) }
+        val isMoviePage = request.data == "/phim-le"
+        val items = doc.select(".sw-item").mapNotNull { toSearchResponse(it, isMoviePage) }
         val hasNext = items.size >= 20
         return newHomePageResponse(request.name, items, hasNext)
     }
@@ -163,7 +165,7 @@ class XiaoPhimProvider : MainAPI() {
             val poster = fixUrlNull(m.str("thumb_url") ?: m.str("poster_url"))
             val rawType = (m.str("type") ?: "").lowercase()
             val tvType = when {
-                rawType == "single" -> TvType.Movie
+                rawType == "single" || rawType == "1" || rawType == "movie" -> TvType.Movie
                 rawType == "hoathinh" -> TvType.Anime
                 else -> TvType.TvSeries
             }
@@ -503,10 +505,9 @@ class XiaoPhimProvider : MainAPI() {
         }
 
         val rawType = (movie?.str("type") ?: "").lowercase()
-        val isSingle = (rawType == "single" || allEpisodes.all { it.name == "Full" }) &&
-            !multiSeason && seasonNames.size <= 1
         val isMovieForTmdb = rawType == "single" || rawType == "1" || rawType == "movie" ||
             allEpisodes.all { it.name == "Full" }
+        val isSingle = isMovieForTmdb && !multiSeason && seasonNames.size <= 1
         val actorList = TmdbCreditsHelper.fetchCast(http, tmdbId, isMovieForTmdb, rawActors)
 
         if (isSingle && allEpisodes.size == 1) {
