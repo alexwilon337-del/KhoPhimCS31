@@ -633,7 +633,7 @@ class XiaoPhimProvider : MainAPI() {
                 embedOnly.add(embed)
             }
         }
-        if (embedOnly.isNotEmpty()) {
+        if (!found && embedOnly.isNotEmpty()) {
             val extResults = embedOnly.amap { embedUrl ->
                 runCatching { loadExtractor(embedUrl, "$mainUrl/", subtitleCallback, callback) }.getOrDefault(false)
             }

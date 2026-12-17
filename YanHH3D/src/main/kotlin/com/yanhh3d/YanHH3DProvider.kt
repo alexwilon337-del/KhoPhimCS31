@@ -16,11 +16,13 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -238,7 +240,7 @@ class YanHH3DProvider : MainAPI() {
 
         val watchDocs = watchUrls.amap { watchUrl ->
             try {
-                if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers, timeout = 8L).document
+                if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers, timeout = 12L).document
             } catch (_: Exception) {
                 null
             }
@@ -247,6 +249,7 @@ class YanHH3DProvider : MainAPI() {
         for ((idx, watchDoc) in watchDocs.withIndex()) {
             if (watchDoc == null) continue
             val watchUrl = watchUrls[idx]
+            cacheWatchDocServers(watchUrl, watchDoc)
             try {
                 val isWatchUrlSub = watchUrl.contains("/sever2/", ignoreCase = true) ||
                     watchDoc.select("a.btn-play.active, .btn-play").any { it.text().contains("vietsub", ignoreCase = true) }
@@ -588,13 +591,15 @@ class YanHH3DProvider : MainAPI() {
         } else {
             streamUrl
         }
-        callback(
-            newExtractorLink(name, "$name • $label", playUrl, type) {
-                this.referer = if (playUrl == streamUrl) effectiveReferer else ""
-                this.quality = quality
-                this.headers = if (playUrl == streamUrl) reqHeaders else emptyMap()
-            }
-        )
+        synchronized(emitLock) {
+            callback(
+                newExtractorLink(name, "$name • $label", playUrl, type) {
+                    this.referer = if (playUrl == streamUrl) effectiveReferer else ""
+                    this.quality = quality
+                    this.headers = if (playUrl == streamUrl) reqHeaders else emptyMap()
+                }
+            )
+        }
     }
 
     private data class ResolvedLink(
@@ -605,7 +610,49 @@ class YanHH3DProvider : MainAPI() {
         val quality: Int
     )
 
+    private val emitLock = Any()
     private val linkCache = ConcurrentHashMap<String, Pair<Long, List<ResolvedLink>>>()
+    private val watchServersCache = ConcurrentHashMap<String, Pair<Long, List<Pair<String, String>>>>()
+
+    /** Trích xuất danh sách (tên server, srcUrl) đã sắp xếp theo độ ưu tiên từ HTML trang xem phim. */
+    private fun parseServerPairs(doc: Document): List<Pair<String, String>> {
+        val primaryElements = doc.select(
+            "#list_sv a[data-src], #list_sv button[data-src], " +
+            ".list-severs a[data-src], a.btn3dsv[data-src]"
+        )
+        val serverElements = if (primaryElements.isNotEmpty()) {
+            primaryElements
+        } else {
+            doc.select("a[data-src], button[data-src]")
+        }
+        val imageUrlRegex = Regex("""\.(?:jpe?g|png|webp|gif|svg)(?:\?.*)?$""", RegexOption.IGNORE_CASE)
+        return serverElements.mapNotNull { el ->
+            val src = fixUrlNull(
+                el.attr("data-src").ifBlank { el.attr("data-url") }.ifBlank { el.attr("data-href") }
+            )
+            if (src.isNullOrBlank() || src == "#" || src.startsWith("javascript:") ||
+                src.contains("/storage/", ignoreCase = true) ||
+                imageUrlRegex.containsMatchIn(src)
+            ) {
+                null
+            } else {
+                Pair(el.text().trim().ifBlank { "Server" }, src)
+            }
+        }.distinctBy { it.second }
+            .sortedByDescending { (rawLabel, srcUrl) -> getServerPriority(rawLabel, srcUrl) }
+    }
+
+    private fun cacheWatchDocServers(watchUrl: String, doc: Document) {
+        val parsed = parseServerPairs(doc)
+        if (parsed.isEmpty()) return
+        if (watchServersCache.size >= 60) watchServersCache.clear()
+        val entry = System.currentTimeMillis() to parsed
+        watchServersCache[watchUrl.trimEnd('/')] = entry
+        doc.selectFirst("#episodes-content a.ep-item.active")?.attr("href")
+            ?.let { fixUrlNull(it)?.trimEnd('/') }
+            ?.takeIf { it.isNotBlank() }
+            ?.let { watchServersCache[it] = entry }
+    }
 
     override suspend fun loadLinks(
         data: String,
@@ -624,37 +671,24 @@ class YanHH3DProvider : MainAPI() {
             }
         }
         var resolvedDataUrl = targetData
-        val doc = try {
-            http.get(targetData, headers = headers, timeout = 8L).document
-        } catch (e: Exception) {
-            ensureDomain(force = true)
-            resolvedDataUrl = normalizeDomainUrl(data)
-            http.get(resolvedDataUrl, headers = headers, timeout = 8L).document
+        val cachedServers = watchServersCache[targetData.trimEnd('/')]?.let { (ts, list) ->
+            if (now - ts < 15 * 60 * 1000L && list.isNotEmpty()) list else null
         }
-        val primaryElements = doc.select(
-            "#list_sv a[data-src], #list_sv button[data-src], " +
-            ".list-severs a[data-src], a.btn3dsv[data-src]"
-        )
-        val serverElements = if (primaryElements.isNotEmpty()) {
-            primaryElements
-        } else {
-            doc.select("a[data-src], button[data-src]")
-        }
-        val imageUrlRegex = Regex("""\.(?:jpe?g|png|webp|gif|svg)(?:\?.*)?$""", RegexOption.IGNORE_CASE)
-        val allServers = serverElements.mapNotNull { el ->
-            val src = fixUrlNull(
-                el.attr("data-src").ifBlank { el.attr("data-url") }.ifBlank { el.attr("data-href") }
-            )
-            if (src.isNullOrBlank() || src == "#" || src.startsWith("javascript:") ||
-                src.contains("/storage/", ignoreCase = true) ||
-                imageUrlRegex.containsMatchIn(src)
-            ) {
-                null
-            } else {
-                Pair(el.text().trim().ifBlank { "Server" }, src)
+        val allServers = cachedServers ?: run {
+            val doc = try {
+                http.get(targetData, headers = headers, timeout = 15L).document
+            } catch (e: Exception) {
+                ensureDomain(force = true)
+                resolvedDataUrl = normalizeDomainUrl(data)
+                http.get(resolvedDataUrl, headers = headers, timeout = 15L).document
             }
-        }.distinctBy { it.second }
-        .sortedByDescending { (rawLabel, srcUrl) -> getServerPriority(rawLabel, srcUrl) }
+            parseServerPairs(doc).also { parsed ->
+                if (parsed.isNotEmpty()) {
+                    if (watchServersCache.size >= 60) watchServersCache.clear()
+                    watchServersCache[resolvedDataUrl.trimEnd('/')] = System.currentTimeMillis() to parsed
+                }
+            }
+        }
 
         // Nếu đã có các server CDN nhanh (TikTok CDN `-` hoặc FB CDN `play-fb`), bỏ qua server chậm để mở phim tức thì
         val fastServers = allServers.filter { (rawLabel, srcUrl) ->
@@ -664,14 +698,15 @@ class YanHH3DProvider : MainAPI() {
                 srcUrl.contains("tiktok", true)
         }
         val initialServers = if (fastServers.isNotEmpty()) fastServers else allServers
+        val prewarmed = AtomicBoolean(false)
         var (resolvedLinks, anyExternal) = resolveServerBatch(
-            initialServers, targetData, subtitleCallback, callback
+            initialServers, targetData, isCasting, prewarmed, subtitleCallback, callback
         )
         if (resolvedLinks.isEmpty() && !anyExternal && fastServers.isNotEmpty()) {
             val fallbackServers = allServers.filterNot { it in fastServers }
             if (fallbackServers.isNotEmpty()) {
                 val fallbackResult = resolveServerBatch(
-                    fallbackServers, targetData, subtitleCallback, callback
+                    fallbackServers, targetData, isCasting, prewarmed, subtitleCallback, callback
                 )
                 resolvedLinks = fallbackResult.first
                 anyExternal = fallbackResult.second
@@ -682,19 +717,18 @@ class YanHH3DProvider : MainAPI() {
             if (linkCache.size >= 120) linkCache.clear()
             linkCache[resolvedDataUrl] = now to resolvedLinks
         }
-        for ((idx, link) in resolvedLinks.withIndex()) {
-            emitStreamLink(callback, link.label, link.streamUrl, link.referer, link.quality, isCasting, prewarm = (idx == 0))
-        }
         return resolvedLinks.isNotEmpty() || anyExternal
     }
 
     private suspend fun resolveServerBatch(
         servers: List<Pair<String, String>>,
         targetData: String,
+        isCasting: Boolean,
+        prewarmed: AtomicBoolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Pair<List<ResolvedLink>, Boolean> {
-        val anyExternal = java.util.concurrent.atomic.AtomicBoolean(false)
+        val anyExternal = AtomicBoolean(false)
         val resolvedLinks = servers.amap { (rawLabel, srcUrl) ->
             val prio = getServerPriority(rawLabel, srcUrl)
             try {
@@ -713,31 +747,44 @@ class YanHH3DProvider : MainAPI() {
                 }
 
                 // 2. StreamC host (AES-GCM hoặc WebView intercept)
-                if (srcUrl.contains("streamc", ignoreCase = true)) {
-                    val streamUrl = resolveStreamcEmbed(srcUrl)
-                    if (streamUrl != null) {
-                        val (label, quality) = classifyServer(rawLabel, srcUrl, streamUrl)
-                        return@amap ResolvedLink(prio, label, streamUrl, srcUrl, quality)
+                val resolved: ResolvedLink? = when {
+                    srcUrl.contains("streamc", ignoreCase = true) -> {
+                        resolveStreamcEmbed(srcUrl)?.let { streamUrl ->
+                            val (label, quality) = classifyServer(rawLabel, srcUrl, streamUrl)
+                            ResolvedLink(prio, label, streamUrl, srcUrl, quality)
+                        }
+                    }
+                    // 3. Nếu là file mp4 trực tiếp (không shortcut .m3u8 vì một số embed như streamrpt1 dùng đuôi .m3u8 nhưng trả HTML)
+                    srcUrl.contains(".mp4", ignoreCase = true) && !srcUrl.contains("streamrpt", ignoreCase = true) -> {
+                        val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
+                        ResolvedLink(prio, label, srcUrl, "$mainUrl/", quality)
+                    }
+                    else -> {
+                        // 4. Fetch trang embed / server để giải mã link
+                        val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 6L).text
+                        if (resText.trimStart().startsWith("#EXTM3U")) {
+                            val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
+                            ResolvedLink(prio, label, srcUrl, "$mainUrl/", quality)
+                        } else {
+                            extractStreamUrlFromHtml(srcUrl, resText)?.let { extracted ->
+                                val (label, quality) = classifyServer(rawLabel, srcUrl, extracted)
+                                ResolvedLink(prio, label, extracted, srcUrl, quality)
+                            }
+                        }
                     }
                 }
 
-                // 3. Nếu là file mp4 trực tiếp (không shortcut .m3u8 vì một số embed như streamrpt1 dùng đuôi .m3u8 nhưng trả HTML)
-                if (srcUrl.contains(".mp4", ignoreCase = true) && !srcUrl.contains("streamrpt", ignoreCase = true)) {
-                    val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
-                    return@amap ResolvedLink(prio, label, srcUrl, "$mainUrl/", quality)
-                }
-
-                // 4. Fetch trang embed / server để giải mã link (timeout 4s để tổng thời gian mở phim ~3-4s)
-                val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 6L).text
-                if (resText.trimStart().startsWith("#EXTM3U")) {
-                    val (label, quality) = classifyServer(rawLabel, srcUrl, srcUrl)
-                    return@amap ResolvedLink(prio, label, srcUrl, "$mainUrl/", quality)
-                }
-
-                val extracted = extractStreamUrlFromHtml(srcUrl, resText)
-                if (extracted != null) {
-                    val (label, quality) = classifyServer(rawLabel, srcUrl, extracted)
-                    return@amap ResolvedLink(prio, label, extracted, srcUrl, quality)
+                if (resolved != null) {
+                    emitStreamLink(
+                        callback,
+                        resolved.label,
+                        resolved.streamUrl,
+                        resolved.referer,
+                        resolved.quality,
+                        isCasting,
+                        prewarm = prewarmed.compareAndSet(false, true)
+                    )
+                    return@amap resolved
                 }
 
                 if (loadExtractor(srcUrl, targetData, subtitleCallback, callback)) {

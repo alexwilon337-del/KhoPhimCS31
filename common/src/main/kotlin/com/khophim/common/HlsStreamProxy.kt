@@ -200,7 +200,7 @@ object HlsStreamProxy {
                     readTimeoutSec = 6L,
                     maxRequestsPerHost = 12
                 ).newBuilder()
-                    .callTimeout(12, TimeUnit.SECONDS)
+                    .callTimeout(22, TimeUnit.SECONDS)
                     .build()
             }
         }
@@ -317,7 +317,7 @@ object HlsStreamProxy {
         session.rewrittenPlaylist?.let { cached ->
             if (session.isVod || session.isMaster) {
                 if (session.segUrls.isNotEmpty() && prefetchLimit > 0) {
-                    triggerPrefetch(session, -1, prefetchLimit)
+                    triggerPrefetch(session, -1, minOf(prefetchLimit, 2))
                 }
                 return cached
             }
@@ -351,7 +351,7 @@ object HlsStreamProxy {
             bytes
         }
         if (session.segUrls.isNotEmpty() && prefetchLimit > 0) {
-            triggerPrefetch(session, -1, prefetchLimit)
+            triggerPrefetch(session, -1, minOf(prefetchLimit, 2))
         }
         return outBytes
     }
