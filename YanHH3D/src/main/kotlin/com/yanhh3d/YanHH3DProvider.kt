@@ -10,6 +10,7 @@ import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -60,6 +61,14 @@ class YanHH3DProvider : MainAPI() {
             .followSslRedirects(false)
             .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(3, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val probeClient: OkHttpClient by lazy {
+        dohClient.newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
             .build()
     }
 
@@ -701,14 +710,14 @@ class YanHH3DProvider : MainAPI() {
         var (resolvedLinks, anyExternal) = resolveServerBatch(
             initialServers, targetData, isCasting, prewarmed, subtitleCallback, callback
         )
-        if (resolvedLinks.isEmpty() && !anyExternal && fastServers.isNotEmpty()) {
+        if ((resolvedLinks.none { it.quality >= Qualities.P1080.value } && !anyExternal && fastServers.isNotEmpty())) {
             val fallbackServers = allServers.filterNot { it in fastServers }
             if (fallbackServers.isNotEmpty()) {
                 val fallbackResult = resolveServerBatch(
                     fallbackServers, targetData, isCasting, prewarmed, subtitleCallback, callback
                 )
-                resolvedLinks = fallbackResult.first
-                anyExternal = fallbackResult.second
+                resolvedLinks = (resolvedLinks + fallbackResult.first).sortedByDescending { it.priority }
+                anyExternal = anyExternal || fallbackResult.second
             }
         }
 
@@ -774,6 +783,14 @@ class YanHH3DProvider : MainAPI() {
                 }
 
                 if (resolved != null) {
+                    val isTikTok = rawLabel.endsWith("-") ||
+                        resolved.streamUrl.contains("tiktok", ignoreCase = true) ||
+                        resolved.label.contains("TikTok CDN", ignoreCase = true)
+                    if (isTikTok && !resolved.streamUrl.contains(".mp4", ignoreCase = true) &&
+                        !isTikTokStreamHealthy(resolved.streamUrl, resolved.referer)
+                    ) {
+                        return@amap null
+                    }
                     emitStreamLink(
                         callback,
                         resolved.label,
@@ -795,5 +812,51 @@ class YanHH3DProvider : MainAPI() {
             }
         }.filterNotNull().sortedByDescending { it.priority }
         return resolvedLinks to anyExternal.get()
+    }
+
+    /** Kiểm tra nhanh phân đoạn đầu của playlist TikTok CDN để loại link bị 404 hoặc ảnh giả 120B. */
+    private suspend fun isTikTokStreamHealthy(streamUrl: String, referer: String): Boolean {
+        val plText = try {
+            http.get(streamUrl, referer = referer, headers = headers, timeout = 4L).text
+        } catch (_: Exception) {
+            return true
+        }
+        if (!plText.contains("#EXTM3U")) return false
+        if (plText.contains("#EXT-X-STREAM-INF")) return true
+
+        val base = streamUrl.toHttpUrlOrNull()
+        val segs = plText.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .map { raw ->
+                if (raw.startsWith("http", ignoreCase = true)) raw else (base?.resolve(raw)?.toString() ?: raw)
+            }
+            .toList()
+        if (segs.isEmpty()) return false
+
+        val checkIndices = if (segs.size > 2) listOf(0, 2) else listOf(0)
+        return withContext(Dispatchers.IO) {
+            for (idx in checkIndices) {
+                try {
+                    val req = Request.Builder()
+                        .url(segs[idx])
+                        .header("User-Agent", CHROME_UA)
+                        .header("Range", "bytes=0-15")
+                        .build()
+                    probeClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@withContext false
+                        val totalLen = resp.header("Content-Range")
+                            ?.substringAfter('/')
+                            ?.trim()
+                            ?.toLongOrNull()
+                            ?: resp.header("Content-Length")?.trim()?.toLongOrNull()
+                            ?: -1L
+                        if (totalLen in 0..1024L) return@withContext false
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            true
+        }
     }
 }

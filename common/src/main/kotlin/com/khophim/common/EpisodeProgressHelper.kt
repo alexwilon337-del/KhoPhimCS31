@@ -9,8 +9,13 @@ import com.lagradost.cloudstream3.ShowStatus
 object EpisodeProgressHelper {
     private val trailerKeywords = listOf("trailer", "sắp chiếu", "sap chieu", "teaser", "preview")
     private val pairRegex = Regex("""(\d+)\s*/\s*(\d+)""")
+    private val rangeRegex = Regex("""\b\d+\s*[~-]\s*(\d+)\b""")
     private val labeledEpRegex = Regex("""(?:tập|tap|ep|episode)\s*(\d+)""", RegexOption.IGNORE_CASE)
     private val firstNumRegex = Regex("""\b(\d+)\b""")
+    private val nonEpUnitRegex = Regex(
+        """^\s*(?:phút|phut|min|mins|minute|minutes|p|h|giờ|gio|hr|hrs|k|gb|mb|fps|hz|bit)\b""",
+        RegexOption.IGNORE_CASE
+    )
 
     data class ProgressResult(
         val showStatus: ShowStatus?,
@@ -29,10 +34,19 @@ object EpisodeProgressHelper {
         pairRegex.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
             return it.takeIf { n -> n > 0 }
         }
+        rangeRegex.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+            return it.takeIf { n -> n > 0 }
+        }
         labeledEpRegex.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
             return it.takeIf { n -> n > 0 }
         }
-        return firstNumRegex.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
+        for (m in firstNumRegex.findAll(clean)) {
+            val tail = clean.substring(m.range.last + 1)
+            if (nonEpUnitRegex.containsMatchIn(tail)) continue
+            val n = m.groupValues[1].toIntOrNull()
+            if (n != null && n > 0) return n
+        }
+        return null
     }
 
     fun resolve(

@@ -98,7 +98,7 @@ object HlsStreamProxy {
 
         fun awaitSegment(): CachedSegment? {
             return try {
-                latch.await(11, TimeUnit.SECONDS)
+                latch.await(24, TimeUnit.SECONDS)
                 if (cancelled.get()) null else data
             } catch (_: InterruptedException) {
                 null
@@ -148,10 +148,11 @@ object HlsStreamProxy {
         fun clearAll() {
             inFlight.values.forEach { it.cancel() }
             inFlight.clear()
-            for (entry in segCache.values) {
-                totalCachedBytes.addAndGet(-entry.data.size.toLong())
+            for (k in segCache.keys.toList()) {
+                segCache.remove(k)?.let { entry ->
+                    totalCachedBytes.addAndGet(-entry.data.size.toLong())
+                }
             }
-            segCache.clear()
             auxCache.clear()
         }
     }
@@ -386,9 +387,13 @@ object HlsStreamProxy {
 
         val isCacheOrFlightHit = session.segCache.containsKey(idx) || session.inFlight.containsKey(idx)
         if (isCacheOrFlightHit) {
-            // Đã có sẵn hoặc đang tải: nếu đoạn 0 chưa tải xong thì chỉ mớm nhẹ tối đa 2 đoạn sau để không giành băng thông
-            val cap = if (idx == 0 && !session.segCache.containsKey(0)) 2 else Int.MAX_VALUE
-            triggerPrefetch(session, idx, maxToSchedule = cap)
+            // Nếu đoạn 0 chưa tải xong thì giữ tối đa 2 luồng tải song song (0 và 1) để đoạn 0 lên hình nhanh nhất
+            if (idx != 0 || session.segCache.containsKey(0)) {
+                triggerPrefetch(session, idx)
+            } else {
+                val room = (2 - session.inFlight.size).coerceAtLeast(0)
+                if (room > 0) triggerPrefetch(session, idx, maxToSchedule = room)
+            }
         } else {
             // Miss (mới mở phim hoặc tua): dọn các phân đoạn ngoài vùng tua trước, ưu tiên tải idx trước rồi mới mở rộng prefetch
             trimSessionState(session, idx, lookaheadFor(session))
@@ -741,7 +746,7 @@ object HlsStreamProxy {
             if (pending.permanentFailure.get()) return null
             if (!pending.cancelled.get()) {
                 val waitedMs = System.currentTimeMillis() - startWaitMs
-                if (waitedMs < 9_000L) {
+                if (waitedMs < 20_000L) {
                     return downloadSegmentWithRetry(session, idx, maxAttempts = 1)
                 }
                 return null
@@ -786,8 +791,13 @@ object HlsStreamProxy {
                 if (pending?.cancelled?.get() == true) return null
                 val raw = res.bytes
                 val offset = findMediaOffset(raw)
-                if (!isTextErrorPayload(raw, offset)) {
+                val dummyImage = offset == 0 && hasImageHeader(raw)
+                if (!dummyImage && !isTextErrorPayload(raw, offset)) {
                     return cacheSegment(session, idx, raw, offset)
+                }
+                if (dummyImage && raw.size < 1024) {
+                    pending?.permanentFailure?.set(true)
+                    return null
                 }
             }
             if (res.permanentError) {
@@ -854,23 +864,25 @@ object HlsStreamProxy {
             prefix.startsWith("{\"status")
     }
 
-    /**
-     * Tìm vị trí bắt đầu luồng MPEG-TS thật sau header ảnh giả (PNG/GIF/JPG/WebP) mà không copy mảng byte.
-     */
-    private fun findMediaOffset(bytes: ByteArray): Int {
-        if (bytes.size < 384) return 0
+    private fun hasImageHeader(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
         val b0 = bytes[0].toInt() and 0xFF
         val b1 = bytes[1].toInt() and 0xFF
         val b2 = bytes[2].toInt() and 0xFF
         val b3 = bytes[3].toInt() and 0xFF
-        val looksLikeImage =
-            (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) || // PNG
-                (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) || // JPEG
-                (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) || // GIF
-                (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46) // RIFF/WebP
-        if (!looksLikeImage) return 0
+        return (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) || // PNG
+            (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) || // JPEG
+            (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) || // GIF
+            (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46) // RIFF/WebP
+    }
 
-        val limit = minOf(16384, bytes.size - 188 - 1)
+    /**
+     * Tìm vị trí bắt đầu luồng MPEG-TS thật sau header ảnh giả (PNG/GIF/JPG/WebP) mà không copy mảng byte.
+     */
+    private fun findMediaOffset(bytes: ByteArray): Int {
+        if (bytes.size < 384 || !hasImageHeader(bytes)) return 0
+
+        val limit = minOf(65536, bytes.size - 188 - 1)
         for (off in 8..limit) {
             if (bytes[off] == 0x47.toByte() && bytes[off + 188] == 0x47.toByte()) {
                 val ok3 = off + 376 >= bytes.size || bytes[off + 376] == 0x47.toByte()

@@ -530,6 +530,7 @@ class NguonCProvider : MainAPI() {
     }
 
     private val embedCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    private val emitLock = Any()
 
     private suspend fun resolveEmbed(embedUrl: String): String? {
         val now = System.currentTimeMillis()
@@ -624,29 +625,34 @@ class NguonCProvider : MainAPI() {
                 } else {
                     HlsStreamProxy.wrapM3u8(m3u8, reqHeaders, optimizedClient, prewarm = prewarmed.compareAndSet(false, true))
                 }
-                callback(
-                    newExtractorLink(
-                        source = name,
-                        name = serverName,
-                        url = playUrl,
-                        type = ExtractorLinkType.M3U8
-                    ) {
-                        this.referer = if (playUrl == m3u8) "$mainUrl/" else ""
-                        this.quality = Qualities.P1080.value
-                        this.headers = if (playUrl == m3u8) reqHeaders else emptyMap()
-                    }
-                )
+                val link = newExtractorLink(
+                    source = name,
+                    name = serverName,
+                    url = playUrl,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = if (playUrl == m3u8) "$mainUrl/" else ""
+                    this.quality = Qualities.P1080.value
+                    this.headers = if (playUrl == m3u8) reqHeaders else emptyMap()
+                }
+                synchronized(emitLock) {
+                    callback(link)
+                }
                 true
             } else if (!embed.isNullOrBlank()) {
-                val streamUrl = resolveEmbed(embed) ?: try {
-                    val resolver = WebViewResolver(
-                        interceptUrl = Regex("""streamc\.xyz/eyJ|\.m3u8"""),
-                        useOkhttp = false,
-                        timeout = 5_000L
-                    )
-                    val intercepted = http.get(embed, referer = "$mainUrl/", interceptor = resolver).url
-                    intercepted.takeIf { it != embed && (it.contains("/eyJ") || it.contains(".m3u8")) }
-                } catch (_: Exception) {
+                val streamUrl = if (embed.contains("streamc", ignoreCase = true)) {
+                    resolveEmbed(embed) ?: try {
+                        val resolver = WebViewResolver(
+                            interceptUrl = Regex("""streamc\.xyz/eyJ|\.m3u8"""),
+                            useOkhttp = false,
+                            timeout = 5_000L
+                        )
+                        val intercepted = http.get(embed, referer = "$mainUrl/", interceptor = resolver).url
+                        intercepted.takeIf { it != embed && (it.contains("/eyJ") || it.contains(".m3u8")) }
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
                     null
                 }
                 if (streamUrl != null) {
@@ -661,18 +667,19 @@ class NguonCProvider : MainAPI() {
                     } else {
                         HlsStreamProxy.wrapM3u8(streamUrl, reqHeaders, optimizedClient, prewarm = prewarmed.compareAndSet(false, true))
                     }
-                    callback(
-                        newExtractorLink(
-                            source = name,
-                            name = "$name • $serverName",
-                            url = playUrl,
-                            type = ExtractorLinkType.M3U8
-                        ) {
-                            this.referer = if (playUrl == streamUrl) embed else ""
-                            this.quality = Qualities.P1080.value
-                            this.headers = if (playUrl == streamUrl) reqHeaders else emptyMap()
-                        }
-                    )
+                    val link = newExtractorLink(
+                        source = name,
+                        name = "$name • $serverName",
+                        url = playUrl,
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = if (playUrl == streamUrl) embed else ""
+                        this.quality = Qualities.P1080.value
+                        this.headers = if (playUrl == streamUrl) reqHeaders else emptyMap()
+                    }
+                    synchronized(emitLock) {
+                        callback(link)
+                    }
                     true
                 } else {
                     loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)

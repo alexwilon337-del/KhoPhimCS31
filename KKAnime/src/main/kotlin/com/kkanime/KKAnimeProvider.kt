@@ -3,6 +3,7 @@ package com.kkanime
 import com.khophim.common.DohDns
 import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
+import com.khophim.common.TmdbCreditsHelper
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTMDbId
@@ -195,20 +196,27 @@ class KKAnimeProvider : MainAPI() {
                 cats.optJSONObject(i)?.str("name")?.let { tags.add(it) }
             }
         }
-        val actors = ArrayList<ActorData>()
+        val rawActorNames = ArrayList<String>()
         movie.optJSONArray("actor")?.let { arr ->
             for (i in 0 until arr.length()) {
                 val a = arr.optString(i).trim()
                 if (a.isNotEmpty() && a != "null" && a != "Đang cập nhật") {
-                    actors.add(ActorData(Actor(a)))
+                    rawActorNames.add(a)
                 }
             }
         }
 
         val tmdbObj = movie.optJSONObject("tmdb")
         val tmdbId = tmdbObj?.str("id")?.toIntOrNull()?.takeIf { it > 0 }
+        val tmdbType = tmdbObj?.str("type")?.lowercase()
         val seasonHint = tmdbObj?.optInt("season", 0)?.takeIf { it > 0 } ?: 1
         val imdbId = movie.optJSONObject("imdb")?.str("id")?.takeIf { it.startsWith("tt") }
+        val actors = TmdbCreditsHelper.fetchCast(
+            http = http,
+            tmdbId = tmdbId ?: 0,
+            isMovie = (tmdbType == "movie" || movie.str("type") == "single"),
+            fallbackNames = rawActorNames
+        )
 
         val subMap = LinkedHashMap<String, Pair<String, JSONArray>>()
         val dubMap = LinkedHashMap<String, Pair<String, JSONArray>>()
