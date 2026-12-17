@@ -591,14 +591,13 @@ class YanHH3DProvider : MainAPI() {
         } else {
             streamUrl
         }
+        val link = newExtractorLink(name, "$name • $label", playUrl, type) {
+            this.referer = if (playUrl == streamUrl) effectiveReferer else ""
+            this.quality = quality
+            this.headers = if (playUrl == streamUrl) reqHeaders else emptyMap()
+        }
         synchronized(emitLock) {
-            callback(
-                newExtractorLink(name, "$name • $label", playUrl, type) {
-                    this.referer = if (playUrl == streamUrl) effectiveReferer else ""
-                    this.quality = quality
-                    this.headers = if (playUrl == streamUrl) reqHeaders else emptyMap()
-                }
-            )
+            callback(link)
         }
     }
 
