@@ -165,7 +165,8 @@ object HlsStreamProxy {
         upstreamUrl: String,
         headers: Map<String, String>,
         baseClient: OkHttpClient,
-        prewarm: Boolean = false
+        prewarm: Boolean = false,
+        prefetchedPlaylist: String? = null
     ): String {
         if (!upstreamUrl.startsWith("http", ignoreCase = true)) return upstreamUrl
         return try {
@@ -174,8 +175,16 @@ object HlsStreamProxy {
             val port = listenPort
             if (port <= 0) return upstreamUrl
             val sid = registerSession(upstreamUrl, headers)
+            val session = sessions[sid]
+            if (session != null && !prefetchedPlaylist.isNullOrBlank() && prefetchedPlaylist.contains("#EXTM3U")) {
+                synchronized(session.playlistLock) {
+                    if (session.rewrittenPlaylist == null) {
+                        seedPlaylistLocked(session, upstreamUrl, prefetchedPlaylist)
+                    }
+                }
+            }
             if (prewarm) {
-                // Hủy tải trước và dọn cache RAM của các luồng cũ để dành toàn bộ băng thông + 28MB cho luồng mới
+                // Hủy tải trước và dọn cache RAM của các luồng cũ để dành toàn bộ băng thông + 32MB cho luồng mới
                 for ((otherId, otherSession) in sessions) {
                     if (otherId != sid) {
                         otherSession.clearAll()
@@ -314,6 +323,19 @@ object HlsStreamProxy {
         }
     }
 
+    private fun seedPlaylistLocked(session: PlaylistSession, finalUrl: String, rawText: String): ByteArray {
+        val prevUrls = session.segUrls
+        val rewritten = rewritePlaylist(session, rawText, finalUrl)
+        if (!session.isVod && !session.isMaster && prevUrls.isNotEmpty() && prevUrls != session.segUrls) {
+            session.clearAll()
+        }
+        val bytes = rewritten.toByteArray(Charsets.UTF_8)
+        if (session.isVod || session.isMaster) {
+            session.rewrittenPlaylist = bytes
+        }
+        return bytes
+    }
+
     private fun loadAndRewritePlaylist(session: PlaylistSession, prefetchLimit: Int = Int.MAX_VALUE): ByteArray? {
         session.rewrittenPlaylist?.let { cached ->
             if (session.isVod || session.isMaster) {
@@ -340,16 +362,7 @@ object HlsStreamProxy {
             val rawBytes = finalResult.bytes ?: return null
             val rawText = rawBytes.toString(Charsets.UTF_8)
             if (!rawText.contains("#EXTM3U")) return null
-            val prevUrls = session.segUrls
-            val rewritten = rewritePlaylist(session, rawText, finalResult.finalUrl)
-            if (!session.isVod && !session.isMaster && prevUrls.isNotEmpty() && prevUrls != session.segUrls) {
-                session.clearAll()
-            }
-            val bytes = rewritten.toByteArray(Charsets.UTF_8)
-            if (session.isVod || session.isMaster) {
-                session.rewrittenPlaylist = bytes
-            }
-            bytes
+            seedPlaylistLocked(session, finalResult.finalUrl, rawText)
         }
         if (session.segUrls.isNotEmpty() && prefetchLimit > 0) {
             triggerPrefetch(session, -1, minOf(prefetchLimit, 2))

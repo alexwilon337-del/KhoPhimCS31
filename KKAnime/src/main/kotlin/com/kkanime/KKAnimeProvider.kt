@@ -1,14 +1,19 @@
 package com.kkanime
 
+import com.khophim.common.AnimeMappingHelper
+import com.khophim.common.CHROME_UA
 import com.khophim.common.DohDns
+import com.khophim.common.DomainUpdater
 import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
 import com.khophim.common.TmdbCreditsHelper
+import com.khophim.common.applySkipSyncIds
+import com.khophim.common.str
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
-import com.lagradost.cloudstream3.LoadResponse.Companion.addTMDbId
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,9 +22,6 @@ import java.net.URLEncoder
 class KKAnimeProvider : MainAPI() {
 
     companion object {
-        private const val CHROME_UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         private const val DEFAULT_CDN_IMAGE = "https://phimimg.com"
     }
 
@@ -34,13 +36,7 @@ class KKAnimeProvider : MainAPI() {
         TvType.TvSeries
     )
 
-    private val domainConfigUrl =
-        "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/master/domains.json"
-    private val domainConfigKey = "kkanime"
-    @Volatile
-    private var lastDomainCheck = 0L
-
-    private val domainCheckLock = Any()
+    private val domainUpdater = DomainUpdater("kkanime")
 
     private val optimizedClient: OkHttpClient by lazy {
         DohDns.buildOptimizedClient(app.baseClient)
@@ -55,11 +51,6 @@ class KKAnimeProvider : MainAPI() {
         "Accept" to "application/json"
     )
 
-    private fun JSONObject.str(key: String): String? {
-        if (isNull(key)) return null
-        return optString(key).trim().takeIf { it.isNotEmpty() }
-    }
-
     private fun resolveImage(raw: String?, cdnBase: String): String? {
         val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         return when {
@@ -69,26 +60,8 @@ class KKAnimeProvider : MainAPI() {
         }
     }
 
-    private suspend fun ensureDomain(force: Boolean = false) {
-        val now = System.currentTimeMillis()
-        synchronized(domainCheckLock) {
-            if (!force) {
-                if (lastDomainCheck == 0L) lastDomainCheck = now
-                return
-            }
-            if (now - lastDomainCheck < 60 * 1000L) return
-            lastDomainCheck = now
-        }
-        try {
-            val cfg = http.get("$domainConfigUrl?t=$now", timeout = 3L)
-                .parsedSafe<Map<String, String>>()
-            val d = cfg?.get(domainConfigKey)?.trim()?.trimEnd('/')
-            if (!d.isNullOrBlank() && d.startsWith("http")) {
-                mainUrl = d
-            }
-        } catch (_: Exception) {
-        }
-    }
+    private suspend fun ensureDomain(force: Boolean = false) =
+        domainUpdater.ensure(http, force) { mainUrl = it }
 
     override val mainPage = mainPageOf(
         "danh-sach/hoat-hinh" to "Hoạt Hình Mới",
@@ -195,12 +168,20 @@ class KKAnimeProvider : MainAPI() {
         val tmdbType = tmdbObj?.str("type")?.lowercase()
         val seasonHint = tmdbObj?.optInt("season", 0)?.takeIf { it > 0 } ?: 1
         val imdbId = movie.optJSONObject("imdb")?.str("id")?.takeIf { it.startsWith("tt") }
-        val actors = TmdbCreditsHelper.fetchCast(
-            http = http,
-            tmdbId = tmdbId ?: 0,
-            isMovie = (tmdbType == "movie" || movie.str("type") == "single"),
-            fallbackNames = rawActorNames
-        )
+        val (actors, animeIds) = coroutineScope {
+            val castJob = async {
+                TmdbCreditsHelper.fetchCast(
+                    http = http,
+                    tmdbId = tmdbId ?: 0,
+                    isMovie = (tmdbType == "movie" || movie.str("type") == "single"),
+                    fallbackNames = rawActorNames
+                )
+            }
+            val idJob = async {
+                AnimeMappingHelper.fetchByTmdb(http, tmdbId ?: 0)
+            }
+            castJob.await() to idJob.await()
+        }
 
         val subMap = LinkedHashMap<String, Pair<String, JSONArray>>()
         val dubMap = LinkedHashMap<String, Pair<String, JSONArray>>()
@@ -250,8 +231,7 @@ class KKAnimeProvider : MainAPI() {
                 this.year = year
                 this.tags = tags
                 this.actors = actors
-                if (imdbId != null) addImdbId(imdbId)
-                if (tmdbId != null) addTMDbId(tmdbId.toString())
+                applySkipSyncIds(tmdbId ?: 0, imdbId, animeIds)
             }
         }
 
@@ -303,8 +283,7 @@ class KKAnimeProvider : MainAPI() {
             this.tags = tags
             this.actors = actors
             this.showStatus = progress.showStatus
-            if (imdbId != null) addImdbId(imdbId)
-            if (tmdbId != null) addTMDbId(tmdbId.toString())
+            applySkipSyncIds(tmdbId ?: 0, imdbId, animeIds)
             if (dubEpisodes.isNotEmpty()) addEpisodes(DubStatus.Dubbed, dubEpisodes)
             if (subEpisodes.isNotEmpty()) addEpisodes(DubStatus.Subbed, subEpisodes)
         }

@@ -1,0 +1,261 @@
+package com.khophim.common
+
+import android.util.Base64
+import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.LoadResponse.Companion.addAniListId
+import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
+import com.lagradost.cloudstream3.LoadResponse.Companion.addMalId
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTMDbId
+import com.lagradost.cloudstream3.network.WebViewResolver
+import com.lagradost.nicehttp.Requests
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+const val CHROME_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+/** Đọc chuỗi JSON an toàn, lọc bỏ rỗng và giá trị `"null"`. */
+fun JSONObject.str(key: String): String? {
+    if (isNull(key)) return null
+    val v = optString(key).trim()
+    return v.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+}
+
+/** Tự động cập nhật domain mới nhất từ `bit.ly` (nếu có) hoặc `domains.json` với khóa 60 giây. */
+class DomainUpdater(
+    private val configKey: String,
+    private val shortLinkUrl: String? = null
+) {
+    private val domainConfigUrl =
+        "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/master/domains.json"
+    private val lock = Any()
+
+    @Volatile
+    private var lastCheck = 0L
+
+    private fun extractOrigin(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        return Regex("""^(https?://[^/?#]+)""", RegexOption.IGNORE_CASE)
+            .find(url.trim())
+            ?.groupValues?.getOrNull(1)
+            ?.trimEnd('/')
+    }
+
+    suspend fun ensure(
+        http: Requests,
+        force: Boolean = false,
+        noRedirectClient: OkHttpClient? = null,
+        onResolved: (String) -> Unit
+    ) {
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            if (!force) {
+                if (lastCheck == 0L) lastCheck = now
+                return
+            }
+            if (now - lastCheck < 60 * 1000L) return
+            lastCheck = now
+        }
+
+        if (!shortLinkUrl.isNullOrBlank() && noRedirectClient != null) {
+            val fromShortLink = try {
+                withContext(Dispatchers.IO) {
+                    val req = Request.Builder()
+                        .url(shortLinkUrl)
+                        .header("User-Agent", CHROME_UA)
+                        .build()
+                    noRedirectClient.newCall(req).execute().use { resp ->
+                        extractOrigin(resp.header("Location"))
+                    }
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (!fromShortLink.isNullOrBlank() && !fromShortLink.contains("bit.ly", ignoreCase = true)) {
+                onResolved(fromShortLink)
+                return
+            }
+        }
+
+        try {
+            val cfg = http.get("$domainConfigUrl?t=$now", timeout = 4L)
+                .parsedSafe<Map<String, String>>()
+            val resolved = extractOrigin(cfg?.get(configKey))
+            if (!resolved.isNullOrBlank()) {
+                onResolved(resolved)
+            }
+        } catch (_: Exception) {
+        }
+    }
+}
+
+/** Giải mã playlist AES-256-GCM của host `streamc`, kèm cache 45 phút và fallback WebView. */
+object StreamcDecryptor {
+    private const val CACHE_TTL_MS = 45 * 60 * 1000L
+    private const val MAX_CACHE = 120
+    private val embedCache = ConcurrentHashMap<String, Pair<Long, String>>()
+
+    fun decodeBase64Bytes(b64: String): ByteArray {
+        return try {
+            Base64.decode(b64, Base64.DEFAULT)
+        } catch (_: Throwable) {
+            java.util.Base64.getDecoder().decode(b64)
+        }
+    }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val len = hex.length
+        val data = ByteArray(len / 2)
+        for (i in 0 until len step 2) {
+            data[i / 2] =
+                ((Character.digit(hex[i], 16) shl 4) + Character.digit(hex[i + 1], 16)).toByte()
+        }
+        return data
+    }
+
+    suspend fun resolve(http: Requests, embedUrl: String, mainUrl: String): String? {
+        val now = System.currentTimeMillis()
+        embedCache[embedUrl]?.let { (ts, cached) ->
+            if (now - ts < CACHE_TTL_MS) return cached
+        }
+
+        val decrypted = try {
+            val host = if (embedUrl.contains("/embed.php")) {
+                embedUrl.substringBefore("/embed.php")
+            } else {
+                Regex("""^(https?://[^/]+)""").find(embedUrl)?.groupValues?.getOrNull(1) ?: embedUrl
+            }
+            val postBody = JSONObject().apply {
+                put("action", "bootstrap")
+                put("referrer", "$mainUrl/")
+                put("frame_origins", JSONArray().put(mainUrl))
+                put("request_grant", true)
+                put("playlist_format", "hls")
+                put("pretty_url", true)
+                put("path_chunks", true)
+                put("bootstrap_format", "aesgcm-v1")
+            }.toString().toRequestBody("application/json".toMediaTypeOrNull())
+
+            val res = http.post(
+                embedUrl,
+                headers = mapOf(
+                    "Accept" to "application/json, */*",
+                    "Origin" to host,
+                    "User-Agent" to CHROME_UA
+                ),
+                referer = embedUrl,
+                requestBody = postBody,
+                timeout = 5L
+            ).text
+
+            val envelope = JSONObject(res)
+            if (envelope.optString("format") == "aesgcm-v1") {
+                val ivHex = envelope.optString("iv")
+                val dataB64 = envelope.optString("data")
+                if (ivHex.isNotEmpty() && dataB64.isNotEmpty()) {
+                    val aad = "stream-bootstrap-v1\n$embedUrl".toByteArray(Charsets.UTF_8)
+                    val key = MessageDigest.getInstance("SHA-256").digest(aad)
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(
+                        Cipher.DECRYPT_MODE,
+                        SecretKeySpec(key, "AES"),
+                        GCMParameterSpec(128, hexToBytes(ivHex))
+                    )
+                    cipher.updateAAD(aad)
+                    val decryptedJson = JSONObject(
+                        String(cipher.doFinal(decodeBase64Bytes(dataB64)), Charsets.UTF_8)
+                    )
+                    decryptedJson.optJSONObject("preissued")
+                        ?.optString("playlist")
+                        ?.takeIf { it.isNotBlank() }
+                } else null
+            } else null
+        } catch (_: Exception) {
+            null
+        }
+
+        val resolved = decrypted ?: try {
+            val resolver = WebViewResolver(
+                interceptUrl = Regex("""(?:streamc|m3u8|/eyJ)"""),
+                useOkhttp = false,
+                timeout = 4_000L
+            )
+            val intercepted = http.get(embedUrl, referer = "$mainUrl/", interceptor = resolver).url
+            intercepted.takeIf { it != embedUrl && (it.contains("/eyJ") || it.contains(".m3u8")) }
+        } catch (_: Exception) {
+            null
+        }
+
+        if (resolved != null) {
+            if (embedCache.size >= MAX_CACHE) embedCache.clear()
+            embedCache[embedUrl] = now to resolved
+        }
+        return resolved
+    }
+}
+
+/** Ánh xạ nhanh TMDB ID -> MAL/AniList/IMDb ID để kích hoạt Cloudstream AniSkip / TheIntroDB cho Anime. */
+object AnimeMappingHelper {
+    private const val CACHE_TTL_MS = 60 * 60 * 1000L
+    private const val MAX_CACHE = 200
+
+    data class ExternalIds(
+        val malId: Int? = null,
+        val aniListId: Int? = null,
+        val imdbId: String? = null
+    )
+
+    private val cache = ConcurrentHashMap<Int, Pair<Long, ExternalIds>>()
+
+    suspend fun fetchByTmdb(http: Requests, tmdbId: Int): ExternalIds {
+        if (tmdbId <= 0) return ExternalIds()
+        val now = System.currentTimeMillis()
+        cache[tmdbId]?.let { (ts, cached) ->
+            if (now - ts < CACHE_TTL_MS) return cached
+        }
+
+        val resolved = try {
+            val text = http.get("https://api.ani.zip/mappings?themoviedb_id=$tmdbId", timeout = 2L).text
+            val mappings = JSONObject(text).optJSONObject("mappings")
+            ExternalIds(
+                malId = mappings?.optInt("mal_id", 0)?.takeIf { it > 0 },
+                aniListId = mappings?.optInt("anilist_id", 0)?.takeIf { it > 0 },
+                imdbId = mappings?.str("imdb_id")?.takeIf { it.startsWith("tt") }
+            )
+        } catch (_: Exception) {
+            ExternalIds()
+        }
+
+        if (resolved.malId != null || resolved.aniListId != null || resolved.imdbId != null) {
+            if (cache.size >= MAX_CACHE) {
+                cache.entries.sortedBy { it.value.first }.take(50).forEach { cache.remove(it.key) }
+            }
+            cache[tmdbId] = now to resolved
+        }
+        return resolved
+    }
+}
+
+fun LoadResponse.applySkipSyncIds(
+    tmdbId: Int = 0,
+    imdbId: String? = null,
+    animeIds: AnimeMappingHelper.ExternalIds? = null
+) {
+    val effectiveImdb = imdbId?.takeIf { it.startsWith("tt") } ?: animeIds?.imdbId
+    if (!effectiveImdb.isNullOrBlank()) addImdbId(effectiveImdb)
+    if (tmdbId > 0) addTMDbId(tmdbId.toString())
+    animeIds?.malId?.let { addMalId(it) }
+    animeIds?.aniListId?.let { addAniListId(it) }
+}

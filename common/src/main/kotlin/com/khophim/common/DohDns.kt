@@ -33,6 +33,8 @@ object DohDns : Dns {
     @Volatile
     private var upstreamFallbackDns: Dns? = null
 
+    private val sharedConnectionPool = ConnectionPool(16, 3, TimeUnit.MINUTES)
+
     private val dohQueryClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .dns(Dns.SYSTEM)
@@ -184,7 +186,7 @@ object DohDns : Dns {
         return baseClient.newBuilder()
             .dns(this)
             .dispatcher(dispatcher)
-            .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
+            .connectionPool(sharedConnectionPool)
             .pingInterval(20, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)

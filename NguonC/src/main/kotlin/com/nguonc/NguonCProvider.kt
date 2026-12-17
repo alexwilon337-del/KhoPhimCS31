@@ -1,44 +1,30 @@
 package com.nguonc
 
-import android.util.Base64
+import com.khophim.common.AnimeMappingHelper
+import com.khophim.common.CHROME_UA
 import com.khophim.common.DohDns
+import com.khophim.common.DomainUpdater
 import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
+import com.khophim.common.StreamcDecryptor
 import com.khophim.common.TmdbCreditsHelper
+import com.khophim.common.applySkipSyncIds
+import com.khophim.common.str
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
-import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import okhttp3.OkHttpClient
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
-import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
-import javax.crypto.Cipher
-import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 // Nguồn C (phim.nguonc.com) - dùng API JSON công khai, không cần đăng ký hay khóa API.
 class NguonCProvider : MainAPI() {
 
-    companion object {
-        private const val CHROME_UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    }
-
     override var mainUrl = "https://phim.nguonc.com"
-    private val domainConfigUrl =
-        "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/master/domains.json"
-    private val domainConfigKey = "nguonc"
-    @Volatile
-    private var lastDomainCheck = 0L
-
-    private val domainCheckLock = Any()
+    private val domainUpdater = DomainUpdater("nguonc")
     override var name = "NguonC"
     override var lang = "vi"
     override val hasMainPage = true
@@ -86,32 +72,8 @@ class NguonCProvider : MainAPI() {
         Requests(optimizedClient)
     }
 
-    // Đọc chuỗi từ JSON, trả về null nếu rỗng hoặc là null
-    private fun JSONObject.str(key: String): String? {
-        if (isNull(key)) return null
-        return optString(key).trim().takeIf { it.isNotEmpty() }
-    }
-
-    private suspend fun ensureDomain(force: Boolean = false) {
-        val now = System.currentTimeMillis()
-        synchronized(domainCheckLock) {
-            if (!force) {
-                if (lastDomainCheck == 0L) lastDomainCheck = now
-                return
-            }
-            if (now - lastDomainCheck < 60 * 1000L) return
-            lastDomainCheck = now
-        }
-        try {
-            val cfg = http.get("$domainConfigUrl?t=$now", timeout = 3L)
-                .parsedSafe<Map<String, String>>()
-            val d = cfg?.get(domainConfigKey)?.trim()?.trimEnd('/')
-            if (!d.isNullOrBlank() && d.startsWith("http")) {
-                mainUrl = d
-            }
-        } catch (_: Exception) {
-        }
-    }
+    private suspend fun ensureDomain(force: Boolean = false) =
+        domainUpdater.ensure(http, force) { mainUrl = it }
 
     // Gọi API, lỗi thì thử cập nhật domain từ domains.json rồi thử lại 1 lần
     private suspend fun apiGet(path: String): JSONObject? {
@@ -132,6 +94,7 @@ class NguonCProvider : MainAPI() {
         val tmdbId: Int = 0,
         val tmdbType: String? = null,
         val imdbId: String? = null,
+        val animeIds: AnimeMappingHelper.ExternalIds? = null,
         val engName: String? = null,
         val japName: String? = null
     )
@@ -158,19 +121,28 @@ class NguonCProvider : MainAPI() {
 
     private suspend fun resolveMeta(
         movie: JSONObject,
-        fallbackCasts: List<String>
+        fallbackCasts: List<String>,
+        isAnime: Boolean
     ): ResolvedMeta {
         val origName = movie.str("original_name")
         val tmdbObj = movie.optJSONObject("tmdb")
         val tmdbId = tmdbObj?.optInt("id", 0) ?: 0
         val tmdbType = tmdbObj?.str("type")?.lowercase()
         val imdbId = movie.optJSONObject("imdb")?.str("id")?.takeIf { it.startsWith("tt") }
-        val actors = TmdbCreditsHelper.fetchCast(
-            http = http,
-            tmdbId = tmdbId,
-            isMovie = (tmdbType == "movie"),
-            fallbackNames = fallbackCasts
-        )
+        val (actors, animeIds) = coroutineScope {
+            val castJob = async {
+                TmdbCreditsHelper.fetchCast(
+                    http = http,
+                    tmdbId = tmdbId,
+                    isMovie = (tmdbType == "movie"),
+                    fallbackNames = fallbackCasts
+                )
+            }
+            val idJob = async {
+                if (isAnime && tmdbId > 0) AnimeMappingHelper.fetchByTmdb(http, tmdbId) else null
+            }
+            castJob.await() to idJob.await()
+        }
 
         val engName = origName?.takeIf { isMostlyAsciiLatin(it) }
         val japName = origName?.takeIf { !isMostlyAsciiLatin(it) }
@@ -180,23 +152,14 @@ class NguonCProvider : MainAPI() {
             tmdbId = tmdbId,
             tmdbType = tmdbType,
             imdbId = imdbId,
+            animeIds = animeIds,
             engName = engName,
             japName = japName
         )
     }
 
     private fun LoadResponse.applyMetadataIds(meta: ResolvedMeta) {
-        if (!meta.imdbId.isNullOrBlank()) {
-            addImdbId(meta.imdbId)
-        }
-        if (meta.tmdbId > 0) {
-            val prefix = LoadResponse.simklIdPrefix
-            LoadResponse.addIdToString(
-                this.syncData[prefix],
-                SimklSyncServices.Tmdb,
-                meta.tmdbId.toString()
-            )?.let { this.syncData[prefix] = it }
-        }
+        applySkipSyncIds(meta.tmdbId, meta.imdbId, meta.animeIds)
     }
 
     private fun kindOf(text: String): String {
@@ -421,7 +384,8 @@ class NguonCProvider : MainAPI() {
 
         val meta = resolveMeta(
             movie = movie,
-            fallbackCasts = rawActors
+            fallbackCasts = rawActors,
+            isAnime = isAnimeHint
         )
 
         val isAnime = isAnimeHint
@@ -512,89 +476,7 @@ class NguonCProvider : MainAPI() {
 
     // ---------- Lấy link phát ----------
 
-    private fun hexToBytes(hex: String): ByteArray {
-        val len = hex.length
-        val data = ByteArray(len / 2)
-        for (i in 0 until len step 2) {
-            data[i / 2] = ((Character.digit(hex[i], 16) shl 4) + Character.digit(hex[i + 1], 16)).toByte()
-        }
-        return data
-    }
-
-    private fun decodeBase64(base64: String): ByteArray {
-        return try {
-            Base64.decode(base64, Base64.DEFAULT)
-        } catch (e: Throwable) {
-            java.util.Base64.getDecoder().decode(base64)
-        }
-    }
-
-    private val embedCache = ConcurrentHashMap<String, Pair<Long, String>>()
     private val emitLock = Any()
-
-    private suspend fun resolveEmbed(embedUrl: String): String? {
-        val now = System.currentTimeMillis()
-        embedCache[embedUrl]?.let { (ts, cachedUrl) ->
-            if (now - ts < 45 * 60 * 1000L) return cachedUrl
-        }
-        return try {
-            val host = Regex("""^(https?://[^/]+)""").find(embedUrl)?.groupValues?.getOrNull(1)
-                ?: embedUrl.substringBefore("/embed.php")
-            val postBody = JSONObject().apply {
-                put("action", "bootstrap")
-                put("referrer", "$mainUrl/")
-                put("frame_origins", JSONArray().put(mainUrl))
-                put("request_grant", true)
-                put("playlist_format", "hls")
-                put("pretty_url", true)
-                put("path_chunks", true)
-                put("bootstrap_format", "aesgcm-v1")
-            }.toString()
-
-            val mediaType = "application/json".toMediaTypeOrNull()
-            val requestBody = postBody.toRequestBody(mediaType)
-
-            val res = http.post(
-                embedUrl,
-                headers = mapOf(
-                    "Accept" to "application/json, */*",
-                    "Origin" to host,
-                    "User-Agent" to CHROME_UA
-                ),
-                referer = embedUrl,
-                requestBody = requestBody,
-                timeout = 6L
-            ).text
-
-            val envelope = JSONObject(res)
-            if (envelope.optString("format") != "aesgcm-v1") return null
-            val ivHex = envelope.optString("iv")
-            val dataB64 = envelope.optString("data")
-            if (ivHex.isEmpty() || dataB64.isEmpty()) return null
-
-            val aad = "stream-bootstrap-v1\n$embedUrl".toByteArray(Charsets.UTF_8)
-            val key = MessageDigest.getInstance("SHA-256").digest(aad)
-            val iv = hexToBytes(ivHex)
-            val ciphertextWithTag = decodeBase64(dataB64)
-
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            val keySpec = SecretKeySpec(key, "AES")
-            val gcmSpec = GCMParameterSpec(128, iv)
-            cipher.init(Cipher.DECRYPT_MODE, keySpec, gcmSpec)
-            cipher.updateAAD(aad)
-            val decryptedBytes = cipher.doFinal(ciphertextWithTag)
-            val decryptedJson = JSONObject(String(decryptedBytes, Charsets.UTF_8))
-
-            val playlist = decryptedJson.optJSONObject("preissued")?.optString("playlist")?.takeIf { it.isNotBlank() }
-            if (playlist != null) {
-                if (embedCache.size >= 120) embedCache.clear()
-                embedCache[embedUrl] = now to playlist
-            }
-            playlist
-        } catch (e: Exception) {
-            null
-        }
-    }
 
     override suspend fun loadLinks(
         data: String,
@@ -641,17 +523,7 @@ class NguonCProvider : MainAPI() {
                 true
             } else if (!embed.isNullOrBlank()) {
                 val streamUrl = if (embed.contains("streamc", ignoreCase = true)) {
-                    resolveEmbed(embed) ?: try {
-                        val resolver = WebViewResolver(
-                            interceptUrl = Regex("""streamc\.xyz/eyJ|\.m3u8"""),
-                            useOkhttp = false,
-                            timeout = 5_000L
-                        )
-                        val intercepted = http.get(embed, referer = "$mainUrl/", interceptor = resolver).url
-                        intercepted.takeIf { it != embed && (it.contains("/eyJ") || it.contains(".m3u8")) }
-                    } catch (_: Exception) {
-                        null
-                    }
+                    StreamcDecryptor.resolve(http, embed, mainUrl)
                 } else {
                     null
                 }

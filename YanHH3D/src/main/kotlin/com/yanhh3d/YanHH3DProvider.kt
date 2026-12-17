@@ -1,40 +1,30 @@
 package com.yanhh3d
 
-import android.util.Base64
+import com.khophim.common.CHROME_UA
 import com.khophim.common.DohDns
+import com.khophim.common.DomainUpdater
 import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
+import com.khophim.common.StreamcDecryptor
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import javax.crypto.Cipher
-import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 class YanHH3DProvider : MainAPI() {
-
-    companion object {
-        private const val CHROME_UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    }
 
     override var mainUrl = "https://yanhh3d.you"
     override var name = "YanHH3D"
@@ -42,14 +32,7 @@ class YanHH3DProvider : MainAPI() {
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Anime, TvType.Movie, TvType.TvSeries)
 
-    private val shortLinkUrl = "https://bit.ly/yanhh3d"
-    private val domainConfigUrl =
-        "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/master/domains.json"
-    private val domainConfigKey = "yanhh3d"
-    @Volatile
-    private var lastDomainCheck = 0L
-
-    private val domainCheckLock = Any()
+    private val domainUpdater = DomainUpdater("yanhh3d", shortLinkUrl = "https://bit.ly/yanhh3d")
 
     private val dohClient: OkHttpClient by lazy {
         DohDns.buildOptimizedClient(app.baseClient)
@@ -76,12 +59,6 @@ class YanHH3DProvider : MainAPI() {
         Requests(dohClient)
     }
 
-    private fun extractOrigin(url: String?): String? {
-        if (url.isNullOrBlank()) return null
-        val m = Regex("""^(https?://[^/?#]+)""", RegexOption.IGNORE_CASE).find(url.trim())
-        return m?.groupValues?.getOrNull(1)?.trimEnd('/')
-    }
-
     private fun normalizeDomainUrl(url: String): String {
         return url.replace(
             Regex("""^https?://(?:www\.)?yanhh[^/]*\.[^/]+""", RegexOption.IGNORE_CASE),
@@ -89,49 +66,8 @@ class YanHH3DProvider : MainAPI() {
         )
     }
 
-    private suspend fun ensureDomain(force: Boolean = false) {
-        val now = System.currentTimeMillis()
-        // Chỉ chặn kiểm tra tên miền khi buộc (lúc request lỗi), tránh làm chậm lần mở đầu tiên
-        synchronized(domainCheckLock) {
-            if (!force) {
-                if (lastDomainCheck == 0L) lastDomainCheck = now
-                return
-            }
-            if (now - lastDomainCheck < 60 * 1000L) return
-            lastDomainCheck = now
-        }
-
-        // 1. Ưu tiên lấy tên miền mới nhất từ link rút gọn chính thức bit.ly/yanhh3d
-        val fromShortLink = try {
-            withContext(Dispatchers.IO) {
-                val req = Request.Builder()
-                    .url(shortLinkUrl)
-                    .header("User-Agent", CHROME_UA)
-                    .build()
-                noRedirectClient.newCall(req).execute().use { resp ->
-                    val loc = resp.header("Location")
-                    extractOrigin(loc)
-                }
-            }
-        } catch (_: Exception) {
-            null
-        }
-        if (!fromShortLink.isNullOrBlank() && !fromShortLink.contains("bit.ly", ignoreCase = true)) {
-            mainUrl = fromShortLink
-            return
-        }
-
-        // 2. Fallback sang domains.json trên GitHub
-        try {
-            val cfg = http.get("$domainConfigUrl?t=$now", timeout = 4L)
-                .parsedSafe<Map<String, String>>()
-            val d = extractOrigin(cfg?.get(domainConfigKey))
-            if (!d.isNullOrBlank()) {
-                mainUrl = d
-            }
-        } catch (_: Exception) {
-        }
-    }
+    private suspend fun ensureDomain(force: Boolean = false) =
+        domainUpdater.ensure(http, force, noRedirectClient) { mainUrl = it }
 
     private val headers get() = mapOf(
         "User-Agent" to CHROME_UA,
@@ -249,7 +185,7 @@ class YanHH3DProvider : MainAPI() {
 
         val watchDocs = watchUrls.amap { watchUrl ->
             try {
-                if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers, timeout = 12L).document
+                if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers, timeout = 15L).document
             } catch (_: Exception) {
                 null
             }
@@ -350,26 +286,8 @@ class YanHH3DProvider : MainAPI() {
         }
     }
 
-    private fun decodeBase64Bytes(b64: String): ByteArray {
-        return try {
-            Base64.decode(b64, Base64.DEFAULT)
-        } catch (_: Throwable) {
-            java.util.Base64.getDecoder().decode(b64)
-        }
-    }
-
     private fun decodeBase64(b64: String): String =
-        String(decodeBase64Bytes(b64), Charsets.UTF_8)
-
-    private fun hexToBytes(hex: String): ByteArray {
-        val len = hex.length
-        val data = ByteArray(len / 2)
-        for (i in 0 until len step 2) {
-            data[i / 2] =
-                ((Character.digit(hex[i], 16) shl 4) + Character.digit(hex[i + 1], 16)).toByte()
-        }
-        return data
-    }
+        String(StreamcDecryptor.decodeBase64Bytes(b64), Charsets.UTF_8)
 
     private fun cleanStreamUrl(raw: String): String {
         return raw.trim()
@@ -458,76 +376,6 @@ class YanHH3DProvider : MainAPI() {
         return Pair(serverLabel, finalQuality)
     }
 
-    private suspend fun resolveStreamcEmbed(embedUrl: String): String? {
-        val decrypted = try {
-            val host = if (embedUrl.contains("/embed.php")) {
-                embedUrl.substringBefore("/embed.php")
-            } else {
-                Regex("""^(https?://[^/]+)""").find(embedUrl)?.groupValues?.getOrNull(1) ?: embedUrl
-            }
-            val postBody = JSONObject().apply {
-                put("action", "bootstrap")
-                put("referrer", "$mainUrl/")
-                put("frame_origins", JSONArray().put(mainUrl))
-                put("request_grant", true)
-                put("playlist_format", "hls")
-                put("pretty_url", true)
-                put("path_chunks", true)
-                put("bootstrap_format", "aesgcm-v1")
-            }.toString().toRequestBody("application/json".toMediaTypeOrNull())
-
-            val res = http.post(
-                embedUrl,
-                headers = mapOf(
-                    "Accept" to "application/json, */*",
-                    "Origin" to host,
-                    "User-Agent" to CHROME_UA
-                ),
-                referer = embedUrl,
-                requestBody = postBody,
-                timeout = 4L
-            ).text
-
-            val envelope = JSONObject(res)
-            if (envelope.optString("format") == "aesgcm-v1") {
-                val ivHex = envelope.optString("iv")
-                val dataB64 = envelope.optString("data")
-                if (ivHex.isNotEmpty() && dataB64.isNotEmpty()) {
-                    val aad = "stream-bootstrap-v1\n$embedUrl".toByteArray(Charsets.UTF_8)
-                    val key = MessageDigest.getInstance("SHA-256").digest(aad)
-                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                    cipher.init(
-                        Cipher.DECRYPT_MODE,
-                        SecretKeySpec(key, "AES"),
-                        GCMParameterSpec(128, hexToBytes(ivHex))
-                    )
-                    cipher.updateAAD(aad)
-                    val decryptedJson = JSONObject(
-                        String(cipher.doFinal(decodeBase64Bytes(dataB64)), Charsets.UTF_8)
-                    )
-                    decryptedJson.optJSONObject("preissued")
-                        ?.optString("playlist")
-                        ?.takeIf { it.isNotBlank() }
-                } else null
-            } else null
-        } catch (_: Exception) {
-            null
-        }
-        if (decrypted != null) return decrypted
-
-        return try {
-            val resolver = WebViewResolver(
-                interceptUrl = Regex("""(?:streamc|m3u8|/eyJ)"""),
-                useOkhttp = false,
-                timeout = 4_000L
-            )
-            val intercepted = http.get(embedUrl, referer = "$mainUrl/", interceptor = resolver).url
-            intercepted.takeIf { it != embedUrl && (it.contains("/eyJ") || it.contains(".m3u8")) }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     private fun extractStreamUrlFromHtml(srcUrl: String, html: String): String? {
         Regex("""data-(?:stream-url|stream|url)=["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
             ?.let { raw ->
@@ -593,7 +441,8 @@ class YanHH3DProvider : MainAPI() {
         referer: String,
         quality: Int,
         isCasting: Boolean,
-        prewarm: Boolean = false
+        prewarm: Boolean = false,
+        prefetchedPlaylist: String? = null
     ) {
         val isMp4 = streamUrl.contains(".mp4", ignoreCase = true) &&
             !streamUrl.contains(".m3u8", ignoreCase = true)
@@ -605,7 +454,13 @@ class YanHH3DProvider : MainAPI() {
             reqHeaders["Referer"] = effectiveReferer
         }
         val playUrl = if (!isMp4 && !isCasting) {
-            HlsStreamProxy.wrapM3u8(streamUrl, reqHeaders, dohClient, prewarm = prewarm)
+            HlsStreamProxy.wrapM3u8(
+                streamUrl,
+                reqHeaders,
+                dohClient,
+                prewarm = prewarm,
+                prefetchedPlaylist = prefetchedPlaylist
+            )
         } else {
             streamUrl
         }
@@ -768,7 +623,7 @@ class YanHH3DProvider : MainAPI() {
                 // 2. StreamC host (AES-GCM hoặc WebView intercept)
                 val resolved: ResolvedLink? = when {
                     srcUrl.contains("streamc", ignoreCase = true) -> {
-                        resolveStreamcEmbed(srcUrl)?.let { streamUrl ->
+                        StreamcDecryptor.resolve(http, srcUrl, mainUrl)?.let { streamUrl ->
                             val (label, quality) = classifyServer(rawLabel, srcUrl, streamUrl)
                             ResolvedLink(prio, label, streamUrl, srcUrl, quality)
                         }
@@ -797,10 +652,12 @@ class YanHH3DProvider : MainAPI() {
                     val isTikTok = rawLabel.endsWith("-") ||
                         resolved.streamUrl.contains("tiktok", ignoreCase = true) ||
                         resolved.label.contains("TikTok CDN", ignoreCase = true)
-                    if (isTikTok && !resolved.streamUrl.contains(".mp4", ignoreCase = true) &&
-                        !isTikTokStreamHealthy(resolved.streamUrl, resolved.referer)
-                    ) {
-                        return@amap null
+                    val prefetchedPl = if (isTikTok && !resolved.streamUrl.contains(".mp4", ignoreCase = true)) {
+                        val (healthy, plText) = probeTikTokStream(resolved.streamUrl, resolved.referer)
+                        if (!healthy) return@amap null
+                        plText
+                    } else {
+                        null
                     }
                     emitStreamLink(
                         callback,
@@ -809,7 +666,8 @@ class YanHH3DProvider : MainAPI() {
                         resolved.referer,
                         resolved.quality,
                         isCasting,
-                        prewarm = prewarmed.compareAndSet(false, true)
+                        prewarm = prewarmed.compareAndSet(false, true),
+                        prefetchedPlaylist = prefetchedPl
                     )
                     return@amap resolved
                 }
@@ -825,15 +683,15 @@ class YanHH3DProvider : MainAPI() {
         return resolvedLinks to anyExternal.get()
     }
 
-    /** Kiểm tra nhanh phân đoạn đầu của playlist TikTok CDN để loại link bị 404 hoặc ảnh giả 120B. */
-    private suspend fun isTikTokStreamHealthy(streamUrl: String, referer: String): Boolean {
+    /** Kiểm tra song song phân đoạn đầu của playlist TikTok CDN và trả về M3U8 để Proxy dùng luôn khỏi tải lại. */
+    private suspend fun probeTikTokStream(streamUrl: String, referer: String): Pair<Boolean, String?> {
         val plText = try {
             http.get(streamUrl, referer = referer, headers = headers, timeout = 4L).text
         } catch (_: Exception) {
-            return true
+            return true to null
         }
-        if (!plText.contains("#EXTM3U")) return false
-        if (plText.contains("#EXT-X-STREAM-INF")) return true
+        if (!plText.contains("#EXTM3U")) return false to null
+        if (plText.contains("#EXT-X-STREAM-INF")) return true to plText
 
         val base = streamUrl.toHttpUrlOrNull()
         val segs = plText.lineSequence()
@@ -843,31 +701,34 @@ class YanHH3DProvider : MainAPI() {
                 if (raw.startsWith("http", ignoreCase = true)) raw else (base?.resolve(raw)?.toString() ?: raw)
             }
             .toList()
-        if (segs.isEmpty()) return false
+        if (segs.isEmpty()) return false to null
 
         val checkIndices = if (segs.size > 2) listOf(0, 2) else listOf(0)
-        return withContext(Dispatchers.IO) {
-            for (idx in checkIndices) {
-                try {
-                    val req = Request.Builder()
-                        .url(segs[idx])
-                        .header("User-Agent", CHROME_UA)
-                        .header("Range", "bytes=0-15")
-                        .build()
-                    probeClient.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) return@withContext false
-                        val totalLen = resp.header("Content-Range")
-                            ?.substringAfter('/')
-                            ?.trim()
-                            ?.toLongOrNull()
-                            ?: resp.header("Content-Length")?.trim()?.toLongOrNull()
-                            ?: -1L
-                        if (totalLen in 0..1024L) return@withContext false
+        val ok = coroutineScope {
+            checkIndices.map { idx ->
+                async(Dispatchers.IO) {
+                    try {
+                        val req = Request.Builder()
+                            .url(segs[idx])
+                            .header("User-Agent", CHROME_UA)
+                            .header("Range", "bytes=0-15")
+                            .build()
+                        probeClient.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) return@async false
+                            val totalLen = resp.header("Content-Range")
+                                ?.substringAfter('/')
+                                ?.trim()
+                                ?.toLongOrNull()
+                                ?: resp.header("Content-Length")?.trim()?.toLongOrNull()
+                                ?: -1L
+                            totalLen !in 0..1024L
+                        }
+                    } catch (_: Exception) {
+                        true
                     }
-                } catch (_: Exception) {
                 }
-            }
-            true
+            }.all { it.await() }
         }
+        return ok to (if (ok) plText else null)
     }
 }

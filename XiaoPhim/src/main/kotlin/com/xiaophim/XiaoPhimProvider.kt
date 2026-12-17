@@ -1,14 +1,19 @@
 package com.xiaophim
 
+import com.khophim.common.AnimeMappingHelper
+import com.khophim.common.CHROME_UA
 import com.khophim.common.DohDns
+import com.khophim.common.DomainUpdater
 import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
 import com.khophim.common.TmdbCreditsHelper
+import com.khophim.common.applySkipSyncIds
+import com.khophim.common.str
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
-import com.lagradost.cloudstream3.LoadResponse.Companion.addTMDbId
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
@@ -16,12 +21,6 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
 class XiaoPhimProvider : MainAPI() {
-
-    companion object {
-        private const val CHROME_UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    }
 
     override var mainUrl = "https://xiaophim.site"
     override var name = "XiaoPhim"
@@ -34,13 +33,7 @@ class XiaoPhimProvider : MainAPI() {
         TvType.AsianDrama
     )
 
-    private val domainConfigUrl =
-        "https://raw.githubusercontent.com/alexwilon337-del/KhoPhimCS31/master/domains.json"
-    private val domainConfigKey = "xiaophim"
-    @Volatile
-    private var lastDomainCheck = 0L
-
-    private val domainCheckLock = Any()
+    private val domainUpdater = DomainUpdater("xiaophim")
 
     private val optimizedClient: OkHttpClient by lazy {
         DohDns.buildOptimizedClient(app.baseClient)
@@ -62,26 +55,8 @@ class XiaoPhimProvider : MainAPI() {
         )
     }
 
-    private suspend fun ensureDomain(force: Boolean = false) {
-        val now = System.currentTimeMillis()
-        synchronized(domainCheckLock) {
-            if (!force) {
-                if (lastDomainCheck == 0L) lastDomainCheck = now
-                return
-            }
-            if (now - lastDomainCheck < 60 * 1000L) return
-            lastDomainCheck = now
-        }
-        try {
-            val cfg = http.get("$domainConfigUrl?t=$now", timeout = 3L)
-                .parsedSafe<Map<String, String>>()
-            val d = cfg?.get(domainConfigKey)?.trim()?.trimEnd('/')
-            if (!d.isNullOrBlank() && d.startsWith("http")) {
-                mainUrl = d
-            }
-        } catch (_: Exception) {
-        }
-    }
+    private suspend fun ensureDomain(force: Boolean = false) =
+        domainUpdater.ensure(http, force) { mainUrl = it }
 
     override val mainPage = mainPageOf(
         "/phim-bo" to "Phim Bộ",
@@ -93,11 +68,6 @@ class XiaoPhimProvider : MainAPI() {
         "/c/the-gioi-phep-thuat.the-gioi-phep-thuat" to "Thế Giới Phép Thuật",
         "/c/chau-tinh-tri.chau-tinh-tri" to "Châu Tinh Trì"
     )
-
-    private fun JSONObject.str(key: String): String? {
-        if (isNull(key)) return null
-        return optString(key).trim().takeIf { it.isNotEmpty() }
-    }
 
     private fun toSearchResponse(el: Element, isMoviePage: Boolean = false): SearchResponse? {
         val link = el.selectFirst("h4.item-title a, a.v-thumbnail") ?: return null
@@ -508,7 +478,14 @@ class XiaoPhimProvider : MainAPI() {
         val isMovieForTmdb = rawType == "single" || rawType == "1" || rawType == "movie" ||
             allEpisodes.all { it.name == "Full" }
         val isSingle = isMovieForTmdb && !multiSeason && seasonNames.size <= 1
-        val actorList = TmdbCreditsHelper.fetchCast(http, tmdbId, isMovieForTmdb, rawActors)
+        val isAnimeType = rawType == "hoathinh"
+        val (actorList, animeIds) = coroutineScope {
+            val castJob = async { TmdbCreditsHelper.fetchCast(http, tmdbId, isMovieForTmdb, rawActors) }
+            val idJob = async {
+                if (isAnimeType && tmdbId > 0) AnimeMappingHelper.fetchByTmdb(http, tmdbId) else null
+            }
+            castJob.await() to idJob.await()
+        }
 
         if (isSingle && allEpisodes.size == 1) {
             return newMovieLoadResponse(title, url, TvType.Movie, allEpisodes[0].data) {
@@ -519,8 +496,7 @@ class XiaoPhimProvider : MainAPI() {
                 if (actorList.isNotEmpty()) {
                     this.actors = actorList
                 }
-                if (imdbId != null) addImdbId(imdbId)
-                if (tmdbId > 0) addTMDbId(tmdbId.toString())
+                applySkipSyncIds(tmdbId, imdbId, animeIds)
             }
         }
 
@@ -548,8 +524,7 @@ class XiaoPhimProvider : MainAPI() {
             if (actorList.isNotEmpty()) {
                 this.actors = actorList
             }
-            if (imdbId != null) addImdbId(imdbId)
-            if (tmdbId > 0) addTMDbId(tmdbId.toString())
+            applySkipSyncIds(tmdbId, imdbId, animeIds)
             if (seasonNames.isNotEmpty()) {
                 addSeasonNames(seasonNames)
             }
