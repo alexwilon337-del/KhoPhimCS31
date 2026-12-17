@@ -20,7 +20,8 @@ import java.util.concurrent.TimeUnit
  */
 object DohDns : Dns {
     private const val CACHE_TTL_MS = 20 * 60 * 1000L
-    private const val SYSTEM_DNS_TIMEOUT_MS = 500L
+    private const val SYSTEM_DNS_FAST_WAIT_MS = 1000L
+    private const val SYSTEM_DNS_RETRY_WAIT_MS = 1500L
     private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
     private val dnsPool = Executors.newCachedThreadPool { r ->
         Thread(r, "doh-sys-dns").apply { isDaemon = true }
@@ -29,12 +30,15 @@ object DohDns : Dns {
     @Volatile
     private var preferGoogleDoh = false
 
+    @Volatile
+    private var upstreamFallbackDns: Dns? = null
+
     private val dohQueryClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .dns(Dns.SYSTEM)
             .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
-            .connectTimeout(1500, TimeUnit.MILLISECONDS)
-            .readTimeout(1800, TimeUnit.MILLISECONDS)
+            .connectTimeout(2200, TimeUnit.MILLISECONDS)
+            .readTimeout(2500, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -51,14 +55,15 @@ object DohDns : Dns {
             return cachedEntry.second
         }
 
-        val rawSys = lookupSystemBounded(hostname)
-        val sysAddrs = rawSys.filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
+        val sysFut = submitSystemLookup(hostname)
+        val fastSys = awaitLookup(sysFut, SYSTEM_DNS_FAST_WAIT_MS)
+            .filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
 
         // Ưu tiên tuyệt đối IPv4 vì một số nhà mạng/TV bị treo khi kết nối IPv6 tới CDN
-        val ipv4Only = sysAddrs.filterIsInstance<Inet4Address>()
-        if (ipv4Only.isNotEmpty()) {
-            cache[hostname] = now to ipv4Only
-            return ipv4Only
+        val fastIpv4 = fastSys.filterIsInstance<Inet4Address>()
+        if (fastIpv4.isNotEmpty()) {
+            cache[hostname] = now to fastIpv4
+            return fastIpv4
         }
 
         val dohAddrs = resolveViaDoh(hostname)
@@ -67,9 +72,30 @@ object DohDns : Dns {
             return dohAddrs
         }
 
-        if (sysAddrs.isNotEmpty()) {
-            cache[hostname] = now to sysAddrs
-            return sysAddrs
+        // Nếu DoH lỗi/bị chặn, đợi nốt system DNS (không hủy sớm) rồi mới fallback sang DNS mặc định của app
+        val lateSys = if (sysFut != null && !sysFut.isDone) {
+            awaitLookup(sysFut, SYSTEM_DNS_RETRY_WAIT_MS)
+                .filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
+        } else {
+            fastSys
+        }
+        val lateIpv4 = lateSys.filterIsInstance<Inet4Address>()
+        if (lateIpv4.isNotEmpty()) {
+            cache[hostname] = now to lateIpv4
+            return lateIpv4
+        }
+        if (lateSys.isNotEmpty()) {
+            cache[hostname] = now to lateSys
+            return lateSys
+        }
+
+        val appFallback = runCatching { upstreamFallbackDns?.lookup(hostname) }.getOrNull()
+            ?.filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
+            .orEmpty()
+        if (appFallback.isNotEmpty()) {
+            val preferred = appFallback.filterIsInstance<Inet4Address>().ifEmpty { appFallback }
+            cache[hostname] = now to preferred
+            return preferred
         }
 
         // Fallback về IP đã cache trước đó nếu DNS mạng/DoH chập chờn tạm thời giữa lúc phát
@@ -80,22 +106,28 @@ object DohDns : Dns {
         throw UnknownHostException("Unable to resolve host \"$hostname\" via system DNS or DoH")
     }
 
-    private fun lookupSystemBounded(hostname: String): List<InetAddress> {
-        val fut = try {
+    private fun submitSystemLookup(hostname: String): java.util.concurrent.Future<List<InetAddress>>? {
+        return try {
             dnsPool.submit<List<InetAddress>> {
                 try {
                     Dns.SYSTEM.lookup(hostname)
-                } catch (_: UnknownHostException) {
+                } catch (_: Throwable) {
                     emptyList()
                 }
             }
         } catch (_: Exception) {
-            return emptyList()
+            null
         }
+    }
+
+    private fun awaitLookup(
+        fut: java.util.concurrent.Future<List<InetAddress>>?,
+        timeoutMs: Long
+    ): List<InetAddress> {
+        if (fut == null) return emptyList()
         return try {
-            fut.get(SYSTEM_DNS_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            fut.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: Exception) {
-            fut.cancel(true)
             emptyList()
         }
     }
@@ -142,6 +174,9 @@ object DohDns : Dns {
         readTimeoutSec: Long = 12L,
         maxRequestsPerHost: Int = 12
     ): OkHttpClient {
+        if (baseClient.dns !== this) {
+            upstreamFallbackDns = baseClient.dns
+        }
         val dispatcher = Dispatcher().apply {
             maxRequests = 64
             this.maxRequestsPerHost = maxRequestsPerHost

@@ -136,15 +136,18 @@ class KKAnimeProvider : MainAPI() {
         return list
     }
 
+    private suspend fun apiJson(path: String): JSONObject {
+        return try {
+            JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 12L).text)
+        } catch (_: Exception) {
+            ensureDomain(force = true)
+            JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 12L).text)
+        }
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val sep = if (request.data.contains("?")) "&" else "?"
-        val text = try {
-            http.get("$mainUrl/v1/api/${request.data}${sep}page=$page", headers = apiHeaders, timeout = 12L).text
-        } catch (e: Exception) {
-            ensureDomain(force = true)
-            http.get("$mainUrl/v1/api/${request.data}${sep}page=$page", headers = apiHeaders, timeout = 12L).text
-        }
-        val data = JSONObject(text).optJSONObject("data")
+        val data = apiJson("/v1/api/${request.data}${sep}page=$page").optJSONObject("data")
             ?: return newHomePageResponse(request.name, emptyList(), false)
         val items = parseSearchItems(data)
         val pagination = data.optJSONObject("params")?.optJSONObject("pagination")
@@ -155,33 +158,14 @@ class KKAnimeProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val text = try {
-            http.get(
-                "$mainUrl/v1/api/tim-kiem?keyword=$encoded&limit=24",
-                headers = apiHeaders,
-                timeout = 12L
-            ).text
-        } catch (e: Exception) {
-            ensureDomain(force = true)
-            http.get(
-                "$mainUrl/v1/api/tim-kiem?keyword=$encoded&limit=24",
-                headers = apiHeaders,
-                timeout = 12L
-            ).text
-        }
-        val data = JSONObject(text).optJSONObject("data") ?: return emptyList()
+        val data = apiJson("/v1/api/tim-kiem?keyword=$encoded&limit=24").optJSONObject("data")
+            ?: return emptyList()
         return parseSearchItems(data)
     }
 
     override suspend fun load(url: String): LoadResponse? {
         val slug = url.trimEnd('/').substringAfterLast("/").substringBefore("?")
-        val text = try {
-            http.get("$mainUrl/phim/$slug", headers = apiHeaders, timeout = 12L).text
-        } catch (e: Exception) {
-            ensureDomain(force = true)
-            http.get("$mainUrl/phim/$slug", headers = apiHeaders, timeout = 12L).text
-        }
-        val root = JSONObject(text)
+        val root = apiJson("/phim/$slug")
         val movie = root.optJSONObject("movie") ?: return null
 
         val title = movie.str("name") ?: return null
