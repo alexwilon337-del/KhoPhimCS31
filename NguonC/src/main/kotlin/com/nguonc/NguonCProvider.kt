@@ -334,7 +334,7 @@ class NguonCProvider : MainAPI() {
         val poster = fixUrlNull(movie.str("thumb_url") ?: movie.str("poster_url"))
         val background = fixUrlNull(movie.str("poster_url"))
         val plot = movie.str("description")?.let { stripHtml(it) }
-        val totalEpisodes = movie.optInt("total_episodes", 0)
+        val totalEpisodes = EpisodeProgressHelper.parsePositiveInt(movie.opt("total_episodes")) ?: 0
         val langText = (movie.str("language") ?: "").lowercase()
         val rawActors = movie.str("casts")
             ?.split(",")

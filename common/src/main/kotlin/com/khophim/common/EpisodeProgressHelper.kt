@@ -49,6 +49,18 @@ object EpisodeProgressHelper {
         return null
     }
 
+    fun parsePositiveInt(raw: Any?): Int? {
+        return when (raw) {
+            is Number -> raw.toInt().takeIf { it > 0 }
+            is String -> {
+                val clean = raw.trim()
+                clean.toIntOrNull()?.takeIf { it > 0 }
+                    ?: firstNumRegex.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
+            }
+            else -> null
+        }
+    }
+
     fun resolve(
         rawStatus: String?,
         rawCurrentText: String?,
@@ -94,25 +106,40 @@ object EpisodeProgressHelper {
                 (!explicitOngoing && totalEp > 0 && currentEp >= totalEp && currentEp > 0)
             )
 
+        if (isTrailer && currentEp == 0) {
+            return ProgressResult(
+                showStatus = null,
+                progressText = if (totalEp > 0) "Sắp chiếu (dự kiến $totalEp tập)" else "Sắp chiếu / Trailer",
+                shortTag = if (totalEp > 0) "Sắp chiếu ($totalEp tập)" else "Sắp chiếu"
+            )
+        }
+
         val showStatus = when {
             isCompleted -> ShowStatus.Completed
             currentEp > 0 || explicitOngoing -> ShowStatus.Ongoing
             else -> null
         }
 
+        val isOngoingWithoutEp = currentEp == 0 && (totalEp > 0 || explicitOngoing)
         val progressText = when {
             totalEp > 0 && currentEp > 0 ->
-                if (isCompleted) "Hoàn thành ($currentEp/$totalEp tập)" else "Tập $currentEp/$totalEp"
+                if (isCompleted) "Hoàn thành ($currentEp/$totalEp tập)" else "$currentEp/$totalEp Đang chiếu"
+            totalEp > 0 ->
+                if (isCompleted) "Hoàn thành ($totalEp tập)" else "0/$totalEp Đang chiếu"
             currentEp > 0 ->
-                if (isCompleted) "Hoàn thành ($currentEp tập)" else "Đang chiếu: Tập $currentEp"
+                if (isCompleted) "Hoàn thành ($currentEp tập)" else "$currentEp/? Đang chiếu"
+            isOngoingWithoutEp -> "?/? Đang chiếu"
             else -> null
         }
 
         val shortTag = when {
             totalEp > 0 && currentEp > 0 ->
-                if (isCompleted) "Hoàn thành $currentEp/$totalEp" else "$currentEp/$totalEp tập"
+                if (isCompleted) "$currentEp/$totalEp Hoàn thành" else "$currentEp/$totalEp Đang chiếu"
+            totalEp > 0 ->
+                if (isCompleted) "$totalEp tập Hoàn thành" else "0/$totalEp Đang chiếu"
             currentEp > 0 ->
-                if (isCompleted) "Hoàn thành $currentEp tập" else "$currentEp tập"
+                if (isCompleted) "$currentEp tập Hoàn thành" else "$currentEp/? Đang chiếu"
+            isOngoingWithoutEp -> "?/? Đang chiếu"
             else -> null
         }
 

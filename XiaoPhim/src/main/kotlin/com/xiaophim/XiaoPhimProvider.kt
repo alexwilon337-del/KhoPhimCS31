@@ -527,9 +527,8 @@ class XiaoPhimProvider : MainAPI() {
         val actualMaxEp = allEpisodes.maxOfOrNull { it.episode ?: 0 } ?: 0
         val rawStatus = movie?.str("status")
         val rawCurrEp = movie?.str("episode_current")
-        val rawTotalEp = movie?.optInt("episode_total", 0)?.takeIf { it > 0 }
-            ?: movie?.str("episode_total")?.toIntOrNull()?.takeIf { it > 0 }
-            ?: movie?.optInt("total_episodes", 0)?.takeIf { it > 0 }
+        val rawTotalEp = EpisodeProgressHelper.parsePositiveInt(movie?.opt("episode_total"))
+            ?: EpisodeProgressHelper.parsePositiveInt(movie?.opt("total_episodes"))
         val progress = EpisodeProgressHelper.resolve(
             rawStatus = rawStatus,
             rawCurrentText = rawCurrEp,
