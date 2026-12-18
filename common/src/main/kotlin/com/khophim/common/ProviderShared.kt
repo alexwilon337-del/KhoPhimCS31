@@ -108,11 +108,20 @@ object StreamcDecryptor {
     private val embedCache = ConcurrentHashMap<String, Pair<Long, String>>()
 
     fun decodeBase64Bytes(b64: String): ByteArray {
+        val clean = b64.trim()
         return try {
-            Base64.decode(b64, Base64.DEFAULT)
+            Base64.decode(clean, Base64.DEFAULT)
         } catch (_: Throwable) {
-            java.util.Base64.getDecoder().decode(b64)
+            try {
+                Base64.decode(clean, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+            } catch (_: Throwable) {
+                java.util.Base64.getDecoder().decode(clean)
+            }
         }
+    }
+
+    fun invalidate(embedUrl: String) {
+        embedCache.remove(embedUrl)
     }
 
     private fun hexToBytes(hex: String): ByteArray {

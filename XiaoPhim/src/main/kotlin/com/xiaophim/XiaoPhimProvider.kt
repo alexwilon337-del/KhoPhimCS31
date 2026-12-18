@@ -6,6 +6,7 @@ import com.khophim.common.DohDns
 import com.khophim.common.DomainUpdater
 import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
+import com.khophim.common.StreamcDecryptor
 import com.khophim.common.TmdbCreditsHelper
 import com.khophim.common.applySkipSyncIds
 import com.khophim.common.str
@@ -154,16 +155,74 @@ class XiaoPhimProvider : MainAPI() {
         return list
     }
 
+    private fun findNextPushStringLiterals(scriptData: String): List<String> {
+        val result = ArrayList<String>(4)
+        val prefix = "self.__next_f.push("
+        var pos = 0
+        val len = scriptData.length
+        while (pos < len) {
+            val hit = scriptData.indexOf(prefix, pos)
+            if (hit == -1) break
+            var p = hit + prefix.length
+            while (p < len && scriptData[p].isWhitespace()) p++
+            if (p >= len || scriptData[p] != '[') {
+                pos = hit + prefix.length
+                continue
+            }
+            p++
+            while (p < len && scriptData[p].isWhitespace()) p++
+            if (p >= len || scriptData[p] != '1') {
+                pos = p
+                continue
+            }
+            p++
+            while (p < len && scriptData[p].isWhitespace()) p++
+            if (p >= len || scriptData[p] != ',') {
+                pos = p
+                continue
+            }
+            p++
+            while (p < len && scriptData[p].isWhitespace()) p++
+            if (p >= len || scriptData[p] != '"') {
+                pos = p
+                continue
+            }
+
+            val strStart = p
+            p++
+            var escape = false
+            var strEnd = -1
+            while (p < len) {
+                val c = scriptData[p]
+                if (escape) {
+                    escape = false
+                } else if (c == '\\') {
+                    escape = true
+                } else if (c == '"') {
+                    strEnd = p
+                    break
+                }
+                p++
+            }
+            if (strEnd == -1) break
+            // Lọc nhanh các chunk không chứa "seasons" để tránh giải mã JSON không cần thiết
+            if (scriptData.indexOf("seasons", strStart) in strStart..strEnd) {
+                result.add(scriptData.substring(strStart, strEnd + 1))
+            }
+            pos = strEnd + 1
+        }
+        return result
+    }
+
     /**
      * Trích xuất JSON object của phim (chứa mảng `seasons`) từ script `self.__next_f.push([1,"..."])` của Next.js.
+     * Quét tuyến tính O(N) thay vì Regex để tránh StackOverflowError trên các bộ phim dài tập (>1MB HTML).
      */
     private fun extractMovieJsonFromHtml(doc: org.jsoup.nodes.Document): JSONObject? {
-        val pushRegex = Regex("""self\.__next_f\.push\(\[1,("(?:\\.|[^"\\])*")\]\)""")
         for (script in doc.select("script")) {
             val data = script.data()
             if (!data.contains("seasons")) continue
-            for (m in pushRegex.findAll(data)) {
-                val rawLiteral = m.groupValues[1]
+            for (rawLiteral in findNextPushStringLiterals(data)) {
                 val unescaped = try {
                     JSONArray("[$rawLiteral]").getString(0)
                 } catch (_: Exception) {
@@ -172,72 +231,69 @@ class XiaoPhimProvider : MainAPI() {
                 val seasonsKeyIdx = unescaped.indexOf("\"seasons\":")
                 if (seasonsKeyIdx == -1) continue
 
-            // Lùi về dấu `{` mở của object chứa `"seasons":`
-            var depth = 0
-            var startIdx = -1
-            var inStr = false
-            var escape = false
-            // Tìm từ đầu chunk các `{` ở cùng cấp với `"seasons":` bằng cách quét xuôi tới `seasonsKeyIdx`
-            val stack = ArrayDeque<Int>()
-            for (i in 0 until seasonsKeyIdx) {
-                val c = unescaped[i]
-                if (escape) {
-                    escape = false
-                    continue
+                // Tìm từ đầu chunk các `{` ở cùng cấp với `"seasons":`
+                val stack = ArrayDeque<Int>()
+                var inStr = false
+                var escape = false
+                for (i in 0 until seasonsKeyIdx) {
+                    val c = unescaped[i]
+                    if (escape) {
+                        escape = false
+                        continue
+                    }
+                    if (c == '\\' && inStr) {
+                        escape = true
+                        continue
+                    }
+                    if (c == '"') {
+                        inStr = !inStr
+                        continue
+                    }
+                    if (!inStr) {
+                        if (c == '{') stack.addLast(i)
+                        else if (c == '}' && stack.isNotEmpty()) stack.removeLast()
+                    }
                 }
-                if (c == '\\' && inStr) {
-                    escape = true
-                    continue
-                }
-                if (c == '"') {
-                    inStr = !inStr
-                    continue
-                }
-                if (!inStr) {
-                    if (c == '{') stack.addLast(i)
-                    else if (c == '}' && stack.isNotEmpty()) stack.removeLast()
-                }
-            }
-            startIdx = stack.lastOrNull() ?: continue
+                val startIdx = stack.lastOrNull() ?: continue
 
-            // Quét xuôi từ `startIdx` để tìm dấu `}` đóng cân bằng
-            depth = 0
-            inStr = false
-            escape = false
-            var endIdx = -1
-            for (i in startIdx until unescaped.length) {
-                val c = unescaped[i]
-                if (escape) {
-                    escape = false
-                    continue
-                }
-                if (c == '\\' && inStr) {
-                    escape = true
-                    continue
-                }
-                if (c == '"') {
-                    inStr = !inStr
-                    continue
-                }
-                if (!inStr) {
-                    if (c == '{') depth++
-                    else if (c == '}') {
-                        depth--
-                        if (depth == 0) {
-                            endIdx = i
-                            break
+                // Quét xuôi từ `startIdx` để tìm dấu `}` đóng cân bằng
+                var depth = 0
+                inStr = false
+                escape = false
+                var endIdx = -1
+                for (i in startIdx until unescaped.length) {
+                    val c = unescaped[i]
+                    if (escape) {
+                        escape = false
+                        continue
+                    }
+                    if (c == '\\' && inStr) {
+                        escape = true
+                        continue
+                    }
+                    if (c == '"') {
+                        inStr = !inStr
+                        continue
+                    }
+                    if (!inStr) {
+                        if (c == '{') depth++
+                        else if (c == '}') {
+                            depth--
+                            if (depth == 0) {
+                                endIdx = i
+                                break
+                            }
                         }
                     }
                 }
-            }
-            if (endIdx > startIdx) {
-                val parsed = try {
-                    JSONObject(unescaped.substring(startIdx, endIdx + 1))
-                } catch (_: Exception) {
-                    null
+                if (endIdx > startIdx) {
+                    val parsed = try {
+                        JSONObject(unescaped.substring(startIdx, endIdx + 1))
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (parsed != null) return parsed
                 }
-                if (parsed != null) return parsed
-            }
             }
         }
         return null
@@ -488,7 +544,7 @@ class XiaoPhimProvider : MainAPI() {
         }
 
         if (isSingle && allEpisodes.size == 1) {
-            return newMovieLoadResponse(title, url, TvType.Movie, allEpisodes[0].data) {
+            return newMovieLoadResponse(title, targetUrl, TvType.Movie, allEpisodes[0].data) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = background
                 this.plot = plot
@@ -514,7 +570,7 @@ class XiaoPhimProvider : MainAPI() {
         )
 
         val tvType = if (rawType == "hoathinh") TvType.Anime else TvType.TvSeries
-        return newTvSeriesLoadResponse(title, url, tvType, allEpisodes) {
+        return newTvSeriesLoadResponse(title, targetUrl, tvType, allEpisodes) {
             this.posterUrl = poster
             this.backgroundPosterUrl = background
             this.plot = EpisodeProgressHelper.prependProgressToPlot(plot, progress.progressText)
@@ -610,6 +666,21 @@ class XiaoPhimProvider : MainAPI() {
         }
         if (!found && embedOnly.isNotEmpty()) {
             val extResults = embedOnly.amap { embedUrl ->
+                if (embedUrl.contains("streamc", ignoreCase = true)) {
+                    val decUrl = StreamcDecryptor.resolve(http, embedUrl, mainUrl)
+                    if (decUrl != null) {
+                        val reqHeaders = mapOf("User-Agent" to CHROME_UA, "Referer" to embedUrl)
+                        val playUrl = if (isCasting) decUrl else HlsStreamProxy.wrapM3u8(decUrl, reqHeaders, optimizedClient, prewarm = true)
+                        callback(
+                            newExtractorLink(name, "$name • StreamC", playUrl, ExtractorLinkType.M3U8) {
+                                this.referer = if (playUrl == decUrl) embedUrl else ""
+                                this.quality = Qualities.P1080.value
+                                this.headers = if (playUrl == decUrl) reqHeaders else emptyMap()
+                            }
+                        )
+                        return@amap true
+                    }
+                }
                 runCatching { loadExtractor(embedUrl, "$mainUrl/", subtitleCallback, callback) }.getOrDefault(false)
             }
             if (extResults.any { it }) found = true

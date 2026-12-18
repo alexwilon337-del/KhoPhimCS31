@@ -137,7 +137,7 @@ class KKAnimeProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val slug = url.trimEnd('/').substringAfterLast("/").substringBefore("?")
+        val slug = url.substringBefore("?").substringBefore("#").trimEnd('/').substringAfterLast("/")
         val root = apiJson("/phim/$slug")
         val movie = root.optJSONObject("movie") ?: return null
 

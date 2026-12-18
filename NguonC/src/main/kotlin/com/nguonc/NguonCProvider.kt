@@ -289,7 +289,7 @@ class NguonCProvider : MainAPI() {
     // ---------- Trang chi tiết phim ----------
 
     override suspend fun load(url: String): LoadResponse? {
-        val slug = url.trimEnd('/').substringAfterLast("/").substringBefore("?")
+        val slug = url.substringBefore("?").substringBefore("#").trimEnd('/').substringAfterLast("/")
         val json = apiGet("/api/film/$slug") ?: return null
         val movie = json.optJSONObject("movie") ?: return null
 
@@ -463,7 +463,7 @@ class NguonCProvider : MainAPI() {
             list.add(
                 newEpisode(links.toString()) {
                     this.name = label
-                    this.episode = number ?: 1
+                    this.episode = number ?: (list.size + 1)
                     if (season != null && season > 0) {
                         this.season = season
                     }
