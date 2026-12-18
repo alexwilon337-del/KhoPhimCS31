@@ -5,6 +5,7 @@ import com.khophim.common.DohDns
 import com.khophim.common.DomainUpdater
 import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
+import com.khophim.common.PageDeduplicator
 import com.khophim.common.StreamcDecryptor
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
@@ -126,10 +127,11 @@ class YanHH3DProvider : MainAPI() {
             ensureDomain(force = true)
             http.get("$mainUrl${request.data}?page=$page", headers = headers, timeout = 8L).document
         }
-        val items = doc.select(".flw-item").mapNotNull { toSearchResponse(it) }
-        val hasNext = doc.selectFirst("ul.pagination a[rel=next], .pagination .page-item.active + .page-item a") != null ||
-            items.size >= 20
-        return newHomePageResponse(request.name, items, hasNext)
+        val rawItems = doc.select(".flw-item").mapNotNull { toSearchResponse(it) }
+        val hasMore = doc.selectFirst("ul.pagination a[rel=next], .pagination .page-item.active + .page-item a") != null ||
+            rawItems.size >= 20
+        val items = PageDeduplicator.dedupePage("yanhh3d|${request.data}", page, rawItems)
+        return newHomePageResponse(request.name, items, hasMore && items.isNotEmpty())
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -140,7 +142,7 @@ class YanHH3DProvider : MainAPI() {
             ensureDomain(force = true)
             http.get("$mainUrl/search?keysearch=$encoded", headers = headers, timeout = 8L).document
         }
-        return doc.select(".flw-item").mapNotNull { toSearchResponse(it) }
+        return PageDeduplicator.dedupeList(doc.select(".flw-item").mapNotNull { toSearchResponse(it) })
     }
 
     override suspend fun load(url: String): LoadResponse? {

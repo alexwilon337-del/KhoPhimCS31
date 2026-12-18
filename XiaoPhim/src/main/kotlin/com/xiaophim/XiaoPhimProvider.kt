@@ -6,6 +6,7 @@ import com.khophim.common.DohDns
 import com.khophim.common.DomainUpdater
 import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
+import com.khophim.common.PageDeduplicator
 import com.khophim.common.StreamcDecryptor
 import com.khophim.common.TmdbCreditsHelper
 import com.khophim.common.applySkipSyncIds
@@ -99,8 +100,9 @@ class XiaoPhimProvider : MainAPI() {
             http.get("$mainUrl${request.data}${sep}page=$page", headers = headers, timeout = 10L).document
         }
         val isMoviePage = request.data == "/phim-le"
-        val items = doc.select(".sw-item").mapNotNull { toSearchResponse(it, isMoviePage) }
-        val hasNext = items.size >= 20
+        val rawItems = doc.select(".sw-item").mapNotNull { toSearchResponse(it, isMoviePage) }
+        val items = PageDeduplicator.dedupePage("xiaophim|${request.data}", page, rawItems)
+        val hasNext = rawItems.size >= 20 && items.isNotEmpty()
         return newHomePageResponse(request.name, items, hasNext)
     }
 
@@ -152,7 +154,7 @@ class XiaoPhimProvider : MainAPI() {
                 }
             )
         }
-        return list
+        return PageDeduplicator.dedupeList(list)
     }
 
     private fun findNextPushStringLiterals(scriptData: String): List<String> {

@@ -6,6 +6,7 @@ import com.khophim.common.DohDns
 import com.khophim.common.DomainUpdater
 import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
+import com.khophim.common.PageDeduplicator
 import com.khophim.common.StreamcDecryptor
 import com.khophim.common.TmdbCreditsHelper
 import com.khophim.common.applySkipSyncIds
@@ -260,7 +261,8 @@ class NguonCProvider : MainAPI() {
                     hasMore = paginate.optInt("current_page", p) < paginate.optInt("total_page", p)
                 }
             }
-            return newHomePageResponse(request.name, results, hasNext = hasMore && results.isNotEmpty())
+            val deduped = PageDeduplicator.dedupePage("nguonc|$reqData", page, results)
+            return newHomePageResponse(request.name, deduped, hasNext = hasMore && deduped.isNotEmpty())
         }
 
         val mappedPath = when (reqData) {
@@ -268,14 +270,15 @@ class NguonCProvider : MainAPI() {
             else -> reqData
         }
         val json = apiGet("/api/films/$mappedPath?page=$page")
-        val items = if (json != null) parseItems(json) else emptyList()
+        val rawItems = if (json != null) parseItems(json) else emptyList()
         val paginate = json?.optJSONObject("paginate")
-        val hasNext = if (paginate != null) {
+        val hasMore = if (paginate != null) {
             paginate.optInt("current_page", page) < paginate.optInt("total_page", page)
         } else {
-            items.isNotEmpty()
+            rawItems.isNotEmpty()
         }
-        return newHomePageResponse(request.name, items, hasNext)
+        val items = PageDeduplicator.dedupePage("nguonc|$reqData", page, rawItems)
+        return newHomePageResponse(request.name, items, hasMore && items.isNotEmpty())
     }
 
     // ---------- Tìm kiếm ----------
@@ -283,7 +286,7 @@ class NguonCProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         val keyword = URLEncoder.encode(query, "UTF-8")
         val json = apiGet("/api/films/search?keyword=$keyword") ?: return emptyList()
-        return parseItems(json)
+        return PageDeduplicator.dedupeList(parseItems(json))
     }
 
     // ---------- Trang chi tiết phim ----------

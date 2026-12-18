@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addAniListId
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
 import com.lagradost.cloudstream3.LoadResponse.Companion.addMalId
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTMDbId
+import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.nicehttp.Requests
 import kotlinx.coroutines.Dispatchers
@@ -267,4 +268,69 @@ fun LoadResponse.applySkipSyncIds(
     if (tmdbId > 0) addTMDbId(tmdbId.toString())
     animeIds?.malId?.let { addMalId(it) }
     animeIds?.aniListId?.let { addAniListId(it) }
+}
+
+/**
+ * Khử trùng lặp danh sách phim cùng trang và qua nhiều trang phân trang trên từng hàng trang chủ
+ * (tránh lỗi API trả đè phim cuối trang trước sang đầu trang sau làm chiếm 2 slot cạnh nhau).
+ */
+object PageDeduplicator {
+    private const val MAX_TRACKED_ROWS = 64
+    private val originRegex = Regex("""^https?://[^/]+""", RegexOption.IGNORE_CASE)
+    private val rowBuckets = ConcurrentHashMap<String, MutableMap<Int, Set<String>>>()
+
+    private fun canonicalKey(item: SearchResponse): String {
+        val raw = item.url.trim().substringBefore('?').substringBefore('#').trimEnd('/')
+        val path = raw.replace(originRegex, "")
+        return path.ifEmpty { raw }.lowercase()
+    }
+
+    fun dedupeList(items: List<SearchResponse>): List<SearchResponse> {
+        if (items.size <= 1) return items
+        val seen = HashSet<String>(items.size)
+        val out = ArrayList<SearchResponse>(items.size)
+        for (item in items) {
+            if (seen.add(canonicalKey(item))) {
+                out.add(item)
+            }
+        }
+        return out
+    }
+
+    fun dedupePage(rowKey: String, page: Int, items: List<SearchResponse>): List<SearchResponse> {
+        if (rowBuckets.size >= MAX_TRACKED_ROWS && !rowBuckets.containsKey(rowKey)) {
+            rowBuckets.clear()
+        }
+        val pageMap = rowBuckets[rowKey] ?: run {
+            val fresh = HashMap<Int, Set<String>>()
+            rowBuckets.putIfAbsent(rowKey, fresh) ?: fresh
+        }
+
+        synchronized(pageMap) {
+            if (page <= 1) {
+                pageMap.clear()
+            } else if (pageMap.size > 40) {
+                val oldest = pageMap.keys.sorted().take(pageMap.size - 30)
+                for (k in oldest) pageMap.remove(k)
+            }
+
+            val seenBefore = HashSet<String>()
+            for ((storedPage, keys) in pageMap) {
+                if (storedPage < page) {
+                    seenBefore.addAll(keys)
+                }
+            }
+
+            val seenThisPage = HashSet<String>(items.size)
+            val out = ArrayList<SearchResponse>(items.size)
+            for (item in items) {
+                val key = canonicalKey(item)
+                if (!seenBefore.contains(key) && seenThisPage.add(key)) {
+                    out.add(item)
+                }
+            }
+            pageMap[page] = seenThisPage
+            return out
+        }
+    }
 }

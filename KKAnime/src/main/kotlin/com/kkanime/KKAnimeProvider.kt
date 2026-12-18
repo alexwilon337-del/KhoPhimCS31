@@ -6,6 +6,7 @@ import com.khophim.common.DohDns
 import com.khophim.common.DomainUpdater
 import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
+import com.khophim.common.PageDeduplicator
 import com.khophim.common.TmdbCreditsHelper
 import com.khophim.common.applySkipSyncIds
 import com.khophim.common.str
@@ -122,18 +123,19 @@ class KKAnimeProvider : MainAPI() {
         val sep = if (request.data.contains("?")) "&" else "?"
         val data = apiJson("/v1/api/${request.data}${sep}page=$page").optJSONObject("data")
             ?: return newHomePageResponse(request.name, emptyList(), false)
-        val items = parseSearchItems(data)
+        val rawItems = parseSearchItems(data)
         val pagination = data.optJSONObject("params")?.optJSONObject("pagination")
         val currPage = pagination?.optInt("currentPage", page) ?: page
         val totalPages = pagination?.optInt("totalPages", currPage) ?: currPage
-        return newHomePageResponse(request.name, items, currPage < totalPages || items.size >= 20)
+        val items = PageDeduplicator.dedupePage("kkanime|${request.data}", page, rawItems)
+        return newHomePageResponse(request.name, items, (currPage < totalPages || rawItems.size >= 20) && items.isNotEmpty())
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val data = apiJson("/v1/api/tim-kiem?keyword=$encoded&limit=24").optJSONObject("data")
             ?: return emptyList()
-        return parseSearchItems(data)
+        return PageDeduplicator.dedupeList(parseSearchItems(data))
     }
 
     override suspend fun load(url: String): LoadResponse? {
