@@ -853,8 +853,10 @@ object HlsStreamProxy {
                 return
             }
             if (!pending.permanentFailure.get() && !pending.cancelled.get()) {
+                pending.cancel()
                 val retryPending = PendingSegment()
-                val prevRetry = session.inFlight.putIfAbsent(idx, retryPending)
+                val replaced = session.inFlight.replace(idx, pending, retryPending)
+                val prevRetry = if (replaced) null else session.inFlight.putIfAbsent(idx, retryPending)
                 val targetPending = prevRetry ?: retryPending
                 if (prevRetry == null) {
                     urgentStreamPool.execute {
@@ -1270,12 +1272,16 @@ object HlsStreamProxy {
 
         synchronized(session.fallbackLock) {
             if (session.fallbackLookupAttempted) return session.fallbackSegUrls
-            session.fallbackLookupAttempted = true
             val res = fetchPlaylistWithRetry(fbUrl, session.fallbackHeaders)
-            val txt = res?.bytes?.toString(Charsets.UTF_8) ?: return emptyList()
-            val parsedUrls = parseMediaSegmentUrls(txt, res.finalUrl.toHttpUrlOrNull())
-            if (parsedUrls.size == session.segUrls.size) {
-                session.fallbackSegUrls = parsedUrls
+            val txt = res?.bytes?.toString(Charsets.UTF_8)
+            if (txt != null && txt.contains("#EXTM3U")) {
+                session.fallbackLookupAttempted = true
+                val parsedUrls = parseMediaSegmentUrls(txt, res.finalUrl.toHttpUrlOrNull())
+                if (parsedUrls.size == session.segUrls.size) {
+                    session.fallbackSegUrls = parsedUrls
+                }
+            } else if (res?.permanentError == true) {
+                session.fallbackLookupAttempted = true
             }
             return session.fallbackSegUrls
         }
@@ -1412,14 +1418,15 @@ object HlsStreamProxy {
                 val bodyStream = body.byteStream()
                 val upstreamLen = body.contentLength()
 
-                // Đọc phần đầu tối thiểu: ~4KB nếu là luồng TS thuần, hoặc tối đa 64KB nếu có header ảnh giả (PNG/JPG/GIF)
+                // Đọc phần đầu tối thiểu: dừng sớm khi chắc chắn là luồng TS thuần, hoặc tối đa 64KB nếu có header ảnh giả (PNG/JPG/GIF)
                 val firstBuf = ByteArray(4096)
                 var prefixLen = 0
                 while (prefixLen < 512) {
                     val n = bodyStream.read(firstBuf, prefixLen, firstBuf.size - prefixLen)
                     if (n < 0) break
                     prefixLen += n
-                    if (prefixLen >= 4 && !hasImageHeader(firstBuf, prefixLen)) break
+                    val isRawTs = firstBuf[0] == 0x47.toByte() && !(prefixLen >= 4 && hasImageHeader(firstBuf, prefixLen))
+                    if ((prefixLen >= 64 || isRawTs) && !hasImageHeader(firstBuf, prefixLen)) break
                 }
                 if (prefixLen <= 0) return AttemptOutcome.TRANSIENT_BEFORE_HEADER
 
@@ -1440,8 +1447,9 @@ object HlsStreamProxy {
                     prefixBytes = firstBuf
                 }
 
-                val offset = findMediaOffset(prefixBytes, prefixLen)
-                val isImg = hasImageHeader(prefixBytes, prefixLen)
+                val rawTsSyncAtZero = isTsSyncAt(prefixBytes, prefixLen, 0)
+                val offset = if (rawTsSyncAtZero) 0 else findMediaOffset(prefixBytes, prefixLen)
+                val isImg = !rawTsSyncAtZero && hasImageHeader(prefixBytes, prefixLen)
                 val dummyImage = offset == 0 && isImg &&
                     (!session.hasEncryption || prefixLen < 16384 || (upstreamLen in 1L..32768L))
                 if (dummyImage || isTextErrorPayload(prefixBytes, prefixLen, offset)) {
@@ -1461,6 +1469,7 @@ object HlsStreamProxy {
                 pending.publishHeader(firstSlice, payloadLen)
                 headerPublished = true
 
+                var receivedBodyBytes = firstSlice.size.toLong()
                 val readBuf = ByteArray(32 * 1024)
                 while (true) {
                     if (pending.cancelled.get()) {
@@ -1470,8 +1479,15 @@ object HlsStreamProxy {
                     val n = bodyStream.read(readBuf)
                     if (n < 0) break
                     if (n > 0) {
+                        receivedBodyBytes += n.toLong()
                         pending.appendChunk(readBuf.copyOf(n))
                     }
+                }
+
+                if (payloadLen > 0L && receivedBodyBytes < payloadLen) {
+                    health?.penalize()
+                    pending.finishFailure()
+                    return AttemptOutcome.FAILED_AFTER_HEADER
                 }
 
                 health?.clearPenalty()
@@ -1556,6 +1572,14 @@ object HlsStreamProxy {
             (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46) // RIFF/WebP
     }
 
+    private fun isTsSyncAt(bytes: ByteArray, length: Int, off: Int): Boolean {
+        if (off + 188 >= length) return false
+        if (bytes[off] != 0x47.toByte() || bytes[off + 188] != 0x47.toByte()) return false
+        val ok3 = off + 376 >= length || bytes[off + 376] == 0x47.toByte()
+        val ok4 = off + 564 >= length || bytes[off + 564] == 0x47.toByte()
+        return ok3 && ok4
+    }
+
     /**
      * Tìm vị trí bắt đầu luồng MPEG-TS thật sau header ảnh giả (PNG/GIF/JPG/WebP) mà không copy mảng byte.
      */
@@ -1564,12 +1588,8 @@ object HlsStreamProxy {
 
         val limit = minOf(65536, length - 188 - 1)
         for (off in 8..limit) {
-            if (bytes[off] == 0x47.toByte() && bytes[off + 188] == 0x47.toByte()) {
-                val ok3 = off + 376 >= length || bytes[off + 376] == 0x47.toByte()
-                val ok4 = off + 564 >= length || bytes[off + 564] == 0x47.toByte()
-                if (ok3 && ok4) {
-                    return off
-                }
+            if (isTsSyncAt(bytes, length, off)) {
+                return off
             }
         }
         return 0

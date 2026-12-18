@@ -209,13 +209,12 @@ class NguonCProvider : MainAPI() {
     }
 
     private fun isOngoing(item: JSONObject): Boolean {
-        val total = item.optInt("total_episodes", 1)
-        if (total <= 1) return false
         val cur = (item.str("current_episode") ?: "").lowercase()
         if (cur.contains("hoàn tất") || cur.contains("hoan tat") || cur.contains("full")) return false
+        val total = EpisodeProgressHelper.parsePositiveInt(item.opt("total_episodes")) ?: 0
         val epNum = Regex("\\d+").find(cur)?.value?.toIntOrNull()
-        if (epNum != null && epNum >= total) return false
-        return true
+        if (total > 1) return epNum == null || epNum < total
+        return cur.contains("tập", ignoreCase = true) || cur.contains("tap", ignoreCase = true)
     }
 
     private suspend fun parseItems(json: JSONObject): List<SearchResponse> {
@@ -336,9 +335,19 @@ class NguonCProvider : MainAPI() {
         val langHasSub = subWords.any { langText.contains(it) }
         val defaultKind = if (langHasDub && !langHasSub) "dub" else "sub"
 
+        fun normalizeEpKey(rawName: String): String {
+            val trimmed = rawName.trim()
+            if (trimmed.equals("Full", ignoreCase = true)) return "full"
+            val stripped = trimmed.replace(Regex("""^(?:tập|tap|ep|episode)\s*""", RegexOption.IGNORE_CASE), "")
+            if (stripped.all { it.isDigit() } && stripped.isNotEmpty()) {
+                return (stripped.toIntOrNull() ?: stripped).toString()
+            }
+            return trimmed.lowercase()
+        }
+
         // Gom các tập: mỗi tập có thể có nhiều server, tách riêng Thuyết minh và Vietsub
-        val dubMap = LinkedHashMap<String, JSONArray>()
-        val subMap = LinkedHashMap<String, JSONArray>()
+        val dubMap = LinkedHashMap<String, Pair<String, JSONArray>>()
+        val subMap = LinkedHashMap<String, Pair<String, JSONArray>>()
         val allLinks = JSONArray()
         val servers = movie.optJSONArray("episodes") ?: json.optJSONArray("episodes")
         if (servers != null) {
@@ -359,7 +368,8 @@ class NguonCProvider : MainAPI() {
                     link.put("server", serverName)
                     link.put("m3u8", epM3u8)
                     link.put("embed", epEmbed)
-                    target.getOrPut(epName) { JSONArray() }.put(link)
+                    val epKey = normalizeEpKey(epName)
+                    target.getOrPut(epKey) { epName to JSONArray() }.second.put(link)
                     allLinks.put(link)
                 }
             }
@@ -458,9 +468,10 @@ class NguonCProvider : MainAPI() {
         }
     }
 
-    private fun buildEpisodes(map: Map<String, JSONArray>, season: Int?): List<Episode> {
+    private fun buildEpisodes(map: Map<String, Pair<String, JSONArray>>, season: Int?): List<Episode> {
         val list = ArrayList<Episode>()
-        for ((epName, links) in map) {
+        for ((_, entry) in map) {
+            val (epName, links) = entry
             val number = Regex("\\d+").find(epName)?.value?.toIntOrNull()
             val label = if (epName.all { it.isDigit() }) "Tập $epName" else epName
             list.add(
@@ -479,7 +490,12 @@ class NguonCProvider : MainAPI() {
 
     // ---------- Lấy link phát ----------
 
-    private val emitLock = Any()
+    private data class ResolvedServerLink(
+        val label: String,
+        val streamUrl: String,
+        val referer: String,
+        val headers: Map<String, String>
+    )
 
     override suspend fun loadLinks(
         data: String,
@@ -494,8 +510,7 @@ class NguonCProvider : MainAPI() {
         }
 
         val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
-        val prewarmed = java.util.concurrent.atomic.AtomicBoolean(false)
-        val results = items.amap { obj ->
+        val resolvedOrExternal: List<Pair<ResolvedServerLink?, Boolean>> = items.amap { obj ->
             val serverName = obj.str("server") ?: name
             val m3u8 = obj.str("m3u8")
             val embed = obj.str("embed")
@@ -505,25 +520,15 @@ class NguonCProvider : MainAPI() {
                     "User-Agent" to CHROME_UA,
                     "Referer" to "$mainUrl/"
                 )
-                val playUrl = if (isCasting) {
-                    m3u8
-                } else {
-                    HlsStreamProxy.wrapM3u8(m3u8, reqHeaders, optimizedClient, prewarm = prewarmed.compareAndSet(false, true))
-                }
-                val link = newExtractorLink(
-                    source = name,
-                    name = serverName,
-                    url = playUrl,
-                    type = ExtractorLinkType.M3U8
-                ) {
-                    this.referer = if (playUrl == m3u8) "$mainUrl/" else ""
-                    this.quality = Qualities.P1080.value
-                    this.headers = if (playUrl == m3u8) reqHeaders else emptyMap()
-                }
-                synchronized(emitLock) {
-                    callback(link)
-                }
-                true
+                Pair(
+                    ResolvedServerLink(
+                        label = "$name • $serverName",
+                        streamUrl = m3u8,
+                        referer = "$mainUrl/",
+                        headers = reqHeaders
+                    ),
+                    true
+                )
             } else if (!embed.isNullOrBlank()) {
                 val streamUrl = if (embed.contains("streamc", ignoreCase = true)) {
                     StreamcDecryptor.resolve(http, embed, mainUrl)
@@ -537,32 +542,54 @@ class NguonCProvider : MainAPI() {
                         "Referer" to embed,
                         "Origin" to embedOrigin
                     )
-                    val playUrl = if (isCasting) {
-                        streamUrl
-                    } else {
-                        HlsStreamProxy.wrapM3u8(streamUrl, reqHeaders, optimizedClient, prewarm = prewarmed.compareAndSet(false, true))
-                    }
-                    val link = newExtractorLink(
+                    Pair(
+                        ResolvedServerLink(
+                            label = "$name • $serverName",
+                            streamUrl = streamUrl,
+                            referer = embed,
+                            headers = reqHeaders
+                        ),
+                        true
+                    )
+                } else {
+                    Pair<ResolvedServerLink?, Boolean>(
+                        null,
+                        loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)
+                    )
+                }
+            } else {
+                Pair<ResolvedServerLink?, Boolean>(null, false)
+            }
+        }
+
+        var found = false
+        var prewarmed = false
+        for ((resolved, ok) in resolvedOrExternal) {
+            if (resolved != null) {
+                val isFirst = !prewarmed
+                if (isFirst) prewarmed = true
+                val playUrl = if (isCasting) {
+                    resolved.streamUrl
+                } else {
+                    HlsStreamProxy.wrapM3u8(resolved.streamUrl, resolved.headers, optimizedClient, prewarm = isFirst)
+                }
+                callback(
+                    newExtractorLink(
                         source = name,
-                        name = "$name • $serverName",
+                        name = resolved.label,
                         url = playUrl,
                         type = ExtractorLinkType.M3U8
                     ) {
-                        this.referer = if (playUrl == streamUrl) embed else ""
+                        this.referer = if (playUrl == resolved.streamUrl) resolved.referer else ""
                         this.quality = Qualities.P1080.value
-                        this.headers = if (playUrl == streamUrl) reqHeaders else emptyMap()
+                        this.headers = if (playUrl == resolved.streamUrl) resolved.headers else emptyMap()
                     }
-                    synchronized(emitLock) {
-                        callback(link)
-                    }
-                    true
-                } else {
-                    loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)
-                }
-            } else {
-                false
+                )
+                found = true
+            } else if (ok) {
+                found = true
             }
         }
-        return results.any { it }
+        return found
     }
 }

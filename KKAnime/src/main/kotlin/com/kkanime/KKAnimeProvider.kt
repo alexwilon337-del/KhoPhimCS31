@@ -224,9 +224,10 @@ class KKAnimeProvider : MainAPI() {
             }
         }
 
+        val canonicalUrl = "$mainUrl/phim/$slug"
         val isSingle = movie.str("type") == "single" && subMap.size <= 1 && dubMap.size <= 1
         if (isSingle && allLinks.length() > 0 && (subMap.isEmpty() || dubMap.isEmpty())) {
-            return newMovieLoadResponse(title, url, TvType.AnimeMovie, allLinks.toString()) {
+            return newMovieLoadResponse(title, canonicalUrl, TvType.AnimeMovie, allLinks.toString()) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = background
                 this.plot = plot
@@ -276,7 +277,7 @@ class KKAnimeProvider : MainAPI() {
         )
         progress.shortTag?.let { if (!tags.contains(it)) tags.add(0, it) }
 
-        return newAnimeLoadResponse(title, url, TvType.Anime) {
+        return newAnimeLoadResponse(title, canonicalUrl, TvType.Anime) {
             this.engName = movie.str("origin_name")
             this.posterUrl = poster
             this.backgroundPosterUrl = background

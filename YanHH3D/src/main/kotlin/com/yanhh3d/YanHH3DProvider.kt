@@ -212,7 +212,7 @@ class YanHH3DProvider : MainAPI() {
             val watchUrl = watchUrls[idx]
             try {
                 val isWatchUrlSub = watchUrl.contains("/sever2/", ignoreCase = true) ||
-                    watchDoc.select("a.btn-play.active, .btn-play").any { it.text().contains("vietsub", ignoreCase = true) }
+                    watchDoc.select("a.btn-play.active").any { it.text().contains("vietsub", ignoreCase = true) }
 
                 for (epEl in watchDoc.select("#episodes-content a.ep-item")) {
                     val epUrl = fixUrlNull(epEl.attr("href")) ?: continue
@@ -328,6 +328,13 @@ class YanHH3DProvider : MainAPI() {
         val lower = label.lowercase()
         val is4k = lower.contains("4k") || lower.contains("2160")
         val is1080 = lower.contains("1080")
+        val is720 = lower.contains("720")
+        val qualBonus = when {
+            is4k -> 3
+            is1080 -> 2
+            is720 -> 1
+            else -> 0
+        }
         val isFb = srcUrl.contains("play-fb", true) || srcUrl.contains("fbcdn", true)
         val isTikTok = label.endsWith("-") || srcUrl.contains("tiktok", true)
         val isDrive = label.endsWith("+") || srcUrl.contains("/embed/", true)
@@ -336,10 +343,10 @@ class YanHH3DProvider : MainAPI() {
             is4k && isTikTok -> 100 // 4K TikTok CDN lên đầu
             isFb -> 95               // FB CDN siêu mượt
             is1080 && isTikTok -> 90 // 1080 TikTok CDN
-            isDrive -> 85            // Google Drive CDN (+ /embed/)
-            isTikTok -> 80
-            isStreamc -> 60
-            else -> 10               // Defifa / proxy chậm xuống cuối
+            isDrive -> 85 + qualBonus // Google Drive CDN (+ /embed/)
+            isTikTok -> 80 + qualBonus
+            isStreamc -> 60 + qualBonus
+            else -> 10 + qualBonus    // Defifa / proxy chậm xuống cuối, vẫn ưu tiên 4K > 1080 khi trùng URL
         }
     }
 
@@ -558,8 +565,8 @@ class YanHH3DProvider : MainAPI() {
             } else {
                 Pair(el.text().trim().ifBlank { "Server" }, src)
             }
-        }.distinctBy { it.second }
-            .sortedByDescending { (rawLabel, srcUrl) -> getServerPriority(rawLabel, srcUrl) }
+        }.sortedByDescending { (rawLabel, srcUrl) -> getServerPriority(rawLabel, srcUrl) }
+            .distinctBy { it.second }
         val nonTrailer = parsed.filterNot { (label, src) -> isTrailerServer(label, src) }
         return nonTrailer.ifEmpty { parsed }
     }
