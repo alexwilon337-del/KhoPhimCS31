@@ -339,15 +339,15 @@ class YanHH3DProvider : MainAPI() {
         val isTikTok = label.endsWith("-") || srcUrl.contains("tiktok", true)
         val isDrive = label.endsWith("+") || srcUrl.contains("/embed/", true)
         val isStreamc = srcUrl.contains("streamc", true)
-        return when {
-            is4k && isTikTok -> 100 // 4K TikTok CDN lên đầu
-            isFb -> 95               // FB CDN siêu mượt
-            is1080 && isTikTok -> 90 // 1080 TikTok CDN
-            isDrive -> 85 + qualBonus // Google Drive CDN (+ /embed/)
-            isTikTok -> 80 + qualBonus
-            isStreamc -> 60 + qualBonus
-            else -> 10 + qualBonus    // Defifa / proxy chậm xuống cuối, vẫn ưu tiên 4K > 1080 khi trùng URL
+        val cdnScore = when {
+            isFb -> 50
+            isTikTok -> 45
+            isDrive -> 40
+            isStreamc -> 25
+            else -> 10 // Defifa / mirror dự phòng
         }
+        // Luôn xếp toàn bộ server 4K lên trên 1080p/HD/720p, trong cùng độ phân giải ưu tiên CDN nhanh hơn
+        return (if (is4k) 100 else 0) + cdnScore + qualBonus
     }
 
     private fun isTrailerServer(rawLabel: String, srcUrl: String): Boolean {
@@ -409,8 +409,9 @@ class YanHH3DProvider : MainAPI() {
                 else -> Qualities.P720.value
             }
         }
-        // Chỉ hạ cấp độ ưu tiên của Defifa đơn lẻ khi đã có server CDN nhanh để tránh player chọn nhầm link chậm
-        val finalQuality = if (isDefifa && hasFastAlternative) minOf(rawQuality, Qualities.P480.value) else rawQuality
+        // Giữ nguyên P2160 cho 4K để player luôn ưu tiên 4K; chỉ hạ cấp Defifa thường khi đã có CDN nhanh hơn
+        val is4kQuality = rawQuality >= Qualities.P2160.value
+        val finalQuality = if (isDefifa && hasFastAlternative && !is4kQuality) minOf(rawQuality, Qualities.P480.value) else rawQuality
 
         return Pair(serverLabel, finalQuality)
     }
@@ -691,7 +692,10 @@ class YanHH3DProvider : MainAPI() {
         }.toHashSet()
 
         val fastAndPairedServers = workingServers.filter { (rawLabel, srcUrl) ->
-            isFastServerPair(rawLabel, srcUrl) || baseTierKey(rawLabel) in tikTokTiers
+            isFastServerPair(rawLabel, srcUrl) ||
+                baseTierKey(rawLabel) in tikTokTiers ||
+                rawLabel.contains("4k", ignoreCase = true) ||
+                rawLabel.contains("2160")
         }.ifEmpty { workingServers }
 
         val anyExternal = AtomicBoolean(false)
