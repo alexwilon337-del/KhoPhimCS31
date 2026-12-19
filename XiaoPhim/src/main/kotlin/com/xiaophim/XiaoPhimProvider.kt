@@ -216,87 +216,91 @@ class XiaoPhimProvider : MainAPI() {
         return result
     }
 
-    /**
-     * Trích xuất JSON object của phim (chứa mảng `seasons`) từ script `self.__next_f.push([1,"..."])` của Next.js.
-     * Quét tuyến tính O(N) thay vì Regex để tránh StackOverflowError trên các bộ phim dài tập (>1MB HTML).
-     */
-    private fun extractMovieJsonFromHtml(doc: org.jsoup.nodes.Document): JSONObject? {
-        for (script in doc.select("script")) {
-            val data = script.data()
-            if (!data.contains("seasons")) continue
-            for (rawLiteral in findNextPushStringLiterals(data)) {
-                val unescaped = try {
-                    JSONArray("[$rawLiteral]").getString(0)
-                } catch (_: Exception) {
+    private fun extractMovieJsonFromText(source: String): JSONObject? {
+        if (!source.contains("seasons")) return null
+        for (rawLiteral in findNextPushStringLiterals(source)) {
+            val unescaped = try {
+                JSONArray("[$rawLiteral]").getString(0)
+            } catch (_: Exception) {
+                continue
+            }
+            val seasonsKeyIdx = unescaped.indexOf("\"seasons\":")
+            if (seasonsKeyIdx == -1) continue
+
+            // Tìm từ đầu chunk các `{` ở cùng cấp với `"seasons":`
+            val stack = ArrayDeque<Int>()
+            var inStr = false
+            var escape = false
+            for (i in 0 until seasonsKeyIdx) {
+                val c = unescaped[i]
+                if (escape) {
+                    escape = false
                     continue
                 }
-                val seasonsKeyIdx = unescaped.indexOf("\"seasons\":")
-                if (seasonsKeyIdx == -1) continue
-
-                // Tìm từ đầu chunk các `{` ở cùng cấp với `"seasons":`
-                val stack = ArrayDeque<Int>()
-                var inStr = false
-                var escape = false
-                for (i in 0 until seasonsKeyIdx) {
-                    val c = unescaped[i]
-                    if (escape) {
-                        escape = false
-                        continue
-                    }
-                    if (c == '\\' && inStr) {
-                        escape = true
-                        continue
-                    }
-                    if (c == '"') {
-                        inStr = !inStr
-                        continue
-                    }
-                    if (!inStr) {
-                        if (c == '{') stack.addLast(i)
-                        else if (c == '}' && stack.isNotEmpty()) stack.removeLast()
-                    }
+                if (c == '\\' && inStr) {
+                    escape = true
+                    continue
                 }
-                val startIdx = stack.lastOrNull() ?: continue
+                if (c == '"') {
+                    inStr = !inStr
+                    continue
+                }
+                if (!inStr) {
+                    if (c == '{') stack.addLast(i)
+                    else if (c == '}' && stack.isNotEmpty()) stack.removeLast()
+                }
+            }
+            val startIdx = stack.lastOrNull() ?: continue
 
-                // Quét xuôi từ `startIdx` để tìm dấu `}` đóng cân bằng
-                var depth = 0
-                inStr = false
-                escape = false
-                var endIdx = -1
-                for (i in startIdx until unescaped.length) {
-                    val c = unescaped[i]
-                    if (escape) {
-                        escape = false
-                        continue
-                    }
-                    if (c == '\\' && inStr) {
-                        escape = true
-                        continue
-                    }
-                    if (c == '"') {
-                        inStr = !inStr
-                        continue
-                    }
-                    if (!inStr) {
-                        if (c == '{') depth++
-                        else if (c == '}') {
-                            depth--
-                            if (depth == 0) {
-                                endIdx = i
-                                break
-                            }
+            // Quét xuôi từ `startIdx` để tìm dấu `}` đóng cân bằng
+            var depth = 0
+            inStr = false
+            escape = false
+            var endIdx = -1
+            for (i in startIdx until unescaped.length) {
+                val c = unescaped[i]
+                if (escape) {
+                    escape = false
+                    continue
+                }
+                if (c == '\\' && inStr) {
+                    escape = true
+                    continue
+                }
+                if (c == '"') {
+                    inStr = !inStr
+                    continue
+                }
+                if (!inStr) {
+                    if (c == '{') depth++
+                    else if (c == '}') {
+                        depth--
+                        if (depth == 0) {
+                            endIdx = i
+                            break
                         }
                     }
                 }
-                if (endIdx > startIdx) {
-                    val parsed = try {
-                        JSONObject(unescaped.substring(startIdx, endIdx + 1))
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (parsed != null) return parsed
-                }
             }
+            if (endIdx > startIdx) {
+                val parsed = try {
+                    JSONObject(unescaped.substring(startIdx, endIdx + 1))
+                } catch (_: Exception) {
+                    null
+                }
+                if (parsed != null) return parsed
+            }
+        }
+        return null
+    }
+
+    /**
+     * Trích xuất JSON object của phim (chứa mảng `seasons`) từ script `self.__next_f.push([1,"..."])` của Next.js.
+     * Quét tuyến tính O(N) trực tiếp trên HTML thô để tránh dựng DOM Jsoup (tốn RAM) cho phim dài tập.
+     */
+    private fun extractMovieJsonFromHtml(doc: org.jsoup.nodes.Document): JSONObject? {
+        for (script in doc.select("script")) {
+            extractMovieJsonFromText(script.data())?.let { return it }
         }
         return null
     }
@@ -432,9 +436,8 @@ class XiaoPhimProvider : MainAPI() {
             targetUrl = normalizeDomainUrl(url)
             http.get(targetUrl, headers = headers, timeout = 15L).text
         }
-        val doc = org.jsoup.Jsoup.parse(html)
-
-        val movie = extractMovieJsonFromHtml(doc)
+        val doc by lazy { org.jsoup.Jsoup.parse(html) }
+        val movie = extractMovieJsonFromText(html) ?: extractMovieJsonFromHtml(doc)
         val title = movie?.str("name")
             ?: doc.selectFirst("h1, h2.heading-md")?.text()?.trim()
             ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
@@ -450,7 +453,9 @@ class XiaoPhimProvider : MainAPI() {
 
         val rawPlot = movie?.str("content")
             ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()
-        val plot = rawPlot?.let { org.jsoup.Jsoup.parse(it).text().trim() }?.takeIf { it.isNotEmpty() }
+        val plot = rawPlot?.let {
+            if (it.contains('<') || it.contains('&')) org.jsoup.Jsoup.parse(it).text().trim() else it.trim()
+        }?.takeIf { it.isNotEmpty() }
 
         val year = movie?.optInt("year", 0)?.takeIf { it > 1900 }
         val imdbId = movie?.str("imdb_id")?.takeIf { it.startsWith("tt") }
@@ -636,10 +641,7 @@ class XiaoPhimProvider : MainAPI() {
                 }
             }
 
-            if (sub.startsWith("http") &&
-                !sub.contains("secure-play/media4k", ignoreCase = true) &&
-                emittedSubs.add(sub)
-            ) {
+            if (sub.startsWith("http") && emittedSubs.add(sub)) {
                 subtitleCallback(newSubtitleFile("Vietnamese", sub))
             }
 

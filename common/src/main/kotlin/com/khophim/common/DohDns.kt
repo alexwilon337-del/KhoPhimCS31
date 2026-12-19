@@ -41,7 +41,11 @@ object DohDns : Dns {
     @Volatile
     private var upstreamFallbackDns: Dns? = null
 
-    private val sharedConnectionPool = ConnectionPool(16, 3, TimeUnit.MINUTES)
+    private val sharedConnectionPool = ConnectionPool(10, 2, TimeUnit.MINUTES)
+    private val sharedDispatcher = Dispatcher().apply {
+        maxRequests = 48
+        maxRequestsPerHost = 12
+    }
 
     private val dohQueryClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -340,13 +344,9 @@ object DohDns : Dns {
         if (baseClient.dns !== this) {
             upstreamFallbackDns = baseClient.dns
         }
-        val dispatcher = Dispatcher().apply {
-            maxRequests = 64
-            this.maxRequestsPerHost = maxRequestsPerHost
-        }
         return baseClient.newBuilder()
             .dns(this)
-            .dispatcher(dispatcher)
+            .dispatcher(sharedDispatcher)
             .connectionPool(sharedConnectionPool)
             .eventListenerFactory(ipHealthEventListenerFactory)
             .pingInterval(20, TimeUnit.SECONDS)

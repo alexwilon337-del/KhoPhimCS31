@@ -7,7 +7,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.BufferedOutputStream
 import java.io.BufferedReader
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStreamReader
 import java.net.InetAddress
@@ -16,6 +15,8 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -23,24 +24,37 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Proxy HTTP cục bộ trên 127.0.0.1 giúp phát HLS (.m3u8) nhanh và ổn định:
- * 1. Truyền dữ liệu từng khối (progressive streaming) ngay khi có byte đầu tiên sau khi kiểm tra header.
- * 2. Tải trước có kiểm soát theo từng host (tránh bóp/đóng kết nối hàng loạt trên CDN giới hạn luồng).
- * 3. Lọc bỏ các cụm quảng cáo chèn qua #EXT-X-DISCONTINUITY (/v9/.../segment_, /ads/, ...).
- * 4. Tự động chuyển sang mirror dự phòng theo từng phân đoạn khi link chính bị lỗi 404/403 hoặc trả ảnh rỗng.
- * 5. Loại bỏ header ảnh giả mạo (PNG/GIF/JPG/WebP) bọc ngoài phân đoạn MPEG-TS.
+ * Proxy HTTP cục bộ trên 127.0.0.1 giúp phát HLS (.m3u8) nhanh và ổn định, tối ưu RAM cho TV/box yếu:
+ * 1. Truyền dữ liệu từng khối (progressive streaming) và giải phóng ngay khối đã gửi khi vượt ngưỡng cache (4K).
+ * 2. Giới hạn cache và lookahead động theo heap JVM, tính cả dữ liệu đang tải (in-flight).
+ * 3. Tải trước có kiểm soát theo từng host (tránh bóp/đóng kết nối hàng loạt trên CDN giới hạn luồng).
+ * 4. Lọc bỏ các cụm quảng cáo chèn qua #EXT-X-DISCONTINUITY (/v9/.../segment_, /ads/, ...).
+ * 5. Tự động chuyển đổi qua lại nguồn chính ↔ mirror dự phòng khi lỗi 404/403 hoặc trả ảnh rỗng.
+ * 6. Loại bỏ header ảnh giả mạo (PNG/GIF/JPG/WebP) bọc ngoài phân đoạn MPEG-TS ngay trong 4KB đầu khi có thể.
  */
 object HlsStreamProxy {
-    private const val MAX_SESSIONS = 48
-    private const val MAX_TOTAL_CACHE_BYTES = 32L * 1024L * 1024L
-    private const val MAX_CACHE_SINGLE_SEGMENT_BYTES = 14L * 1024L * 1024L
-    private const val DEFAULT_SMALL_LOOKAHEAD = 4
-    private const val DEFAULT_MEDIUM_LOOKAHEAD = 3
-    private const val DEFAULT_LARGE_LOOKAHEAD = 2
+    private val maxHeapMb: Long = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
+    private const val MAX_SESSIONS = 16
+    private const val SESSION_IDLE_MS = 30 * 60 * 1000L
+    private const val MAX_AUX_CACHE_BYTES = 512 * 1024
+    private val MAX_TOTAL_CACHE_BYTES: Long = when {
+        maxHeapMb <= 192L -> 12L * 1024L * 1024L
+        maxHeapMb <= 384L -> 18L * 1024L * 1024L
+        else -> 24L * 1024L * 1024L
+    }
+    private val MAX_CACHE_SINGLE_SEGMENT_BYTES: Long = when {
+        maxHeapMb <= 192L -> 4L * 1024L * 1024L
+        maxHeapMb <= 384L -> 6L * 1024L * 1024L
+        else -> 8L * 1024L * 1024L
+    }
+    private const val DEFAULT_SMALL_LOOKAHEAD = 3
+    private const val DEFAULT_MEDIUM_LOOKAHEAD = 2
+    private const val DEFAULT_LARGE_LOOKAHEAD = 1
     private const val MAX_PREFETCH_PER_HOST = 2
     private const val PENALIZED_PREFETCH_PER_HOST = 1
     private const val HOST_PENALTY_MS = 60_000L
     private const val FALLBACK_AFTER_FAILS = 3
+    private const val STREAM_READ_BUF_BYTES = 64 * 1024
 
     // Chỉ xóa đường dẫn quảng cáo rõ ràng (/v9/<hex>/segment_, /ads/, ...), giữ nguyên các cảnh /convertv9/ của phim thật
     private val adUrlRegex = Regex(
@@ -53,6 +67,7 @@ object HlsStreamProxy {
     private val sessions = ConcurrentHashMap<Int, PlaylistSession>()
     private val sessionOrder = java.util.ArrayDeque<Int>()
     private val totalCachedBytes = AtomicLong(0L)
+    private val totalInFlightBytes = AtomicLong(0L)
     private val hostHealthMap = ConcurrentHashMap<String, HostHealth>()
 
     @Volatile
@@ -82,9 +97,11 @@ object HlsStreamProxy {
     }
 
     private val prefetchPool: ExecutorService by lazy {
-        Executors.newFixedThreadPool(4) { r ->
+        ThreadPoolExecutor(
+            3, 3, 30L, TimeUnit.SECONDS, LinkedBlockingQueue<Runnable>()
+        ) { r ->
             Thread(r, "hls-proxy-fetch").apply { isDaemon = true }
-        }
+        }.apply { allowCoreThreadTimeOut(true) }
     }
 
     private class HostHealth {
@@ -180,17 +197,34 @@ object HlsStreamProxy {
         val activeCall = AtomicReference<Call?>(null)
         val activeReaders = AtomicInteger(0)
 
-        private val chunks = ArrayList<ByteArray>()
+        @Volatile
+        var isPrefetchOnly = false
+
+        private val chunks = ArrayList<ByteArray?>()
+        private var releasedUpTo = 0
         private var bufferedBytes = 0L
+        private var accountedInFlightBytes = 0L
         private var cachingAborted = false
 
-        fun markCachedHit(cached: CachedSegment, slice: ByteArray) {
+        private fun updateInFlightLocked(newBytes: Long) {
+            val delta = newBytes - accountedInFlightBytes
+            if (delta != 0L) {
+                totalInFlightBytes.addAndGet(delta)
+                accountedInFlightBytes = newBytes
+            }
+        }
+
+        private fun clearChunksLocked() {
+            chunks.clear()
+            releasedUpTo = 0
+            bufferedBytes = 0L
+            updateInFlightLocked(0L)
+        }
+
+        fun markCachedHit(cached: CachedSegment) {
             synchronized(lock) {
-                totalPayloadLength = slice.size.toLong()
-                if (slice.isNotEmpty()) {
-                    chunks.add(slice)
-                    bufferedBytes = slice.size.toLong()
-                }
+                clearChunksLocked()
+                totalPayloadLength = (cached.data.size - cached.offset).coerceAtLeast(0).toLong()
                 cachedResult = cached
                 headerOk = true
                 headerReady = true
@@ -206,6 +240,7 @@ object HlsStreamProxy {
                 if (firstSlice.isNotEmpty()) {
                     chunks.add(firstSlice)
                     bufferedBytes += firstSlice.size.toLong()
+                    updateInFlightLocked(bufferedBytes)
                 }
                 if (payloadLen > MAX_CACHE_SINGLE_SEGMENT_BYTES || bufferedBytes > MAX_CACHE_SINGLE_SEGMENT_BYTES) {
                     cachingAborted = true
@@ -216,32 +251,46 @@ object HlsStreamProxy {
             }
         }
 
-        fun appendChunk(slice: ByteArray) {
-            if (slice.isEmpty()) return
+        /** Trả `false` nếu nên dừng tải sớm (prefetch vượt ngưỡng cache khi chưa có reader nào đang phát). */
+        fun appendChunk(slice: ByteArray): Boolean {
+            if (slice.isEmpty()) return true
             synchronized(lock) {
                 chunks.add(slice)
                 bufferedBytes += slice.size.toLong()
+                updateInFlightLocked(bufferedBytes)
                 if (bufferedBytes > MAX_CACHE_SINGLE_SEGMENT_BYTES) {
                     cachingAborted = true
+                    if (isPrefetchOnly && activeReaders.get() == 0) {
+                        clearChunksLocked()
+                        return false
+                    }
                 }
                 lock.notifyAll()
             }
+            return true
         }
 
         fun finishSuccess(session: PlaylistSession, idx: Int): CachedSegment? {
             var seg: CachedSegment? = null
             synchronized(lock) {
                 activeCall.set(null)
-                if (!cancelled.get() && !cachingAborted && bufferedBytes > 0L) {
+                val canCache = !cancelled.get() && !cachingAborted && bufferedBytes > 0L &&
+                    bufferedBytes <= MAX_CACHE_SINGLE_SEGMENT_BYTES &&
+                    bufferedBytes <= MAX_TOTAL_CACHE_BYTES - 2L * 1024L * 1024L
+                if (canCache) {
                     val total = bufferedBytes.toInt()
                     val merged = ByteArray(total)
                     var pos = 0
-                    for (c in chunks) {
+                    for (i in releasedUpTo until chunks.size) {
+                        val c = chunks[i] ?: continue
                         System.arraycopy(c, 0, merged, pos, c.size)
                         pos += c.size
                     }
                     seg = cacheSegment(session, idx, merged, 0)
                     cachedResult = seg
+                    clearChunksLocked()
+                } else if (activeReaders.get() == 0) {
+                    clearChunksLocked()
                 }
                 completed = true
                 streamFailed = false
@@ -259,6 +308,7 @@ object HlsStreamProxy {
                     headerOk = false
                     headerReady = true
                 }
+                clearChunksLocked()
                 completed = true
                 lock.notifyAll()
             }
@@ -272,6 +322,7 @@ object HlsStreamProxy {
                     headerOk = false
                     headerReady = true
                 }
+                clearChunksLocked()
                 completed = true
                 streamFailed = true
                 lock.notifyAll()
@@ -318,6 +369,9 @@ object HlsStreamProxy {
             activeReaders.incrementAndGet()
             try {
                 if (!awaitHeader()) return false
+                synchronized(lock) {
+                    if (releasedUpTo > 0) return false
+                }
                 val payloadLen = totalPayloadLength
                 val useChunked = payloadLen < 0L
                 val hdr = if (sendRange206Zero && payloadLen > 0L) {
@@ -358,6 +412,8 @@ object HlsStreamProxy {
                 try {
                     while (true) {
                         var chunk: ByteArray? = null
+                        var directTail: CachedSegment? = null
+                        var directOffset = 0
                         var isDone = false
                         var failed = false
                         var wasCancelled = false
@@ -369,8 +425,33 @@ object HlsStreamProxy {
                                     return true
                                 }
                             }
+                            if (cachingAborted && activeReaders.get() == 1) {
+                                while (releasedUpTo < nextIdx && releasedUpTo < chunks.size) {
+                                    val dropped = chunks[releasedUpTo]
+                                    chunks[releasedUpTo++] = null
+                                    if (dropped != null) {
+                                        bufferedBytes = (bufferedBytes - dropped.size.toLong()).coerceAtLeast(0L)
+                                    }
+                                }
+                                updateInFlightLocked(bufferedBytes)
+                            }
+                            val cr = cachedResult
                             if (nextIdx < chunks.size) {
-                                chunk = chunks[nextIdx++]
+                                val c = chunks[nextIdx]
+                                if (c == null) {
+                                    return true
+                                }
+                                chunk = c
+                                if (cachingAborted && activeReaders.get() == 1) {
+                                    chunks[nextIdx] = null
+                                    releasedUpTo = nextIdx + 1
+                                    bufferedBytes = (bufferedBytes - c.size.toLong()).coerceAtLeast(0L)
+                                    updateInFlightLocked(bufferedBytes)
+                                }
+                                nextIdx++
+                            } else if (completed && !streamFailed && !cancelled.get() && cr != null) {
+                                directTail = cr
+                                directOffset = writtenBytes.toInt()
                             } else {
                                 isDone = completed
                                 failed = streamFailed
@@ -390,6 +471,23 @@ object HlsStreamProxy {
                             writtenBytes += b.size.toLong()
                             val caughtUp = synchronized(lock) { nextIdx >= chunks.size }
                             if (caughtUp) out.flush()
+                        } else if (directTail != null) {
+                            val cr = directTail!!
+                            val start = cr.offset + directOffset
+                            val rem = cr.data.size - start
+                            if (rem > 0) {
+                                if (useChunked) {
+                                    out.write((rem.toString(16) + "\r\n").toByteArray(Charsets.US_ASCII))
+                                    out.write(cr.data, start, rem)
+                                    out.write(crlf)
+                                } else {
+                                    out.write(cr.data, start, rem)
+                                }
+                                writtenBytes += rem.toLong()
+                            }
+                            if (useChunked) out.write(endChunk)
+                            out.flush()
+                            return true
                         } else if (wasCancelled || failed ||
                             (isDone && !useChunked && payloadLen >= 0L && writtenBytes < payloadLen)
                         ) {
@@ -407,8 +505,12 @@ object HlsStreamProxy {
                 }
             } finally {
                 val remaining = activeReaders.decrementAndGet()
-                if (remaining == 0 && cachingAborted) {
-                    cancel()
+                if (remaining == 0) {
+                    if (cachingAborted) {
+                        cancel()
+                    } else if (completed) {
+                        synchronized(lock) { clearChunksLocked() }
+                    }
                 }
             }
         }
@@ -627,7 +729,7 @@ object HlsStreamProxy {
 
         synchronized(sessionOrder) {
             val now = System.currentTimeMillis()
-            val idleCutoff = now - 2 * 60 * 60 * 1000L
+            val idleCutoff = now - SESSION_IDLE_MS
             for (existingId in sessionOrder) {
                 val existing = sessions[existingId]
                 if (existing != null && existing.key == key) {
@@ -847,8 +949,6 @@ object HlsStreamProxy {
 
             if (pending.headerReady && pending.headerOk) {
                 triggerPrefetch(session, idx)
-            } else if (idx + 1 < session.segUrls.size) {
-                triggerPrefetch(session, idx, maxToSchedule = 1)
             }
 
             if (pending.streamTo(out, sendRange206Zero = isZeroStartRange)) {
@@ -863,10 +963,15 @@ object HlsStreamProxy {
                 return
             }
             if (!pending.permanentFailure.get() && !pending.cancelled.get()) {
-                pending.cancel()
                 val retryPending = PendingSegment()
-                val replaced = session.inFlight.replace(idx, pending, retryPending)
-                val prevRetry = if (replaced) null else session.inFlight.putIfAbsent(idx, retryPending)
+                val registerRetry = pending.activeReaders.get() == 0
+                val prevRetry = if (registerRetry) {
+                    pending.cancel()
+                    val replaced = session.inFlight.replace(idx, pending, retryPending)
+                    if (replaced) null else session.inFlight.putIfAbsent(idx, retryPending)
+                } else {
+                    null
+                }
                 val targetPending = prevRetry ?: retryPending
                 if (prevRetry == null) {
                     urgentStreamPool.execute {
@@ -875,7 +980,7 @@ object HlsStreamProxy {
                         } catch (_: Throwable) {
                             retryPending.finishFailure()
                         } finally {
-                            session.inFlight.remove(idx, retryPending)
+                            if (registerRetry) session.inFlight.remove(idx, retryPending)
                         }
                     }
                 }
@@ -916,7 +1021,7 @@ object HlsStreamProxy {
                 writeError(socket, 502, "Aux Fetch Failed")
                 return
             }
-            if (bytes.size <= 2 * 1024 * 1024) {
+            if (bytes.size <= MAX_AUX_CACHE_BYTES) {
                 session.auxCache[idx] = bytes
             }
             bytes
@@ -1216,10 +1321,10 @@ object HlsStreamProxy {
         for (idx in start..end) {
             if (scheduled >= maxToSchedule) break
             if (session.segCache.containsKey(idx) || session.inFlight.containsKey(idx)) continue
-            if (totalCachedBytes.get() >= MAX_TOTAL_CACHE_BYTES) {
+            if (totalCachedBytes.get() + totalInFlightBytes.get() >= MAX_TOTAL_CACHE_BYTES) {
                 val reserve = maxOf(session.avgSegBytes.get(), 1_500_000L)
                 ensureCacheBudget(reserve, preferOtherSessionId = session.id)
-                if (totalCachedBytes.get() >= MAX_TOTAL_CACHE_BYTES) break
+                if (totalCachedBytes.get() + totalInFlightBytes.get() >= MAX_TOTAL_CACHE_BYTES) break
             }
             scheduleSegmentFetch(session, idx)
             scheduled++
@@ -1228,7 +1333,7 @@ object HlsStreamProxy {
 
     private fun scheduleSegmentFetch(session: PlaylistSession, idx: Int): PendingSegment {
         session.inFlight[idx]?.let { return it }
-        val pending = PendingSegment()
+        val pending = PendingSegment().apply { isPrefetchOnly = true }
         val prev = session.inFlight.putIfAbsent(idx, pending)
         if (prev != null) return prev
 
@@ -1317,12 +1422,7 @@ object HlsStreamProxy {
         isUrgent: Boolean
     ) {
         session.segCache[idx]?.let { cached ->
-            val slice = if (cached.offset < cached.data.size) {
-                cached.data.copyOfRange(cached.offset, cached.data.size)
-            } else {
-                ByteArray(0)
-            }
-            pending.markCachedHit(cached, slice)
+            pending.markCachedHit(cached)
             return
         }
 
@@ -1358,6 +1458,7 @@ object HlsStreamProxy {
         }
 
         var finalPermanent = firstOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER
+        var mirrorTransient = false
 
         // Chuyển đổi qua lại giữa nguồn chính và mirror dự phòng nếu nguồn thử đầu tiên thất bại trước khi gửi header
         if (canUseMirror && firstOutcome != AttemptOutcome.FAILED_AFTER_HEADER) {
@@ -1371,6 +1472,7 @@ object HlsStreamProxy {
                     if (fbOutcome == AttemptOutcome.SUCCESS || fbOutcome == AttemptOutcome.FAILED_AFTER_HEADER) {
                         return
                     }
+                    if (fbOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER) mirrorTransient = true
                     finalPermanent = finalPermanent && (fbOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER)
                 }
             } else if (!pending.cancelled.get()) {
@@ -1381,6 +1483,7 @@ object HlsStreamProxy {
                     return
                 }
                 if (primaryOutcome == AttemptOutcome.FAILED_AFTER_HEADER) return
+                if (primaryOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER) mirrorTransient = true
                 finalPermanent = finalPermanent && (primaryOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER)
             }
         }
@@ -1395,7 +1498,7 @@ object HlsStreamProxy {
                     return
                 }
                 if (retryOutcome == AttemptOutcome.FAILED_AFTER_HEADER) return
-                finalPermanent = (retryOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER)
+                finalPermanent = (retryOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER) && !mirrorTransient
             }
         }
 
@@ -1468,24 +1571,37 @@ object HlsStreamProxy {
                 if (prefixLen <= 0) return AttemptOutcome.TRANSIENT_BEFORE_HEADER
 
                 val prefixBytes: ByteArray
-                if (hasImageHeader(firstBuf, prefixLen)) {
-                    val cap = ByteArrayOutputStream(65536)
-                    cap.write(firstBuf, 0, prefixLen)
-                    val tmp = ByteArray(8192)
-                    while (cap.size() < 65536) {
-                        val toRead = minOf(tmp.size, 65536 - cap.size())
-                        val n = bodyStream.read(tmp, 0, toRead)
-                        if (n < 0) break
-                        cap.write(tmp, 0, n)
+                var offset = 0
+                val rawTsSyncAtZeroEarly = isTsSyncAt(firstBuf, prefixLen, 0)
+                if (!rawTsSyncAtZeroEarly && hasImageHeader(firstBuf, prefixLen)) {
+                    // Tìm sync TS ngay trong 4KB đầu (streamvsmov chỉ chèn ~637B PNG) trước khi cấp phát buffer 64KB
+                    offset = findMediaOffset(firstBuf, prefixLen)
+                    if (offset > 0) {
+                        prefixBytes = firstBuf
+                    } else {
+                        val cap = ByteArray(65536)
+                        System.arraycopy(firstBuf, 0, cap, 0, prefixLen)
+                        var totalPrefix = prefixLen
+                        var nextCheck = maxOf(1024, totalPrefix)
+                        while (totalPrefix < cap.size) {
+                            val n = bodyStream.read(cap, totalPrefix, minOf(8192, cap.size - totalPrefix))
+                            if (n < 0) break
+                            totalPrefix += n
+                            if (totalPrefix >= nextCheck) {
+                                offset = findMediaOffset(cap, totalPrefix)
+                                if (offset > 0) break
+                                nextCheck = totalPrefix + 8192
+                            }
+                        }
+                        if (offset == 0) offset = findMediaOffset(cap, totalPrefix)
+                        prefixBytes = cap
+                        prefixLen = totalPrefix
                     }
-                    prefixBytes = cap.toByteArray()
-                    prefixLen = prefixBytes.size
                 } else {
                     prefixBytes = firstBuf
                 }
 
-                val rawTsSyncAtZero = isTsSyncAt(prefixBytes, prefixLen, 0)
-                val offset = if (rawTsSyncAtZero) 0 else findMediaOffset(prefixBytes, prefixLen)
+                val rawTsSyncAtZero = offset == 0 && isTsSyncAt(prefixBytes, prefixLen, 0)
                 val isImg = !rawTsSyncAtZero && hasImageHeader(prefixBytes, prefixLen)
                 val dummyImage = offset == 0 && isImg &&
                     (!session.hasEncryption || prefixLen < 16384 || (upstreamLen in 1L..32768L))
@@ -1507,7 +1623,7 @@ object HlsStreamProxy {
                 headerPublished = true
 
                 var receivedBodyBytes = firstSlice.size.toLong()
-                val readBuf = ByteArray(32 * 1024)
+                val readBuf = ByteArray(STREAM_READ_BUF_BYTES)
                 while (true) {
                     if (pending.cancelled.get()) {
                         pending.finishFailure()
@@ -1517,7 +1633,10 @@ object HlsStreamProxy {
                     if (n < 0) break
                     if (n > 0) {
                         receivedBodyBytes += n.toLong()
-                        pending.appendChunk(readBuf.copyOf(n))
+                        if (!pending.appendChunk(readBuf.copyOf(n))) {
+                            pending.finishFailure()
+                            return AttemptOutcome.FAILED_AFTER_HEADER
+                        }
                     }
                 }
 
@@ -1556,7 +1675,7 @@ object HlsStreamProxy {
         session.avgSegBytes.set(nextAvg)
 
         val entry = CachedSegment(data, offset, System.currentTimeMillis())
-        if (data.size.toLong() > MAX_TOTAL_CACHE_BYTES - 4L * 1024L * 1024L) return entry
+        if (data.size.toLong() > MAX_TOTAL_CACHE_BYTES - 2L * 1024L * 1024L) return entry
         ensureCacheBudget(data.size.toLong(), preferOtherSessionId = session.id)
         val prev = session.segCache.put(idx, entry)
         val delta = data.size.toLong() - (prev?.data?.size?.toLong() ?: 0L)
@@ -1680,8 +1799,8 @@ object HlsStreamProxy {
         rangeHeader: String?,
         isHead: Boolean
     ) {
-        val out = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
         val totalLen = (bytes.size - offset).coerceAtLeast(0)
+        val out = BufferedOutputStream(socket.getOutputStream(), minOf(maxOf(totalLen, 4096), 64 * 1024))
         val range = parseRange(rangeHeader, totalLen)
         if (range != null && range.first == -1) {
             val hdr = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
