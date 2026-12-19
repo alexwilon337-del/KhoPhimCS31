@@ -453,6 +453,9 @@ object HlsStreamProxy {
         var fallbackLookupAttempted: Boolean = false
 
         @Volatile
+        var usingFallbackPlaylist: Boolean = false
+
+        @Volatile
         var auxUrls: List<String> = emptyList()
 
         @Volatile
@@ -614,7 +617,13 @@ object HlsStreamProxy {
     ): Int {
         val headerSig = headers.entries.sortedBy { it.key.lowercase() }
             .joinToString("&") { "${it.key.lowercase()}=${it.value}" }
-        val key = "$upstreamUrl|${fallbackUrl.orEmpty()}|$headerSig"
+        val fbHeaderSig = if (!fallbackUrl.isNullOrBlank()) {
+            fallbackHeaders.entries.sortedBy { it.key.lowercase() }
+                .joinToString("&") { "${it.key.lowercase()}=${it.value}" }
+        } else {
+            ""
+        }
+        val key = "$upstreamUrl|${fallbackUrl.orEmpty()}|$headerSig|$fbHeaderSig"
 
         synchronized(sessionOrder) {
             val now = System.currentTimeMillis()
@@ -754,6 +763,7 @@ object HlsStreamProxy {
                 val fbText = fbRes?.bytes?.toString(Charsets.UTF_8)
                 if (fbRes != null && fbText != null && fbText.contains("#EXTM3U")) {
                     session.activePrimaryHeaders = session.fallbackHeaders
+                    session.usingFallbackPlaylist = true
                     finalResult = fbRes
                     rawText = fbText
                 }
@@ -1244,13 +1254,26 @@ object HlsStreamProxy {
         registerInFlight: Boolean = false
     ): CachedSegment? {
         session.segCache[idx]?.let { return it }
+        var stalePending: PendingSegment? = null
         session.inFlight[idx]?.let { pending ->
             val res = pending.awaitCompleted()
             if (res != null) return res
             if (pending.permanentFailure.get()) return null
+            stalePending = pending
         }
         val targetPending = PendingSegment()
-        val prev = if (registerInFlight) session.inFlight.putIfAbsent(idx, targetPending) else null
+        val prev = if (registerInFlight) {
+            val stale = stalePending
+            if (stale != null) {
+                stale.cancel()
+                if (session.inFlight.replace(idx, stale, targetPending)) null
+                else session.inFlight.putIfAbsent(idx, targetPending)
+            } else {
+                session.inFlight.putIfAbsent(idx, targetPending)
+            }
+        } else {
+            null
+        }
         if (prev != null) {
             return prev.awaitCompleted()
         }
@@ -1307,7 +1330,8 @@ object HlsStreamProxy {
             pending.finishFailure(permanent = true)
             return
         }
-        val useFallbackFirst = session.preferFallback.get() && !session.fallbackUpstreamUrl.isNullOrBlank()
+        val canUseMirror = !session.usingFallbackPlaylist && !session.fallbackUpstreamUrl.isNullOrBlank()
+        val useFallbackFirst = canUseMirror && session.preferFallback.get()
         val existingFbUrl = if (useFallbackFirst) ensureFallbackSegUrls(session).getOrNull(idx) else null
 
         val firstUrl: String
@@ -1333,23 +1357,35 @@ object HlsStreamProxy {
             return
         }
 
-        // Nếu nguồn chính thất bại (hoặc ảnh rỗng / HTML / 404), chuyển sang mirror dự phòng nếu có
-        if (firstIsPrimary && !session.fallbackUpstreamUrl.isNullOrBlank() &&
-            firstOutcome != AttemptOutcome.FAILED_AFTER_HEADER
-        ) {
-            if (session.consecutivePrimaryFailures.incrementAndGet() >= FALLBACK_AFTER_FAILS) {
-                session.preferFallback.set(true)
-            }
-            val fbUrl = ensureFallbackSegUrls(session).getOrNull(idx)
-            if (fbUrl != null && !pending.cancelled.get()) {
-                val fbOutcome = attemptStreamUrl(session, idx, fbUrl, session.fallbackHeaders, pending, isUrgent)
-                if (fbOutcome == AttemptOutcome.SUCCESS || fbOutcome == AttemptOutcome.FAILED_AFTER_HEADER) {
+        var finalPermanent = firstOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER
+
+        // Chuyển đổi qua lại giữa nguồn chính và mirror dự phòng nếu nguồn thử đầu tiên thất bại trước khi gửi header
+        if (canUseMirror && firstOutcome != AttemptOutcome.FAILED_AFTER_HEADER) {
+            if (firstIsPrimary) {
+                val fbUrl = ensureFallbackSegUrls(session).getOrNull(idx)
+                if (fbUrl != null && !pending.cancelled.get()) {
+                    if (session.consecutivePrimaryFailures.incrementAndGet() >= FALLBACK_AFTER_FAILS) {
+                        session.preferFallback.set(true)
+                    }
+                    val fbOutcome = attemptStreamUrl(session, idx, fbUrl, session.fallbackHeaders, pending, isUrgent)
+                    if (fbOutcome == AttemptOutcome.SUCCESS || fbOutcome == AttemptOutcome.FAILED_AFTER_HEADER) {
+                        return
+                    }
+                    finalPermanent = finalPermanent && (fbOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER)
+                }
+            } else if (!pending.cancelled.get()) {
+                val primaryOutcome = attemptStreamUrl(session, idx, primaryUrl, session.activePrimaryHeaders, pending, isUrgent)
+                if (primaryOutcome == AttemptOutcome.SUCCESS) {
+                    session.consecutivePrimaryFailures.set(0)
+                    session.preferFallback.set(false)
                     return
                 }
+                if (primaryOutcome == AttemptOutcome.FAILED_AFTER_HEADER) return
+                finalPermanent = finalPermanent && (primaryOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER)
             }
         }
 
-        // Nếu là lỗi tạm thời trước khi kịp gửi header (chưa có mirror hoặc mirror chưa cấu hình), thử lại 1 lần nhanh
+        // Nếu là lỗi tạm thời trước khi kịp gửi header, thử lại 1 lần nhanh
         if (firstOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER && !pending.cancelled.get()) {
             runCatching { Thread.sleep(150L) }
             if (!pending.cancelled.get()) {
@@ -1359,10 +1395,11 @@ object HlsStreamProxy {
                     return
                 }
                 if (retryOutcome == AttemptOutcome.FAILED_AFTER_HEADER) return
+                finalPermanent = (retryOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER)
             }
         }
 
-        pending.finishFailure(permanent = (firstOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER))
+        pending.finishFailure(permanent = finalPermanent)
     }
 
     private enum class AttemptOutcome {
@@ -1425,7 +1462,7 @@ object HlsStreamProxy {
                     val n = bodyStream.read(firstBuf, prefixLen, firstBuf.size - prefixLen)
                     if (n < 0) break
                     prefixLen += n
-                    val isRawTs = firstBuf[0] == 0x47.toByte() && !(prefixLen >= 4 && hasImageHeader(firstBuf, prefixLen))
+                    val isRawTs = prefixLen >= 4 && firstBuf[0] == 0x47.toByte() && !hasImageHeader(firstBuf, prefixLen)
                     if ((prefixLen >= 64 || isRawTs) && !hasImageHeader(firstBuf, prefixLen)) break
                 }
                 if (prefixLen <= 0) return AttemptOutcome.TRANSIENT_BEFORE_HEADER

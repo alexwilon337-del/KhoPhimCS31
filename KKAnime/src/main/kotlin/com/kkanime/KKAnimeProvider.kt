@@ -128,7 +128,8 @@ class KKAnimeProvider : MainAPI() {
         val currPage = pagination?.optInt("currentPage", page) ?: page
         val totalPages = pagination?.optInt("totalPages", currPage) ?: currPage
         val items = PageDeduplicator.dedupePage("kkanime|${request.data}", page, rawItems)
-        return newHomePageResponse(request.name, items, (currPage < totalPages || rawItems.size >= 20) && items.isNotEmpty())
+        val hasMore = if (pagination != null) currPage < totalPages else rawItems.size >= 20
+        return newHomePageResponse(request.name, items, hasMore && items.isNotEmpty())
     }
 
     override suspend fun search(query: String): List<SearchResponse> {

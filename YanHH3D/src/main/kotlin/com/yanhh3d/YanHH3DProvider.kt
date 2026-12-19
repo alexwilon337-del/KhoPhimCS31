@@ -882,11 +882,12 @@ class YanHH3DProvider : MainAPI() {
 
     /** Kiểm tra nhanh playlist TikTok CDN trên tối đa 3 phân đoạn phân bố (0, 1, 3) để phát hiện link chết hoặc 120B PNG. */
     private suspend fun probeTikTokStream(streamUrl: String, referer: String): TikTokProbeResult {
-        val plText = try {
-            http.get(streamUrl, referer = referer, headers = headers, timeout = 4L).text
+        val resp = try {
+            http.get(streamUrl, referer = referer, headers = headers, timeout = 4L)
         } catch (_: Exception) {
             return TikTokProbeResult(healthy = true, playlistText = null, workingSegments = 1)
         }
+        val plText = resp.text
         if (!plText.contains("#EXTM3U")) {
             return TikTokProbeResult(healthy = false, playlistText = null, workingSegments = 0)
         }
@@ -894,7 +895,7 @@ class YanHH3DProvider : MainAPI() {
             return TikTokProbeResult(healthy = true, playlistText = plText, workingSegments = 1)
         }
 
-        val base = streamUrl.toHttpUrlOrNull()
+        val base = resp.url.toHttpUrlOrNull() ?: streamUrl.toHttpUrlOrNull()
         val segs = plText.lineSequence()
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("#") }

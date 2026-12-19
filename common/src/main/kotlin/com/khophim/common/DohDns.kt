@@ -9,6 +9,7 @@ import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
 import java.net.Inet4Address
@@ -112,12 +113,13 @@ object DohDns : Dns {
             return Dns.SYSTEM.lookup(hostname)
         }
 
+        val hostKey = hostname.lowercase()
         val now = System.currentTimeMillis()
-        val cachedEntry = cache[hostname]
+        val cachedEntry = cache[hostKey]
         val validCache = cachedEntry != null && now - cachedEntry.first < CACHE_TTL_MS && cachedEntry.second.isNotEmpty()
-        val allCachedDemoted = validCache && cachedEntry!!.second.all { isDemoted(hostname, it, now) }
+        val allCachedDemoted = validCache && cachedEntry!!.second.all { isDemoted(hostKey, it, now) }
         if (validCache && !allCachedDemoted) {
-            return prioritizeHealthy(hostname, cachedEntry!!.second, now)
+            return prioritizeHealthy(hostKey, cachedEntry!!.second, now)
         }
 
         val sysFut = submitSystemLookup(hostname)
@@ -136,20 +138,20 @@ object DohDns : Dns {
                     val extra = resolveViaDoh(hostname)
                     if (extra.isNotEmpty()) {
                         val merged = mergeIpv4First(fastIpv4, extra)
-                        cache[hostname] = System.currentTimeMillis() to merged
+                        cache[hostKey] = System.currentTimeMillis() to merged
                     }
                 }
             }
-            cache[hostname] = now to fastIpv4
-            return prioritizeHealthy(hostname, fastIpv4, now)
+            cache[hostKey] = now to fastIpv4
+            return prioritizeHealthy(hostKey, fastIpv4, now)
         }
 
         val dohAddrs = resolveViaDoh(hostname)
         if (dohAddrs.isNotEmpty()) {
             val baseList = cachedEntry?.second.orEmpty()
             val merged = mergeIpv4First(dohAddrs, baseList)
-            cache[hostname] = now to merged
-            return prioritizeHealthy(hostname, merged, now)
+            cache[hostKey] = now to merged
+            return prioritizeHealthy(hostKey, merged, now)
         }
 
         // Nếu DoH lỗi/bị chặn, đợi nốt system DNS rồi mới fallback sang DNS mặc định của app
@@ -161,12 +163,12 @@ object DohDns : Dns {
         }
         val lateIpv4 = lateSys.filterIsInstance<Inet4Address>()
         if (lateIpv4.isNotEmpty()) {
-            cache[hostname] = now to lateIpv4
-            return prioritizeHealthy(hostname, lateIpv4, now)
+            cache[hostKey] = now to lateIpv4
+            return prioritizeHealthy(hostKey, lateIpv4, now)
         }
         if (lateSys.isNotEmpty()) {
-            cache[hostname] = now to lateSys
-            return prioritizeHealthy(hostname, lateSys, now)
+            cache[hostKey] = now to lateSys
+            return prioritizeHealthy(hostKey, lateSys, now)
         }
 
         val appFallback = runCatching { upstreamFallbackDns?.lookup(hostname) }.getOrNull()
@@ -174,13 +176,13 @@ object DohDns : Dns {
             .orEmpty()
         if (appFallback.isNotEmpty()) {
             val preferred = appFallback.filterIsInstance<Inet4Address>().ifEmpty { appFallback }
-            cache[hostname] = now to preferred
-            return prioritizeHealthy(hostname, preferred, now)
+            cache[hostKey] = now to preferred
+            return prioritizeHealthy(hostKey, preferred, now)
         }
 
         // Fallback về IP đã cache trước đó nếu DNS mạng/DoH chập chờn tạm thời giữa lúc phát
         if (cachedEntry != null && cachedEntry.second.isNotEmpty()) {
-            return prioritizeHealthy(hostname, cachedEntry.second, now)
+            return prioritizeHealthy(hostKey, cachedEntry.second, now)
         }
 
         throw UnknownHostException("Unable to resolve host \"$hostname\" via system DNS or DoH")
@@ -305,13 +307,25 @@ object DohDns : Dns {
             }
 
             override fun connectionAcquired(call: Call, connection: Connection) {
-                activeHost = call.request().url.host
+                activeHost = connection.route().address.url.host
                 activeAddr = connection.route().socketAddress.address
             }
 
+            override fun responseHeadersEnd(call: Call, response: Response) {
+                // Xóa tham chiếu host/IP cũ khi server trả 3xx redirect để không đánh dấu lỗi nhầm nếu hop sau lỗi DNS
+                if (response.code in 300..399) {
+                    activeHost = ""
+                    activeAddr = null
+                }
+            }
+
             override fun callFailed(call: Call, ioe: IOException) {
-                if (!call.isCanceled() && ioe.message != "Canceled") {
-                    reportFailure(activeHost.ifEmpty { call.request().url.host }, activeAddr)
+                if (!call.isCanceled() && ioe.message != "Canceled" && ioe !is UnknownHostException) {
+                    val host = activeHost
+                    val addr = activeAddr
+                    if (host.isNotEmpty() && addr != null) {
+                        reportFailure(host, addr)
+                    }
                 }
             }
         }

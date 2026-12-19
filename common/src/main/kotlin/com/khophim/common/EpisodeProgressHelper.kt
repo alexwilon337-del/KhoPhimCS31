@@ -95,7 +95,8 @@ object EpisodeProgressHelper {
             currLower.contains("hoàn thành") ||
             currLower.contains("hoan tat") ||
             currLower.contains("hoan thanh") ||
-            currLower == "full"
+            currLower == "full" ||
+            Regex("""\bend\b""").containsMatchIn(currLower)
 
         val explicitOngoing = statusLower.contains("ongoing") ||
             statusLower.contains("đang") ||
