@@ -7,6 +7,7 @@ import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
 import com.khophim.common.PageDeduplicator
 import com.khophim.common.StreamcDecryptor
+import com.khophim.common.is4kHint
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
@@ -314,7 +315,7 @@ class YanHH3DProvider : MainAPI() {
 
     private fun qualityFromLabel(label: String): Int {
         return when {
-            label.contains("4k", true) || label.contains("2160") -> Qualities.P2160.value
+            is4kHint(label) -> Qualities.P2160.value
             label.contains("1080") -> Qualities.P1080.value
             label.contains("720") -> Qualities.P720.value
             label.contains("480") -> Qualities.P480.value
@@ -326,7 +327,7 @@ class YanHH3DProvider : MainAPI() {
 
     private fun getServerPriority(label: String, srcUrl: String): Int {
         val lower = label.lowercase()
-        val is4k = lower.contains("4k") || lower.contains("2160")
+        val is4k = is4kHint(label)
         val is1080 = lower.contains("1080")
         val is720 = lower.contains("720")
         val qualBonus = when {
@@ -402,7 +403,7 @@ class YanHH3DProvider : MainAPI() {
             baseQuality
         } else {
             when {
-                rawLabel.contains("4k", true) || streamUrl.contains("4k", true) -> Qualities.P2160.value
+                is4kHint(rawLabel, streamUrl) -> Qualities.P2160.value
                 rawLabel.contains("1080", true) || streamUrl.contains("1080", true) -> Qualities.P1080.value
                 rawLabel.contains("720", true) || streamUrl.contains("720", true) -> Qualities.P720.value
                 isFb || isTikTok -> Qualities.P1080.value
@@ -698,8 +699,7 @@ class YanHH3DProvider : MainAPI() {
         val fastAndPairedServers = workingServers.filter { (rawLabel, srcUrl) ->
             isFastServerPair(rawLabel, srcUrl) ||
                 baseTierKey(rawLabel) in tikTokTiers ||
-                rawLabel.contains("4k", ignoreCase = true) ||
-                rawLabel.contains("2160")
+                is4kHint(rawLabel)
         }.ifEmpty { workingServers }
 
         val anyExternal = AtomicBoolean(false)

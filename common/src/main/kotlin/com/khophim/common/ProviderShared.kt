@@ -27,6 +27,13 @@ const val CHROME_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
+private val resolution4kRegex = Regex("""(?:^|[^a-z0-9])(?:4k|2160p?|uhd)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+
+/** Nhận diện nguồn 4K/2160p/UHD theo biên từ để không bắt nhầm mã hash ngẫu nhiên (vd: `tH4K74AQ`). */
+fun is4kHint(label: String?, url: String? = null): Boolean =
+    (!label.isNullOrBlank() && resolution4kRegex.containsMatchIn(label)) ||
+        (!url.isNullOrBlank() && resolution4kRegex.containsMatchIn(url))
+
 /** Đọc chuỗi JSON an toàn, lọc bỏ rỗng và giá trị `"null"`. */
 fun JSONObject.str(key: String): String? {
     if (isNull(key)) return null

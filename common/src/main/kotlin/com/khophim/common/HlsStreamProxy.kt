@@ -1120,7 +1120,7 @@ object HlsStreamProxy {
                     val childSid = registerSession(abs, session.activePrimaryHeaders)
                     session.childSessionIds.add(childSid)
                     variantSids.add(childSid)
-                    if (bestVariantSid == -1 || (pendingBandwidth in (bestBandwidth + 1)..8_000_000L)) {
+                    if (bestVariantSid == -1 || pendingBandwidth > bestBandwidth) {
                         bestVariantSid = childSid
                         bestBandwidth = pendingBandwidth
                     }
@@ -1129,7 +1129,7 @@ object HlsStreamProxy {
                 }
                 out.add(line)
             }
-            // Chỉ làm ấm playlist con khi phiên đang prewarm, ưu tiên track <= 8Mbps để khớp với ExoPlayer
+            // Chỉ làm ấm playlist con khi phiên đang prewarm, ưu tiên track băng thông cao nhất (4K nếu có)
             if (allowPrefetch && variantSids.isNotEmpty()) {
                 val primarySid = if (bestVariantSid != -1) bestVariantSid else variantSids[0]
                 val limit = if (variantSids.size == 1) Int.MAX_VALUE else 1

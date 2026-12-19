@@ -10,6 +10,7 @@ import com.khophim.common.PageDeduplicator
 import com.khophim.common.StreamcDecryptor
 import com.khophim.common.TmdbCreditsHelper
 import com.khophim.common.applySkipSyncIds
+import com.khophim.common.is4kHint
 import com.khophim.common.str
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
@@ -575,7 +576,10 @@ class NguonCProvider : MainAPI() {
 
         var found = false
         var prewarmed = false
-        for ((resolved, ok) in resolvedOrExternal) {
+        val sortedResults = resolvedOrExternal.sortedByDescending { (resolved, _) ->
+            if (resolved != null && is4kHint(resolved.label, resolved.streamUrl)) 1 else 0
+        }
+        for ((resolved, ok) in sortedResults) {
             if (resolved != null) {
                 val isFirst = !prewarmed
                 if (isFirst) prewarmed = true
@@ -592,7 +596,7 @@ class NguonCProvider : MainAPI() {
                         type = ExtractorLinkType.M3U8
                     ) {
                         this.referer = if (playUrl == resolved.streamUrl) resolved.referer else ""
-                        this.quality = Qualities.P1080.value
+                        this.quality = if (is4kHint(resolved.label, resolved.streamUrl)) Qualities.P2160.value else Qualities.P1080.value
                         this.headers = if (playUrl == resolved.streamUrl) resolved.headers else emptyMap()
                     }
                 )

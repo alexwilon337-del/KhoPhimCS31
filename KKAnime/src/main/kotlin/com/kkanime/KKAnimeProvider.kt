@@ -9,6 +9,7 @@ import com.khophim.common.HlsStreamProxy
 import com.khophim.common.PageDeduplicator
 import com.khophim.common.TmdbCreditsHelper
 import com.khophim.common.applySkipSyncIds
+import com.khophim.common.is4kHint
 import com.khophim.common.str
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
@@ -310,8 +311,11 @@ class KKAnimeProvider : MainAPI() {
 
         var found = false
         val embedOnly = ArrayList<String>()
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
+        val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+            .sortedByDescending { obj ->
+                if (is4kHint(obj.str("server"), obj.str("m3u8"))) 1 else 0
+            }
+        for ((i, obj) in items.withIndex()) {
             val serverName = obj.str("server") ?: "Server ${i + 1}"
             val m3u8 = obj.str("m3u8") ?: ""
             val embed = obj.str("embed") ?: ""
@@ -327,7 +331,7 @@ class KKAnimeProvider : MainAPI() {
                         type = ExtractorLinkType.M3U8
                     ) {
                         this.referer = ""
-                        this.quality = Qualities.P1080.value
+                        this.quality = if (is4kHint(serverName, m3u8)) Qualities.P2160.value else Qualities.P1080.value
                         this.headers = if (playUrl == m3u8) reqHeaders else emptyMap()
                     }
                 )

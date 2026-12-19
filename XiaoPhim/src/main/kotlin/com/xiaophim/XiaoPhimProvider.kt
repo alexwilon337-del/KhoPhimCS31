@@ -10,6 +10,7 @@ import com.khophim.common.PageDeduplicator
 import com.khophim.common.StreamcDecryptor
 import com.khophim.common.TmdbCreditsHelper
 import com.khophim.common.applySkipSyncIds
+import com.khophim.common.is4kHint
 import com.khophim.common.str
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
@@ -317,12 +318,8 @@ class XiaoPhimProvider : MainAPI() {
             Regex("""\btm\b""").containsMatchIn(lower)
     }
 
-    private fun is4kServer(hint: String, m3u8: String): Boolean {
-        val lower = hint.lowercase()
-        return lower.contains("4k") ||
-            lower.contains("2160") ||
-            m3u8.contains("media4k", ignoreCase = true)
-    }
+    private fun is4kServer(hint: String, m3u8: String): Boolean =
+        is4kHint(hint, m3u8) || m3u8.contains("media4k", ignoreCase = true)
 
     private fun JSONArray.addUniqueSource(
         seen: HashSet<String>,
@@ -522,10 +519,10 @@ class XiaoPhimProvider : MainAPI() {
 
                 val prefix = if (multiSeason) "Phần $seasonNum • " else ""
                 val groupList = listOf(
-                    "${prefix}HD Phụ Đề" to hdSubEps,
-                    "${prefix}HD Thuyết Minh" to hdDubEps,
                     "${prefix}4K Phụ Đề" to k4SubEps,
-                    "${prefix}4K Thuyết Minh" to k4DubEps
+                    "${prefix}4K Thuyết Minh" to k4DubEps,
+                    "${prefix}HD Phụ Đề" to hdSubEps,
+                    "${prefix}HD Thuyết Minh" to hdDubEps
                 )
                 for ((groupLabel, eps) in groupList) {
                     if (eps.isEmpty()) continue
@@ -612,12 +609,17 @@ class XiaoPhimProvider : MainAPI() {
         for (i in 0 until sources.length()) {
             sources.optJSONObject(i)?.let { sourceList.add(it) }
         }
-        // Ưu tiên streamvsmov (CDN nhanh) lên trước, secure-play xuống cuối
+        // Ưu tiên 4K khả dụng (không khóa secure-play) lên đầu, kế đến streamvsmov HD, còn secure-play/media4k xuống cuối
         sourceList.sortByDescending { src ->
+            val lbl = src.str("name") ?: ""
             val u = (src.str("m3u8") ?: src.str("embed") ?: "").lowercase()
+            val isSecure4k = u.contains("secure-play/media4k")
+            val isPlayable4k = !isSecure4k && is4kServer(lbl, u)
             when {
+                isPlayable4k && u.contains("streamvsmov") -> 210
+                isPlayable4k -> 200
                 u.contains("streamvsmov") -> 100
-                u.contains("secure-play/media4k") -> 1
+                isSecure4k -> 1
                 else -> 50
             }
         }
