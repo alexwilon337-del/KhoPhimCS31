@@ -55,6 +55,8 @@ object HlsStreamProxy {
     private const val HOST_PENALTY_MS = 60_000L
     private const val FALLBACK_AFTER_FAILS = 2
     private const val STREAM_READ_BUF_BYTES = 64 * 1024
+    private const val PREFETCH_PARK_BYTES = 1_536L * 1024L
+    private const val PREFETCH_PARK_MAX_MS = 10_000L
 
     // Chỉ xóa đường dẫn quảng cáo rõ ràng (/v9/<hex>/segment_, /ads/, ...), giữ nguyên các cảnh /convertv9/ của phim thật
     private val adUrlRegex = Regex(
@@ -234,18 +236,14 @@ object HlsStreamProxy {
             }
         }
 
-        /** Trả `false` nếu là prefetch quá lớn (vượt trần cache, chưa có reader) để dừng sớm khỏi phí băng thông. */
-        fun publishHeader(firstSlice: ByteArray, payloadLen: Long): Boolean {
+        /** Chỉ đánh dấu vượt trần cache; phần tải trước quá khổ sẽ tạm dừng ở 1.5MB trong appendChunk thay vì hủy bỏ. */
+        fun publishHeader(firstSlice: ByteArray, payloadLen: Long) {
             synchronized(lock) {
                 totalPayloadLength = payloadLen
-                val tooBig = payloadLen > MAX_CACHE_SINGLE_SEGMENT_BYTES ||
+                if (payloadLen > MAX_CACHE_SINGLE_SEGMENT_BYTES ||
                     firstSlice.size.toLong() > MAX_CACHE_SINGLE_SEGMENT_BYTES
-                if (tooBig) {
+                ) {
                     cachingAborted = true
-                    if (isPrefetchOnly && activeReaders.get() == 0) {
-                        clearChunksLocked()
-                        return false
-                    }
                 }
                 if (firstSlice.isNotEmpty()) {
                     chunks.add(firstSlice)
@@ -255,11 +253,13 @@ object HlsStreamProxy {
                 headerOk = true
                 headerReady = true
                 lock.notifyAll()
-                return true
             }
         }
 
-        /** Trả `false` nếu nên dừng tải sớm (prefetch vượt ngưỡng cache khi chưa có reader nào đang phát). */
+        /**
+         * Thêm chunk mới; nếu là prefetch quá trần cache (4K) và chưa có reader thì tạm dừng tại ~1.5MB
+         * để giữ độ trễ 0ms khi ExoPlayer chuyển sang segment tiếp theo mà vẫn giữ RAM thấp.
+         */
         fun appendChunk(slice: ByteArray): Boolean {
             if (slice.isEmpty()) return true
             synchronized(lock) {
@@ -268,12 +268,30 @@ object HlsStreamProxy {
                 updateInFlightLocked(bufferedBytes)
                 if (bufferedBytes > MAX_CACHE_SINGLE_SEGMENT_BYTES) {
                     cachingAborted = true
-                    if (isPrefetchOnly && activeReaders.get() == 0) {
+                }
+                lock.notifyAll()
+                if (cachingAborted && isPrefetchOnly && activeReaders.get() == 0 &&
+                    bufferedBytes >= PREFETCH_PARK_BYTES && !cancelled.get()
+                ) {
+                    val deadline = System.currentTimeMillis() + PREFETCH_PARK_MAX_MS
+                    while (isPrefetchOnly && activeReaders.get() == 0 && !cancelled.get()) {
+                        val remain = deadline - System.currentTimeMillis()
+                        if (remain <= 0L) {
+                            clearChunksLocked()
+                            return false
+                        }
+                        try {
+                            lock.wait(minOf(remain, 250L))
+                        } catch (_: InterruptedException) {
+                            clearChunksLocked()
+                            return false
+                        }
+                    }
+                    if (cancelled.get()) {
                         clearChunksLocked()
                         return false
                     }
                 }
-                lock.notifyAll()
             }
             return true
         }
@@ -373,13 +391,19 @@ object HlsStreamProxy {
          * Đẩy dữ liệu trực tiếp ra socket ExoPlayer ngay khi nhận từng gói, trả `true` nếu header HTTP
          * đã được gửi đi (không được gọi thêm writeError nếu luồng đứt giữa chừng).
          */
-        fun streamTo(out: BufferedOutputStream, sendRange206Zero: Boolean): Boolean {
+        fun streamTo(
+            out: BufferedOutputStream,
+            sendRange206Zero: Boolean,
+            onHeaderReady: (() -> Unit)? = null
+        ): Boolean {
             activeReaders.incrementAndGet()
+            synchronized(lock) { lock.notifyAll() }
             try {
                 if (!awaitHeader()) return false
                 synchronized(lock) {
                     if (releasedUpTo > 0) return false
                 }
+                onHeaderReady?.invoke()
                 val payloadLen = totalPayloadLength
                 val useChunked = payloadLen < 0L
                 val hdr = if (sendRange206Zero && payloadLen > 0L) {
@@ -794,7 +818,7 @@ object HlsStreamProxy {
         try {
             socket.soTimeout = 30_000
             socket.tcpNoDelay = true
-            runCatching { socket.sendBufferSize = 128 * 1024 }
+            runCatching { socket.sendBufferSize = 256 * 1024 }
             val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.US_ASCII))
             val requestLine = reader.readLine() ?: return
             val parts = requestLine.split(' ')
@@ -973,7 +997,7 @@ object HlsStreamProxy {
                 triggerPrefetch(session, idx)
             }
 
-            if (pending.streamTo(out, sendRange206Zero = isZeroStartRange)) {
+            if (pending.streamTo(out, sendRange206Zero = isZeroStartRange) { triggerPrefetch(session, idx) }) {
                 triggerPrefetch(session, idx)
                 return
             }
@@ -1006,7 +1030,7 @@ object HlsStreamProxy {
                         }
                     }
                 }
-                if (targetPending.streamTo(out, sendRange206Zero = isZeroStartRange)) {
+                if (targetPending.streamTo(out, sendRange206Zero = isZeroStartRange) { triggerPrefetch(session, idx) }) {
                     triggerPrefetch(session, idx)
                     return
                 }
@@ -1641,15 +1665,15 @@ object HlsStreamProxy {
                 }
 
                 val payloadLen = if (upstreamLen >= offset.toLong()) upstreamLen - offset.toLong() else -1L
+                if (payloadLen > 0L) {
+                    recordAvgSegBytes(session, payloadLen)
+                }
                 val firstSlice = if (prefixLen > offset) {
                     prefixBytes.copyOfRange(offset, prefixLen)
                 } else {
                     ByteArray(0)
                 }
-                if (!pending.publishHeader(firstSlice, payloadLen)) {
-                    pending.finishFailure()
-                    return AttemptOutcome.FAILED_AFTER_HEADER
-                }
+                pending.publishHeader(firstSlice, payloadLen)
                 headerPublished = true
 
                 var receivedBodyBytes = firstSlice.size.toLong()
@@ -1676,6 +1700,9 @@ object HlsStreamProxy {
                     return AttemptOutcome.FAILED_AFTER_HEADER
                 }
 
+                if (payloadLen <= 0L && receivedBodyBytes > 0L) {
+                    recordAvgSegBytes(session, receivedBodyBytes)
+                }
                 health?.clearPenalty()
                 pending.finishSuccess(session, idx)
                 return AttemptOutcome.SUCCESS
@@ -1698,12 +1725,14 @@ object HlsStreamProxy {
         }
     }
 
-    private fun cacheSegment(session: PlaylistSession, idx: Int, data: ByteArray, offset: Int): CachedSegment {
-        val payloadLen = (data.size - offset).coerceAtLeast(0).toLong()
+    private fun recordAvgSegBytes(session: PlaylistSession, sizeBytes: Long) {
+        if (sizeBytes <= 0L) return
         val prevAvg = session.avgSegBytes.get()
-        val nextAvg = if (prevAvg == 0L) payloadLen else (prevAvg * 3L + payloadLen) / 4L
+        val nextAvg = if (prevAvg == 0L) sizeBytes else (prevAvg * 3L + sizeBytes) / 4L
         session.avgSegBytes.set(nextAvg)
+    }
 
+    private fun cacheSegment(session: PlaylistSession, idx: Int, data: ByteArray, offset: Int): CachedSegment {
         val entry = CachedSegment(data, offset, System.currentTimeMillis())
         if (data.size.toLong() > MAX_TOTAL_CACHE_BYTES - 2L * 1024L * 1024L) return entry
         ensureCacheBudget(data.size.toLong(), preferOtherSessionId = session.id)
