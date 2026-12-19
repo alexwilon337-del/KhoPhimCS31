@@ -595,6 +595,9 @@ object HlsStreamProxy {
         @Volatile
         var lastAccessAt: Long = System.currentTimeMillis()
 
+        @Volatile
+        var highestServedIdx: Int = -1
+
         val preferFallback = AtomicBoolean(false)
         val consecutivePrimaryFailures = AtomicInteger(0)
         val segCache = ConcurrentHashMap<Int, CachedSegment>()
@@ -712,17 +715,17 @@ object HlsStreamProxy {
             if (metaClient == null) {
                 metaClient = DohDns.buildOptimizedClient(
                     baseClient,
-                    connectTimeoutSec = 5L,
-                    readTimeoutSec = 8L,
+                    connectTimeoutSec = 4L,
+                    readTimeoutSec = 6L,
                     maxRequestsPerHost = 12
                 ).newBuilder()
-                    .callTimeout(14, TimeUnit.SECONDS)
+                    .callTimeout(10, TimeUnit.SECONDS)
                     .build()
             }
             if (streamClient == null) {
                 streamClient = DohDns.buildOptimizedClient(
                     baseClient,
-                    connectTimeoutSec = 5L,
+                    connectTimeoutSec = 4L,
                     readTimeoutSec = 10L,
                     maxRequestsPerHost = 12
                 ).newBuilder()
@@ -894,7 +897,7 @@ object HlsStreamProxy {
         val allowPrefetch = prefetchLimit > 0
         session.rewrittenPlaylist?.let { cached ->
             if (session.isVod || session.isMaster) {
-                if (session.segUrls.isNotEmpty() && allowPrefetch) {
+                if (session.segUrls.isNotEmpty() && allowPrefetch && session.highestServedIdx < 0) {
                     triggerPrefetch(session, -1, minOf(prefetchLimit, 2))
                 }
                 return cached
@@ -921,7 +924,7 @@ object HlsStreamProxy {
             }
             seedPlaylistLocked(session, finalResult.finalUrl, rawText, allowPrefetch)
         }
-        if (session.segUrls.isNotEmpty() && allowPrefetch) {
+        if (session.segUrls.isNotEmpty() && allowPrefetch && session.highestServedIdx < 0) {
             triggerPrefetch(session, -1, minOf(prefetchLimit, 2))
         }
         return outBytes
@@ -954,8 +957,7 @@ object HlsStreamProxy {
             return
         }
         session.lastAccessAt = System.currentTimeMillis()
-
-        // 1. Trúng cache RAM hoàn chỉnh -> trả ngay
+        if (idx > session.highestServedIdx) session.highestServedIdx = idx
         session.segCache[idx]?.let { cached ->
             triggerPrefetch(session, idx)
             writeBytes(socket, cached.data, cached.offset, "video/mp2t", rangeHeader, isHead)

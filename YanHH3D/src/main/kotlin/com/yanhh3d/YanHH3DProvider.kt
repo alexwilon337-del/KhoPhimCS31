@@ -51,9 +51,9 @@ class YanHH3DProvider : MainAPI() {
 
     private val probeClient: OkHttpClient by lazy {
         dohClient.newBuilder()
-            .connectTimeout(3, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
-            .callTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(2, TimeUnit.SECONDS)
+            .callTimeout(3, TimeUnit.SECONDS)
             .build()
     }
 
@@ -811,12 +811,13 @@ class YanHH3DProvider : MainAPI() {
                     hasHybridMirror = (mirror != null)
                 )
                 if (preferMirrorPrimary && mirror != null) {
+                    val cleanTier = item.rawLabel.removeSuffix("-").removeSuffix("+").trim()
                     finalLinks.add(
                         ResolvedLink(
                             priority = item.prio,
                             rawLabel = mirror.rawLabel,
                             srcUrl = mirror.srcUrl,
-                            label = label,
+                            label = "$cleanTier [Defifa + Dự phòng]",
                             streamUrl = mirror.streamUrl,
                             referer = mirror.referer,
                             quality = quality,
@@ -914,7 +915,7 @@ class YanHH3DProvider : MainAPI() {
     /** Kiểm tra nhanh playlist TikTok CDN trên tối đa 3 phân đoạn phân bố (0, 1, 3) để phát hiện link chết, rỗng hoặc 120B PNG. */
     private suspend fun probeTikTokStream(streamUrl: String, referer: String): TikTokProbeResult {
         val resp = try {
-            http.get(streamUrl, referer = referer, headers = headers, timeout = 4L)
+            http.get(streamUrl, referer = referer, headers = headers, timeout = 3L)
         } catch (_: Exception) {
             return TikTokProbeResult(healthy = true, playlistText = null, workingSegments = 1, firstSegOk = true)
         }

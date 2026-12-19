@@ -30,7 +30,7 @@ import java.util.concurrent.TimeUnit
 object DohDns : Dns {
     private const val CACHE_TTL_MS = 20 * 60 * 1000L
     private const val IP_DEMOTE_MS = 3 * 60 * 1000L
-    private const val SYSTEM_DNS_FAST_WAIT_MS = 900L
+    private const val SYSTEM_DNS_FAST_WAIT_MS = 250L
     private const val SYSTEM_DNS_RETRY_WAIT_MS = 1400L
     private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
     private val demotedIps = ConcurrentHashMap<String, Long>()
