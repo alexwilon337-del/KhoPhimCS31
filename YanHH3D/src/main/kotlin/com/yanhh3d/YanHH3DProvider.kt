@@ -620,7 +620,16 @@ class YanHH3DProvider : MainAPI() {
                 srcUrl to "$mainUrl/"
             }
             else -> {
-                val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 10L).text
+                var resText = ""
+                for (attempt in 0 until 2) {
+                    try {
+                        resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 7L).text
+                        if (resText.isNotBlank()) break
+                    } catch (e: Exception) {
+                        if (attempt == 1) throw e
+                    }
+                    kotlinx.coroutines.delay(200L)
+                }
                 if (resText.trimStart().startsWith("#EXTM3U")) {
                     srcUrl to "$mainUrl/"
                 } else {

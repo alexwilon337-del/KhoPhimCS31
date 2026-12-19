@@ -880,7 +880,8 @@ object HlsStreamProxy {
 
     private fun fetchPlaylistWithRetry(url: String, headers: Map<String, String>): FetchResult? {
         var fetched: FetchResult? = null
-        for (attempt in 0 until 2) {
+        val backoffs = longArrayOf(200L, 500L)
+        for (attempt in 0..backoffs.size) {
             val res = fetchRawBytes(url, headers)
             fetched = res
             if (res.bytes != null) {
@@ -888,7 +889,7 @@ object HlsStreamProxy {
                 if (txt.contains("#EXTM3U")) return res
             }
             if (res.permanentError) break
-            if (attempt == 0) runCatching { Thread.sleep(120L) }
+            if (attempt < backoffs.size) runCatching { Thread.sleep(backoffs[attempt]) }
         }
         return fetched
     }
@@ -1015,6 +1016,7 @@ object HlsStreamProxy {
                 val registerRetry = pending.activeReaders.get() == 0
                 val prevRetry = if (registerRetry) {
                     pending.cancel()
+                    runCatching { Thread.sleep(150L) }
                     val replaced = session.inFlight.replace(idx, pending, retryPending)
                     if (replaced) null else session.inFlight.putIfAbsent(idx, retryPending)
                 } else {
@@ -1505,14 +1507,18 @@ object HlsStreamProxy {
             return
         }
 
-        var finalPermanent = firstOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER
-        var mirrorTransient = false
+        var firstTransient = firstOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER
+        var secondUrl: String? = null
+        var secondHeaders: Map<String, String> = emptyMap()
+        var secondTransient = false
 
         // Chuyển đổi qua lại giữa nguồn chính và mirror dự phòng nếu nguồn thử đầu tiên thất bại trước khi gửi header
         if (canUseMirror && firstOutcome != AttemptOutcome.FAILED_AFTER_HEADER) {
             if (firstIsPrimary) {
                 val fbUrl = ensureFallbackSegUrls(session).getOrNull(idx)
                 if (fbUrl != null && !pending.cancelled.get()) {
+                    secondUrl = fbUrl
+                    secondHeaders = session.fallbackHeaders
                     val fbOutcome = attemptStreamUrl(session, idx, fbUrl, session.fallbackHeaders, pending, isUrgent)
                     if (fbOutcome == AttemptOutcome.SUCCESS) {
                         if (firstOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER ||
@@ -1522,13 +1528,12 @@ object HlsStreamProxy {
                         }
                         return
                     }
-                    if (fbOutcome == AttemptOutcome.FAILED_AFTER_HEADER) {
-                        return
-                    }
-                    if (fbOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER) mirrorTransient = true
-                    finalPermanent = finalPermanent && (fbOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER)
+                    if (fbOutcome == AttemptOutcome.FAILED_AFTER_HEADER) return
+                    secondTransient = fbOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER
                 }
             } else if (!pending.cancelled.get()) {
+                secondUrl = primaryUrl
+                secondHeaders = session.activePrimaryHeaders
                 val primaryOutcome = attemptStreamUrl(session, idx, primaryUrl, session.activePrimaryHeaders, pending, isUrgent)
                 if (primaryOutcome == AttemptOutcome.SUCCESS) {
                     session.consecutivePrimaryFailures.set(0)
@@ -1536,26 +1541,41 @@ object HlsStreamProxy {
                     return
                 }
                 if (primaryOutcome == AttemptOutcome.FAILED_AFTER_HEADER) return
-                if (primaryOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER) mirrorTransient = true
-                finalPermanent = finalPermanent && (primaryOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER)
+                secondTransient = primaryOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER
             }
         }
 
-        // Nếu là lỗi tạm thời trước khi kịp gửi header, thử lại 1 lần nhanh
-        if (firstOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER && !pending.cancelled.get()) {
-            runCatching { Thread.sleep(150L) }
-            if (!pending.cancelled.get()) {
+        // Thử lại tối đa 2 lần (200ms, 500ms) cho bất kỳ URL nào (chính hoặc mirror) bị lỗi tạm thời trước header
+        val backoffs = longArrayOf(200L, 500L)
+        for (delayMs in backoffs) {
+            if (pending.cancelled.get() || (!firstTransient && !secondTransient)) break
+            runCatching { Thread.sleep(delayMs) }
+            if (pending.cancelled.get()) break
+            if (firstTransient) {
                 val retryOutcome = attemptStreamUrl(session, idx, firstUrl, firstHeaders, pending, isUrgent)
                 if (retryOutcome == AttemptOutcome.SUCCESS) {
                     if (firstIsPrimary) session.consecutivePrimaryFailures.set(0)
                     return
                 }
                 if (retryOutcome == AttemptOutcome.FAILED_AFTER_HEADER) return
-                finalPermanent = (retryOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER) && !mirrorTransient
+                firstTransient = retryOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER
+            } else if (secondUrl != null && secondTransient) {
+                val retryOutcome = attemptStreamUrl(session, idx, secondUrl!!, secondHeaders, pending, isUrgent)
+                if (retryOutcome == AttemptOutcome.SUCCESS) {
+                    if (!firstIsPrimary) {
+                        session.consecutivePrimaryFailures.set(0)
+                        session.preferFallback.set(false)
+                    } else if (session.consecutivePrimaryFailures.incrementAndGet() >= FALLBACK_AFTER_FAILS) {
+                        session.preferFallback.set(true)
+                    }
+                    return
+                }
+                if (retryOutcome == AttemptOutcome.FAILED_AFTER_HEADER) return
+                secondTransient = retryOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER
             }
         }
 
-        pending.finishFailure(permanent = finalPermanent)
+        pending.finishFailure(permanent = !firstTransient && !secondTransient)
     }
 
     private enum class AttemptOutcome {
