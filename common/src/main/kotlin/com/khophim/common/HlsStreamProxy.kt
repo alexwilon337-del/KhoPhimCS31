@@ -53,7 +53,7 @@ object HlsStreamProxy {
     private const val MAX_PREFETCH_PER_HOST = 2
     private const val PENALIZED_PREFETCH_PER_HOST = 1
     private const val HOST_PENALTY_MS = 60_000L
-    private const val FALLBACK_AFTER_FAILS = 3
+    private const val FALLBACK_AFTER_FAILS = 2
     private const val STREAM_READ_BUF_BYTES = 64 * 1024
 
     // Chỉ xóa đường dẫn quảng cáo rõ ràng (/v9/<hex>/segment_, /ads/, ...), giữ nguyên các cảnh /convertv9/ của phim thật
@@ -234,20 +234,28 @@ object HlsStreamProxy {
             }
         }
 
-        fun publishHeader(firstSlice: ByteArray, payloadLen: Long) {
+        /** Trả `false` nếu là prefetch quá lớn (vượt trần cache, chưa có reader) để dừng sớm khỏi phí băng thông. */
+        fun publishHeader(firstSlice: ByteArray, payloadLen: Long): Boolean {
             synchronized(lock) {
                 totalPayloadLength = payloadLen
+                val tooBig = payloadLen > MAX_CACHE_SINGLE_SEGMENT_BYTES ||
+                    firstSlice.size.toLong() > MAX_CACHE_SINGLE_SEGMENT_BYTES
+                if (tooBig) {
+                    cachingAborted = true
+                    if (isPrefetchOnly && activeReaders.get() == 0) {
+                        clearChunksLocked()
+                        return false
+                    }
+                }
                 if (firstSlice.isNotEmpty()) {
                     chunks.add(firstSlice)
                     bufferedBytes += firstSlice.size.toLong()
                     updateInFlightLocked(bufferedBytes)
                 }
-                if (payloadLen > MAX_CACHE_SINGLE_SEGMENT_BYTES || bufferedBytes > MAX_CACHE_SINGLE_SEGMENT_BYTES) {
-                    cachingAborted = true
-                }
                 headerOk = true
                 headerReady = true
                 lock.notifyAll()
+                return true
             }
         }
 
@@ -573,6 +581,20 @@ object HlsStreamProxy {
         val playlistLock = Any()
         val fallbackLock = Any()
 
+        fun clearIdle() {
+            for ((idx, pending) in inFlight.entries.toList()) {
+                if (pending.activeReaders.get() == 0 && inFlight.remove(idx, pending)) {
+                    pending.cancel()
+                }
+            }
+            for (k in segCache.keys.toList()) {
+                segCache.remove(k)?.let { entry ->
+                    totalCachedBytes.addAndGet(-entry.data.size.toLong())
+                }
+            }
+            auxCache.clear()
+        }
+
         fun clearAll() {
             inFlight.values.forEach { it.cancel() }
             inFlight.clear()
@@ -609,11 +631,11 @@ object HlsStreamProxy {
             val sid = registerSession(upstreamUrl, headers, fallbackUrl, effFallbackHeaders)
             val session = sessions[sid]
 
-            // Dọn buffer các luồng cũ TRƯỚC khi nạp playlist mới để không xóa nhầm playlist con vừa đăng ký
+            // Chỉ dọn cache & prefetch nhàn rỗi ở session khác để không cắt ngang luồng đang phát
             if (prewarm && session != null) {
                 for ((otherId, otherSession) in sessions) {
                     if (otherId != sid && !session.childSessionIds.contains(otherId)) {
-                        otherSession.clearAll()
+                        otherSession.clearIdle()
                     }
                 }
             }
@@ -1465,11 +1487,16 @@ object HlsStreamProxy {
             if (firstIsPrimary) {
                 val fbUrl = ensureFallbackSegUrls(session).getOrNull(idx)
                 if (fbUrl != null && !pending.cancelled.get()) {
-                    if (session.consecutivePrimaryFailures.incrementAndGet() >= FALLBACK_AFTER_FAILS) {
-                        session.preferFallback.set(true)
-                    }
                     val fbOutcome = attemptStreamUrl(session, idx, fbUrl, session.fallbackHeaders, pending, isUrgent)
-                    if (fbOutcome == AttemptOutcome.SUCCESS || fbOutcome == AttemptOutcome.FAILED_AFTER_HEADER) {
+                    if (fbOutcome == AttemptOutcome.SUCCESS) {
+                        if (firstOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER ||
+                            session.consecutivePrimaryFailures.incrementAndGet() >= FALLBACK_AFTER_FAILS
+                        ) {
+                            session.preferFallback.set(true)
+                        }
+                        return
+                    }
+                    if (fbOutcome == AttemptOutcome.FAILED_AFTER_HEADER) {
                         return
                     }
                     if (fbOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER) mirrorTransient = true
@@ -1619,7 +1646,10 @@ object HlsStreamProxy {
                 } else {
                     ByteArray(0)
                 }
-                pending.publishHeader(firstSlice, payloadLen)
+                if (!pending.publishHeader(firstSlice, payloadLen)) {
+                    pending.finishFailure()
+                    return AttemptOutcome.FAILED_AFTER_HEADER
+                }
                 headerPublished = true
 
                 var receivedBodyBytes = firstSlice.size.toLong()

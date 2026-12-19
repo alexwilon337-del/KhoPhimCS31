@@ -484,7 +484,8 @@ class YanHH3DProvider : MainAPI() {
         prewarm: Boolean = false,
         prefetchedPlaylist: String? = null,
         fallbackUrl: String? = null,
-        fallbackReferer: String = ""
+        fallbackReferer: String = "",
+        prefetchedFallbackPlaylist: String? = null
     ) {
         val isMp4 = streamUrl.contains(".mp4", ignoreCase = true) &&
             !streamUrl.contains(".m3u8", ignoreCase = true)
@@ -509,7 +510,8 @@ class YanHH3DProvider : MainAPI() {
                 prewarm = prewarm,
                 prefetchedPlaylist = prefetchedPlaylist,
                 fallbackUrl = fallbackUrl,
-                fallbackHeaders = fbHeaders
+                fallbackHeaders = fbHeaders,
+                prefetchedFallbackPlaylist = prefetchedFallbackPlaylist
             )
         } else {
             streamUrl
@@ -535,6 +537,7 @@ class YanHH3DProvider : MainAPI() {
         val prefetchedPlaylist: String? = null,
         val fallbackUrl: String? = null,
         val fallbackReferer: String = "",
+        val prefetchedFallbackPlaylist: String? = null,
         val isDefifa: Boolean = false
     )
 
@@ -616,7 +619,7 @@ class YanHH3DProvider : MainAPI() {
                 srcUrl to "$mainUrl/"
             }
             else -> {
-                val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 6L).text
+                val resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 10L).text
                 if (resText.trimStart().startsWith("#EXTM3U")) {
                     srcUrl to "$mainUrl/"
                 } else {
@@ -651,7 +654,8 @@ class YanHH3DProvider : MainAPI() {
                         isCasting = isCasting,
                         prewarm = prewarm,
                         fallbackUrl = link.fallbackUrl,
-                        fallbackReferer = link.fallbackReferer
+                        fallbackReferer = link.fallbackReferer,
+                        prefetchedFallbackPlaylist = link.prefetchedFallbackPlaylist
                     )
                 }
                 return true
@@ -797,6 +801,8 @@ class YanHH3DProvider : MainAPI() {
                 hasWorkingFast = true
                 if (hasMirror) usedDefifaAsMirrorTiers.add(item.tierKey)
                 val mirror = if (hasMirror) defifaByTier[item.tierKey] else null
+                // Nếu TikTok hỏng seg[0] hoặc 1 phần segment bị 120B/404/rỗng, đảo Defifa lên chính để bắt đầu xem ngay
+                val preferMirrorPrimary = mirror != null && (!probe.healthy || !probe.firstSegOk)
                 val (label, quality) = classifyServer(
                     item.rawLabel,
                     item.srcUrl,
@@ -804,21 +810,40 @@ class YanHH3DProvider : MainAPI() {
                     hasFastAlternative = true,
                     hasHybridMirror = (mirror != null)
                 )
-                finalLinks.add(
-                    ResolvedLink(
-                        priority = item.prio,
-                        rawLabel = item.rawLabel,
-                        srcUrl = item.srcUrl,
-                        label = label,
-                        streamUrl = item.streamUrl,
-                        referer = item.referer,
-                        quality = quality,
-                        prefetchedPlaylist = probe.playlistText,
-                        fallbackUrl = mirror?.streamUrl,
-                        fallbackReferer = mirror?.referer.orEmpty(),
-                        isDefifa = false
+                if (preferMirrorPrimary && mirror != null) {
+                    finalLinks.add(
+                        ResolvedLink(
+                            priority = item.prio,
+                            rawLabel = mirror.rawLabel,
+                            srcUrl = mirror.srcUrl,
+                            label = label,
+                            streamUrl = mirror.streamUrl,
+                            referer = mirror.referer,
+                            quality = quality,
+                            prefetchedPlaylist = null,
+                            fallbackUrl = item.streamUrl,
+                            fallbackReferer = item.referer,
+                            prefetchedFallbackPlaylist = probe.playlistText,
+                            isDefifa = false
+                        )
                     )
-                )
+                } else {
+                    finalLinks.add(
+                        ResolvedLink(
+                            priority = item.prio,
+                            rawLabel = item.rawLabel,
+                            srcUrl = item.srcUrl,
+                            label = label,
+                            streamUrl = item.streamUrl,
+                            referer = item.referer,
+                            quality = quality,
+                            prefetchedPlaylist = probe.playlistText,
+                            fallbackUrl = mirror?.streamUrl,
+                            fallbackReferer = mirror?.referer.orEmpty(),
+                            isDefifa = false
+                        )
+                    )
+                }
             }
         }
 
@@ -864,12 +889,13 @@ class YanHH3DProvider : MainAPI() {
                 prewarm = prewarm,
                 prefetchedPlaylist = link.prefetchedPlaylist,
                 fallbackUrl = link.fallbackUrl,
-                fallbackReferer = link.fallbackReferer
+                fallbackReferer = link.fallbackReferer,
+                prefetchedFallbackPlaylist = link.prefetchedFallbackPlaylist
             )
         }
 
         if (sortedLinks.isNotEmpty()) {
-            val toCache = sortedLinks.map { it.copy(prefetchedPlaylist = null) }
+            val toCache = sortedLinks.map { it.copy(prefetchedPlaylist = null, prefetchedFallbackPlaylist = null) }
             if (linkCache.size >= 120) linkCache.clear()
             val entry = now to toCache
             linkCache[targetData] = entry
@@ -881,22 +907,23 @@ class YanHH3DProvider : MainAPI() {
     private data class TikTokProbeResult(
         val healthy: Boolean,
         val playlistText: String?,
-        val workingSegments: Int
+        val workingSegments: Int,
+        val firstSegOk: Boolean = healthy
     )
 
-    /** Kiểm tra nhanh playlist TikTok CDN trên tối đa 3 phân đoạn phân bố (0, 1, 3) để phát hiện link chết hoặc 120B PNG. */
+    /** Kiểm tra nhanh playlist TikTok CDN trên tối đa 3 phân đoạn phân bố (0, 1, 3) để phát hiện link chết, rỗng hoặc 120B PNG. */
     private suspend fun probeTikTokStream(streamUrl: String, referer: String): TikTokProbeResult {
         val resp = try {
             http.get(streamUrl, referer = referer, headers = headers, timeout = 4L)
         } catch (_: Exception) {
-            return TikTokProbeResult(healthy = true, playlistText = null, workingSegments = 1)
+            return TikTokProbeResult(healthy = true, playlistText = null, workingSegments = 1, firstSegOk = true)
         }
         val plText = resp.text
         if (!plText.contains("#EXTM3U")) {
-            return TikTokProbeResult(healthy = false, playlistText = null, workingSegments = 0)
+            return TikTokProbeResult(healthy = false, playlistText = null, workingSegments = 0, firstSegOk = false)
         }
         if (plText.contains("#EXT-X-STREAM-INF")) {
-            return TikTokProbeResult(healthy = true, playlistText = plText, workingSegments = 1)
+            return TikTokProbeResult(healthy = true, playlistText = plText, workingSegments = 1, firstSegOk = true)
         }
 
         val base = resp.url.toHttpUrlOrNull() ?: streamUrl.toHttpUrlOrNull()
@@ -908,7 +935,7 @@ class YanHH3DProvider : MainAPI() {
             }
             .toList()
         if (segs.isEmpty()) {
-            return TikTokProbeResult(healthy = false, playlistText = null, workingSegments = 0)
+            return TikTokProbeResult(healthy = false, playlistText = null, workingSegments = 0, firstSegOk = false)
         }
 
         val checkIndices = listOf(0, minOf(1, segs.lastIndex), minOf(3, segs.lastIndex)).distinct()
@@ -929,7 +956,13 @@ class YanHH3DProvider : MainAPI() {
                                 ?.toLongOrNull()
                                 ?: resp.header("Content-Length")?.trim()?.toLongOrNull()
                                 ?: -1L
-                            totalLen !in 0..1024L
+                            if (totalLen in 0..1024L) return@async false
+                            if (totalLen < 0L) {
+                                val buf = ByteArray(4)
+                                val read = resp.body?.byteStream()?.read(buf) ?: -1
+                                return@async read > 0
+                            }
+                            true
                         }
                     } catch (_: Exception) {
                         true
@@ -941,7 +974,8 @@ class YanHH3DProvider : MainAPI() {
         return TikTokProbeResult(
             healthy = (working == checkIndices.size),
             playlistText = plText,
-            workingSegments = working
+            workingSegments = working,
+            firstSegOk = results.firstOrNull() == true
         )
     }
 }

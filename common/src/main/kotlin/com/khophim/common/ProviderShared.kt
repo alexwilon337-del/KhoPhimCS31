@@ -158,17 +158,25 @@ object StreamcDecryptor {
                 put("bootstrap_format", "aesgcm-v1")
             }.toString().toRequestBody("application/json".toMediaTypeOrNull())
 
-            val res = http.post(
-                embedUrl,
-                headers = mapOf(
-                    "Accept" to "application/json, */*",
-                    "Origin" to host,
-                    "User-Agent" to CHROME_UA
-                ),
-                referer = embedUrl,
-                requestBody = postBody,
-                timeout = 5L
-            ).text
+            var res = ""
+            for (attempt in 0 until 2) {
+                try {
+                    res = http.post(
+                        embedUrl,
+                        headers = mapOf(
+                            "Accept" to "application/json, */*",
+                            "Origin" to host,
+                            "User-Agent" to CHROME_UA
+                        ),
+                        referer = embedUrl,
+                        requestBody = postBody,
+                        timeout = 8L
+                    ).text
+                    if (res.isNotBlank()) break
+                } catch (_: Exception) {
+                    if (attempt == 1) throw Exception("streamc bootstrap failed")
+                }
+            }
 
             val envelope = JSONObject(res)
             if (envelope.optString("format") == "aesgcm-v1") {
@@ -200,7 +208,7 @@ object StreamcDecryptor {
             val resolver = WebViewResolver(
                 interceptUrl = Regex("""(?:\.m3u8|/eyJ)"""),
                 useOkhttp = false,
-                timeout = 4_000L
+                timeout = 6_000L
             )
             val intercepted = http.get(embedUrl, referer = "$mainUrl/", interceptor = resolver).url
             intercepted.takeIf { it != embedUrl && (it.contains("/eyJ") || it.contains(".m3u8")) }
