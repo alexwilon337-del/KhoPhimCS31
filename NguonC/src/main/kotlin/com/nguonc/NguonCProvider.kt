@@ -185,7 +185,7 @@ class NguonCProvider : MainAPI() {
         val slug = item.str("slug") ?: return null
         val title = item.str("name") ?: return null
         val poster = fixUrlNull(item.str("poster_url") ?: item.str("thumb_url"))
-        val total = item.optInt("total_episodes", 1)
+        val total = EpisodeProgressHelper.parsePositiveInt(item.opt("total_episodes")) ?: 1
 
         // Nhãn DUB / SUB + số tập hiện ngoài poster
         val langText = (item.str("language") ?: "").lowercase()
@@ -210,9 +210,20 @@ class NguonCProvider : MainAPI() {
 
     private fun isOngoing(item: JSONObject): Boolean {
         val cur = (item.str("current_episode") ?: "").lowercase()
-        if (cur.contains("hoàn tất") || cur.contains("hoan tat") || cur.contains("full")) return false
+        if (cur.contains("hoàn tất") || cur.contains("hoan tat") ||
+            cur.contains("hoàn thành") || cur.contains("hoan thanh") ||
+            cur.contains("full") || Regex("""\bend\b""").containsMatchIn(cur)
+        ) {
+            return false
+        }
+        val pair = Regex("""(\d+)\s*/\s*(\d+)""").find(cur)
+        val pairCur = pair?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val pairTotal = pair?.groupValues?.getOrNull(2)?.toIntOrNull()
+        if (pairCur != null && pairTotal != null && pairTotal > 0) {
+            return pairCur < pairTotal
+        }
         val total = EpisodeProgressHelper.parsePositiveInt(item.opt("total_episodes")) ?: 0
-        val epNum = Regex("\\d+").find(cur)?.value?.toIntOrNull()
+        val epNum = pairCur ?: Regex("\\d+").find(cur)?.value?.toIntOrNull()
         if (total > 1) return epNum == null || epNum < total
         return cur.contains("tập", ignoreCase = true) || cur.contains("tap", ignoreCase = true)
     }
@@ -515,7 +526,7 @@ class NguonCProvider : MainAPI() {
             val m3u8 = obj.str("m3u8")
             val embed = obj.str("embed")
 
-            if (!m3u8.isNullOrBlank()) {
+            if (!m3u8.isNullOrBlank() && m3u8.startsWith("http", ignoreCase = true)) {
                 val reqHeaders = mapOf(
                     "User-Agent" to CHROME_UA,
                     "Referer" to "$mainUrl/"
@@ -529,9 +540,9 @@ class NguonCProvider : MainAPI() {
                     ),
                     true
                 )
-            } else if (!embed.isNullOrBlank()) {
+            } else if (!embed.isNullOrBlank() && embed.startsWith("http", ignoreCase = true)) {
                 val streamUrl = if (embed.contains("streamc", ignoreCase = true)) {
-                    StreamcDecryptor.resolve(http, embed, mainUrl)
+                    runCatching { StreamcDecryptor.resolve(http, embed, mainUrl) }.getOrNull()
                 } else {
                     null
                 }
@@ -554,7 +565,7 @@ class NguonCProvider : MainAPI() {
                 } else {
                     Pair<ResolvedServerLink?, Boolean>(
                         null,
-                        loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)
+                        runCatching { loadExtractor(embed, "$mainUrl/", subtitleCallback, callback) }.getOrDefault(false)
                     )
                 }
             } else {

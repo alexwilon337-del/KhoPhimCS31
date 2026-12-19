@@ -198,7 +198,7 @@ object StreamcDecryptor {
 
         val resolved = decrypted ?: try {
             val resolver = WebViewResolver(
-                interceptUrl = Regex("""(?:streamc|m3u8|/eyJ)"""),
+                interceptUrl = Regex("""(?:\.m3u8|/eyJ)"""),
                 useOkhttp = false,
                 timeout = 4_000L
             )
@@ -229,6 +229,44 @@ object AnimeMappingHelper {
 
     private val cache = ConcurrentHashMap<Int, Pair<Long, ExternalIds>>()
 
+    /** Trích riêng object `"mappings":{...}` (vài trăm byte cuối) thay vì parse toàn bộ JSON ~624KB của ani.zip. */
+    private fun extractMappingsObject(text: String): JSONObject? {
+        val keyIdx = text.lastIndexOf("\"mappings\":")
+        if (keyIdx != -1) {
+            val start = text.indexOf('{', keyIdx + "\"mappings\":".length)
+            if (start != -1) {
+                var depth = 0
+                var inStr = false
+                var esc = false
+                for (i in start until text.length) {
+                    val c = text[i]
+                    if (esc) {
+                        esc = false
+                        continue
+                    }
+                    if (c == '\\' && inStr) {
+                        esc = true
+                        continue
+                    }
+                    if (c == '"') {
+                        inStr = !inStr
+                        continue
+                    }
+                    if (!inStr) {
+                        if (c == '{') depth++
+                        else if (c == '}') {
+                            depth--
+                            if (depth == 0) {
+                                return runCatching { JSONObject(text.substring(start, i + 1)) }.getOrNull()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return runCatching { JSONObject(text).optJSONObject("mappings") }.getOrNull()
+    }
+
     suspend fun fetchByTmdb(http: Requests, tmdbId: Int): ExternalIds {
         if (tmdbId <= 0) return ExternalIds()
         val now = System.currentTimeMillis()
@@ -237,8 +275,8 @@ object AnimeMappingHelper {
         }
 
         val resolved = try {
-            val text = http.get("https://api.ani.zip/mappings?themoviedb_id=$tmdbId", timeout = 2L).text
-            val mappings = JSONObject(text).optJSONObject("mappings")
+            val text = http.get("https://api.ani.zip/mappings?themoviedb_id=$tmdbId", timeout = 4L).text
+            val mappings = extractMappingsObject(text)
             ExternalIds(
                 malId = mappings?.optInt("mal_id", 0)?.takeIf { it > 0 },
                 aniListId = mappings?.optInt("anilist_id", 0)?.takeIf { it > 0 },

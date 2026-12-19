@@ -141,13 +141,16 @@ class KKAnimeProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         val slug = url.substringBefore("?").substringBefore("#").trimEnd('/').substringAfterLast("/")
+        if (slug.isBlank()) return null
         val root = apiJson("/phim/$slug")
         val movie = root.optJSONObject("movie") ?: return null
 
         val title = movie.str("name") ?: return null
         val poster = resolveImage(movie.str("poster_url") ?: movie.str("thumb_url"), DEFAULT_CDN_IMAGE)
         val background = resolveImage(movie.str("thumb_url") ?: movie.str("poster_url"), DEFAULT_CDN_IMAGE)
-        val plot = movie.str("content")?.let { org.jsoup.Jsoup.parse(it).text() }
+        val plot = movie.str("content")?.let {
+            if (it.contains('<') || it.contains('&')) org.jsoup.Jsoup.parse(it).text().trim() else it.trim()
+        }
         val year = movie.optInt("year", 0).takeIf { it > 1900 }
 
         val tags = ArrayList<String>()

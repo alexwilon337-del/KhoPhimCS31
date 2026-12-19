@@ -791,7 +791,7 @@ class YanHH3DProvider : MainAPI() {
         // Đánh giá xem có server CDN nhanh nào thực sự khả dụng không (FB, Drive, StreamC, hoặc TikTok khỏe)
         var hasWorkingFast = allRaw.any { !it.isTikTok && !it.isDefifa }
         for ((item, hasMirror, probe) in tikTokProbeMap) {
-            val usableWithMirror = hasMirror && probe.playlistText != null && probe.workingSegments > 0
+            val usableWithMirror = hasMirror && (probe.healthy || (probe.playlistText != null && probe.workingSegments > 0))
             val usableStandalone = !hasMirror && probe.healthy
             if (usableWithMirror || usableStandalone) {
                 hasWorkingFast = true

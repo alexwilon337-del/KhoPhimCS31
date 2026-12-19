@@ -34,8 +34,11 @@ object EpisodeProgressHelper {
         pairRegex.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
             return it.takeIf { n -> n > 0 }
         }
-        rangeRegex.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
-            return it.takeIf { n -> n > 0 }
+        rangeRegex.find(clean)?.let { m ->
+            val tail = clean.substring(m.range.last + 1)
+            if (!nonEpUnitRegex.containsMatchIn(tail)) {
+                m.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let { return it }
+            }
         }
         labeledEpRegex.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
             return it.takeIf { n -> n > 0 }
@@ -55,7 +58,15 @@ object EpisodeProgressHelper {
             is String -> {
                 val clean = raw.trim()
                 clean.toIntOrNull()?.takeIf { it > 0 }
-                    ?: firstNumRegex.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
+                    ?: run {
+                        for (m in firstNumRegex.findAll(clean)) {
+                            val tail = clean.substring(m.range.last + 1)
+                            if (nonEpUnitRegex.containsMatchIn(tail)) continue
+                            val n = m.groupValues[1].toIntOrNull()
+                            if (n != null && n > 0) return n
+                        }
+                        null
+                    }
             }
             else -> null
         }

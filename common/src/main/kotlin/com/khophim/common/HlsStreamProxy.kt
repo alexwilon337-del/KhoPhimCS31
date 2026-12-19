@@ -506,7 +506,7 @@ object HlsStreamProxy {
             } finally {
                 val remaining = activeReaders.decrementAndGet()
                 if (remaining == 0) {
-                    if (cachingAborted) {
+                    if (cachingAborted && !completed) {
                         cancel()
                     } else if (completed) {
                         synchronized(lock) { clearChunksLocked() }
