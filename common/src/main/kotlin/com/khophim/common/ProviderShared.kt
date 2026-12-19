@@ -310,64 +310,112 @@ fun LoadResponse.applySkipSyncIds(
 
 /**
  * Khử trùng lặp danh sách phim cùng trang và qua nhiều trang phân trang trên từng hàng trang chủ
- * (tránh lỗi API trả đè phim cuối trang trước sang đầu trang sau làm chiếm 2 slot cạnh nhau).
+ * (chống trùng do API dịch trang, trùng URL ngay trên web gốc, trùng tên khác slug, và race khi nạp trang song song).
  */
 object PageDeduplicator {
     private const val MAX_TRACKED_ROWS = 64
+    private const val CONCURRENT_PAGE1_WINDOW_MS = 2_500L
     private val originRegex = Regex("""^https?://[^/]+""", RegexOption.IGNORE_CASE)
-    private val rowBuckets = ConcurrentHashMap<String, MutableMap<Int, Set<String>>>()
+    private val tagBracketRegex = Regex("""[\[(]([^\])]+)[\])]""")
+    private val noiseTagRegex = Regex(
+        """^(?:vietsub|viet\s*sub|thuyết\s*minh|thuyet\s*minh|thuyetminh|lồng\s*tiếng|long\s*tieng|longtieng|phụ\s*đề|phu\s*de|tm|vs|tm\s*[-+&]\s*vs|hd|fhd|4k|2k|1080p|720p|480p|full|cam|3d|sub|dub|raw|end|ongoing)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val nonWordRegex = Regex("""[^\p{L}\p{N}]+""")
 
-    private fun canonicalKey(item: SearchResponse): String {
-        val raw = item.url.trim().substringBefore('?').substringBefore('#').trimEnd('/')
-        val path = raw.replace(originRegex, "")
-        return path.ifEmpty { raw }.lowercase()
+    private class RowState {
+        val pageMap = HashMap<Int, Set<String>>()
+
+        @Volatile
+        var lastAccessAt: Long = System.currentTimeMillis()
+        var lastHighPageAt: Long = 0L
     }
+
+    private val rowBuckets = ConcurrentHashMap<String, RowState>()
+
+    private fun canonicalUrlKey(item: SearchResponse): String {
+        val raw = item.url.trim().substringBefore('?').substringBefore('#').trimEnd('/')
+        val decoded = if (raw.contains('%')) {
+            runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+        } else {
+            raw
+        }
+        val path = decoded.replace(originRegex, "")
+        return "u:" + path.ifEmpty { decoded }.lowercase()
+    }
+
+    private fun canonicalTitleKey(item: SearchResponse): String? {
+        val stripped = tagBracketRegex.replace(item.name.trim()) { m ->
+            if (noiseTagRegex.matches(m.groupValues[1].trim())) " " else " ${m.groupValues[1]} "
+        }
+        val norm = nonWordRegex.replace(stripped.lowercase(), " ").trim()
+        // Giữ nguyên số phần/season/năm để không bao giờ gộp nhầm Phần 1 và Phần 2 thành một
+        return if (norm.length >= 2) "t:$norm" else null
+    }
+
+    private fun keysOf(item: SearchResponse): Pair<String, String?> =
+        canonicalUrlKey(item) to canonicalTitleKey(item)
 
     fun dedupeList(items: List<SearchResponse>): List<SearchResponse> {
         if (items.size <= 1) return items
-        val seen = HashSet<String>(items.size)
+        val seen = HashSet<String>(items.size * 2)
         val out = ArrayList<SearchResponse>(items.size)
         for (item in items) {
-            if (seen.add(canonicalKey(item))) {
-                out.add(item)
-            }
+            val (uKey, tKey) = keysOf(item)
+            if (seen.contains(uKey) || (tKey != null && seen.contains(tKey))) continue
+            seen.add(uKey)
+            if (tKey != null) seen.add(tKey)
+            out.add(item)
         }
         return out
     }
 
     fun dedupePage(rowKey: String, page: Int, items: List<SearchResponse>): List<SearchResponse> {
+        val now = System.currentTimeMillis()
         if (rowBuckets.size >= MAX_TRACKED_ROWS && !rowBuckets.containsKey(rowKey)) {
-            rowBuckets.clear()
+            rowBuckets.entries.minByOrNull { it.value.lastAccessAt }?.key?.let { rowBuckets.remove(it) }
         }
-        val pageMap = rowBuckets[rowKey] ?: run {
-            val fresh = HashMap<Int, Set<String>>()
+        val state = rowBuckets[rowKey] ?: run {
+            val fresh = RowState()
             rowBuckets.putIfAbsent(rowKey, fresh) ?: fresh
         }
+        state.lastAccessAt = now
 
-        synchronized(pageMap) {
-            if (page <= 1) {
-                pageMap.clear()
-            } else if (pageMap.size > 40) {
-                val oldest = pageMap.keys.sorted().take(pageMap.size - 30)
-                for (k in oldest) pageMap.remove(k)
+        synchronized(state) {
+            val concurrentPage1 = page <= 1 && (now - state.lastHighPageAt) < CONCURRENT_PAGE1_WINDOW_MS
+            if (page <= 1 && !concurrentPage1) {
+                state.pageMap.clear()
+            } else if (page > 1) {
+                state.lastHighPageAt = now
+                if (state.pageMap.size > 40) {
+                    val oldest = state.pageMap.keys.sorted().take(state.pageMap.size - 30)
+                    for (k in oldest) state.pageMap.remove(k)
+                }
             }
 
             val seenBefore = HashSet<String>()
-            for ((storedPage, keys) in pageMap) {
-                if (storedPage < page) {
+            for ((storedPage, keys) in state.pageMap) {
+                if (storedPage < page || (concurrentPage1 && storedPage != page)) {
                     seenBefore.addAll(keys)
                 }
             }
 
-            val seenThisPage = HashSet<String>(items.size)
+            val seenThisPage = HashSet<String>(items.size * 2)
+            val allKeysThisPage = HashSet<String>(items.size * 2)
             val out = ArrayList<SearchResponse>(items.size)
             for (item in items) {
-                val key = canonicalKey(item)
-                if (!seenBefore.contains(key) && seenThisPage.add(key)) {
+                val (uKey, tKey) = keysOf(item)
+                val dupBefore = seenBefore.contains(uKey) || (tKey != null && seenBefore.contains(tKey))
+                val dupHere = seenThisPage.contains(uKey) || (tKey != null && seenThisPage.contains(tKey))
+                allKeysThisPage.add(uKey)
+                if (tKey != null) allKeysThisPage.add(tKey)
+                if (!dupBefore && !dupHere) {
+                    seenThisPage.add(uKey)
+                    if (tKey != null) seenThisPage.add(tKey)
                     out.add(item)
                 }
             }
-            pageMap[page] = seenThisPage
+            state.pageMap[page] = allKeysThisPage
             return out
         }
     }
