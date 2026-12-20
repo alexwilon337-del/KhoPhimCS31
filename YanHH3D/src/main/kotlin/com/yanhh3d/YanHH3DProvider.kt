@@ -804,14 +804,14 @@ class YanHH3DProvider : MainAPI() {
         // Đánh giá xem có server CDN nhanh nào thực sự khả dụng không (FB, Drive, StreamC, hoặc TikTok khỏe)
         var hasWorkingFast = allRaw.any { !it.isTikTok && !it.isDefifa }
         for ((item, hasMirror, probe) in tikTokProbeMap) {
-            val usableWithMirror = hasMirror && (probe.healthy || (probe.playlistText != null && probe.workingSegments > 0))
-            val usableStandalone = !hasMirror && probe.healthy
+            val usableWithMirror = hasMirror && (probe.healthy || probe.timedOut || (probe.playlistText != null && probe.workingSegments > 0))
+            val usableStandalone = !hasMirror && (probe.healthy || probe.timedOut)
             if (usableWithMirror || usableStandalone) {
                 hasWorkingFast = true
                 if (hasMirror) usedDefifaAsMirrorTiers.add(item.tierKey)
                 val mirror = if (hasMirror) defifaByTier[item.tierKey] else null
-                // Nếu TikTok hỏng seg[0] hoặc 1 phần segment bị 120B/404/rỗng, đảo Defifa lên chính để bắt đầu xem ngay
-                val preferMirrorPrimary = mirror != null && (!probe.healthy || !probe.firstSegOk)
+                // Nếu TikTok timeout hoặc hỏng seg[0] / 1 phần segment bị 120B/72B/404, đảo Defifa lên chính để bắt đầu xem 4K ngay
+                val preferMirrorPrimary = mirror != null && (probe.timedOut || !probe.healthy || !probe.firstSegOk)
                 val (label, quality) = classifyServer(
                     item.rawLabel,
                     item.srcUrl,
@@ -918,7 +918,8 @@ class YanHH3DProvider : MainAPI() {
         val healthy: Boolean,
         val playlistText: String?,
         val workingSegments: Int,
-        val firstSegOk: Boolean = healthy
+        val firstSegOk: Boolean = healthy,
+        val timedOut: Boolean = false
     )
 
     /** Kiểm tra nhanh playlist TikTok CDN trên tối đa 3 phân đoạn phân bố (0, 1, 3) để phát hiện link chết, rỗng hoặc 120B PNG. */
@@ -926,7 +927,7 @@ class YanHH3DProvider : MainAPI() {
         val resp = try {
             http.get(streamUrl, referer = referer, headers = headers, timeout = 3L)
         } catch (_: Exception) {
-            return TikTokProbeResult(healthy = true, playlistText = null, workingSegments = 1, firstSegOk = true)
+            return TikTokProbeResult(healthy = false, playlistText = null, workingSegments = 0, firstSegOk = false, timedOut = true)
         }
         val plText = resp.text
         if (!plText.contains("#EXTM3U")) {

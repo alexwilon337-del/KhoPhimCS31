@@ -355,7 +355,7 @@ object HlsStreamProxy {
             }
         }
 
-        fun awaitHeader(timeoutMs: Long = 14_000L): Boolean {
+        fun awaitHeader(timeoutMs: Long = 22_000L): Boolean {
             val deadline = System.currentTimeMillis() + timeoutMs
             synchronized(lock) {
                 while (!headerReady && !completed && !cancelled.get()) {
@@ -368,22 +368,6 @@ object HlsStreamProxy {
                     }
                 }
                 return headerReady && headerOk && !cancelled.get()
-            }
-        }
-
-        fun awaitCompleted(timeoutMs: Long = 26_000L): CachedSegment? {
-            val deadline = System.currentTimeMillis() + timeoutMs
-            synchronized(lock) {
-                while (!completed && !cancelled.get()) {
-                    val remain = deadline - System.currentTimeMillis()
-                    if (remain <= 0L) break
-                    try {
-                        lock.wait(minOf(remain, 250L))
-                    } catch (_: InterruptedException) {
-                        return null
-                    }
-                }
-                return if (cancelled.get() || streamFailed) null else cachedResult
             }
         }
 
@@ -716,17 +700,17 @@ object HlsStreamProxy {
                 metaClient = DohDns.buildOptimizedClient(
                     baseClient,
                     connectTimeoutSec = 4L,
-                    readTimeoutSec = 6L,
+                    readTimeoutSec = 10L,
                     maxRequestsPerHost = 12
                 ).newBuilder()
-                    .callTimeout(10, TimeUnit.SECONDS)
+                    .callTimeout(14, TimeUnit.SECONDS)
                     .build()
             }
             if (streamClient == null) {
                 streamClient = DohDns.buildOptimizedClient(
                     baseClient,
                     connectTimeoutSec = 4L,
-                    readTimeoutSec = 10L,
+                    readTimeoutSec = 20L,
                     maxRequestsPerHost = 12
                 ).newBuilder()
                     .callTimeout(0, TimeUnit.MILLISECONDS)
@@ -1011,7 +995,7 @@ object HlsStreamProxy {
                 writeBytes(socket, cached.data, cached.offset, "video/mp2t", rangeHeader, isHead)
                 return
             }
-            if (!pending.permanentFailure.get() && !pending.cancelled.get()) {
+            if (!pending.permanentFailure.get()) {
                 val retryPending = PendingSegment()
                 val registerRetry = pending.activeReaders.get() == 0
                 val prevRetry = if (registerRetry) {
@@ -1043,13 +1027,9 @@ object HlsStreamProxy {
             return
         }
 
-        // 3. HEAD hoặc Byte-Range khác 0- -> đợi tải xong vào buffer rồi trả đúng dải byte
-        val seg = getOrFetchCompleteSegment(session, idx, registerInFlight = !isCacheOrFlightHit) ?: run {
-            writeError(socket, 502, "Segment Fetch Failed")
-            return
-        }
+        // 3. HEAD hoặc Byte-Range khác 0- -> phát thẳng dạng stream (hỗ trợ cả segment 4K > 8MB, không buffer hết vào RAM)
         triggerPrefetch(session, idx)
-        writeBytes(socket, seg.data, seg.offset, "video/mp2t", rangeHeader, isHead)
+        streamRangeOrHeadSegment(socket, session, idx, rangeHeader, isHead)
     }
 
     private fun serveAux(socket: Socket, path: String, rangeHeader: String?, isHead: Boolean) {
@@ -1347,7 +1327,9 @@ object HlsStreamProxy {
             }
         }
         for ((inFlightIdx, pending) in session.inFlight.entries.toList()) {
-            if (inFlightIdx < currentIdx || inFlightIdx > currentIdx + lookahead + 3) {
+            if (pending.activeReaders.get() == 0 &&
+                (inFlightIdx < currentIdx || inFlightIdx > currentIdx + lookahead + 3)
+            ) {
                 if (session.inFlight.remove(inFlightIdx, pending)) {
                     pending.cancel()
                 }
@@ -1403,43 +1385,534 @@ object HlsStreamProxy {
         return pending
     }
 
-    private fun getOrFetchCompleteSegment(
-        session: PlaylistSession,
-        idx: Int,
-        registerInFlight: Boolean = false
-    ): CachedSegment? {
-        session.segCache[idx]?.let { return it }
-        var stalePending: PendingSegment? = null
-        session.inFlight[idx]?.let { pending ->
-            val res = pending.awaitCompleted()
-            if (res != null) return res
-            if (pending.permanentFailure.get()) return null
-            stalePending = pending
+    private data class ParsedRange(val start: Long?, val end: Long?, val suffix: Long?)
+
+    private data class PrefixScan(
+        val bytes: ByteArray,
+        val length: Int,
+        val offset: Int,
+        val dummyImage: Boolean,
+        val textError: Boolean
+    )
+
+    private fun parseRangeRequest(rangeHeader: String?): ParsedRange? {
+        if (rangeHeader.isNullOrBlank() || !rangeHeader.startsWith("bytes=", ignoreCase = true)) {
+            return null
         }
-        val targetPending = PendingSegment()
-        val prev = if (registerInFlight) {
-            val stale = stalePending
-            if (stale != null) {
-                stale.cancel()
-                if (session.inFlight.replace(idx, stale, targetPending)) null
-                else session.inFlight.putIfAbsent(idx, targetPending)
+        val spec = rangeHeader.substringAfter('=').substringBefore(',').trim()
+        if (!spec.contains('-')) return null
+        val startStr = spec.substringBefore('-').trim()
+        val endStr = spec.substringAfter('-', "").trim()
+        return if (startStr.isEmpty()) {
+            val suffix = endStr.toLongOrNull()?.takeIf { it > 0L } ?: return null
+            ParsedRange(start = null, end = null, suffix = suffix)
+        } else {
+            val start = startStr.toLongOrNull()?.takeIf { it >= 0L } ?: return null
+            val end = if (endStr.isEmpty()) {
+                null
             } else {
-                session.inFlight.putIfAbsent(idx, targetPending)
+                endStr.toLongOrNull()?.takeIf { it >= start } ?: return ParsedRange(-1L, -1L, null)
+            }
+            ParsedRange(start = start, end = end, suffix = null)
+        }
+    }
+
+    private fun resolveRangeBounds(req: ParsedRange, total: Long): Pair<Long, Long>? {
+        if (req.start == -1L) return -1L to -1L
+        if (total <= 0L) {
+            return if (req.start != null) req.start to (req.end ?: -1L) else null
+        }
+        return if (req.suffix != null) {
+            val s = (total - req.suffix).coerceAtLeast(0L)
+            s to (total - 1L)
+        } else {
+            val s = req.start ?: return null
+            val e = (req.end ?: (total - 1L)).coerceAtMost(total - 1L)
+            if (s !in 0L until total || e < s) -1L to -1L else s to e
+        }
+    }
+
+    private fun parseUpstreamTotalLength(resp: okhttp3.Response, contentLen: Long): Long {
+        val crTotal = resp.header("Content-Range")
+            ?.substringAfter('/', "")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && it != "*" }
+            ?.toLongOrNull()
+        if (crTotal != null && crTotal >= 0L) return crTotal
+        return if (resp.code == 206) -1L else contentLen
+    }
+
+    private fun readPrefixScan(
+        session: PlaylistSession,
+        bodyStream: java.io.InputStream,
+        upstreamLen: Long
+    ): PrefixScan {
+        val firstBuf = ByteArray(4096)
+        var prefixLen = 0
+        while (prefixLen < 512) {
+            val n = bodyStream.read(firstBuf, prefixLen, firstBuf.size - prefixLen)
+            if (n < 0) break
+            prefixLen += n
+            val isRawTs = prefixLen >= 4 && firstBuf[0] == 0x47.toByte() && !hasImageHeader(firstBuf, prefixLen)
+            if ((prefixLen >= 64 || isRawTs) && !hasImageHeader(firstBuf, prefixLen)) break
+        }
+        if (prefixLen <= 0) {
+            return PrefixScan(firstBuf, 0, 0, dummyImage = false, textError = false)
+        }
+
+        val prefixBytes: ByteArray
+        var offset = 0
+        val rawTsSyncAtZeroEarly = isTsSyncAt(firstBuf, prefixLen, 0)
+        if (!rawTsSyncAtZeroEarly && hasImageHeader(firstBuf, prefixLen)) {
+            offset = findMediaOffset(firstBuf, prefixLen)
+            if (offset > 0) {
+                prefixBytes = firstBuf
+            } else {
+                val cap = ByteArray(65536)
+                System.arraycopy(firstBuf, 0, cap, 0, prefixLen)
+                var totalPrefix = prefixLen
+                var nextCheck = maxOf(1024, totalPrefix)
+                while (totalPrefix < cap.size) {
+                    val n = bodyStream.read(cap, totalPrefix, minOf(8192, cap.size - totalPrefix))
+                    if (n < 0) break
+                    totalPrefix += n
+                    if (totalPrefix >= nextCheck) {
+                        offset = findMediaOffset(cap, totalPrefix)
+                        if (offset > 0) break
+                        nextCheck = totalPrefix + 8192
+                    }
+                }
+                if (offset == 0) offset = findMediaOffset(cap, totalPrefix)
+                prefixBytes = cap
+                prefixLen = totalPrefix
             }
         } else {
-            null
+            prefixBytes = firstBuf
         }
-        if (prev != null) {
-            return prev.awaitCompleted()
+
+        val rawTsSyncAtZero = offset == 0 && isTsSyncAt(prefixBytes, prefixLen, 0)
+        val isImg = !rawTsSyncAtZero && hasImageHeader(prefixBytes, prefixLen)
+        val dummyImage = offset == 0 && isImg &&
+            (!session.hasEncryption || prefixLen < 16384 || (upstreamLen in 1L..32768L))
+        val textError = isTextErrorPayload(prefixBytes, prefixLen, offset)
+        return PrefixScan(prefixBytes, prefixLen, offset, dummyImage, textError)
+    }
+
+    private fun write416(socket: Socket, totalLen: Long) {
+        val hdr = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+            "Content-Range: bytes */${maxOf(totalLen, 0L)}\r\n" +
+            "Connection: close\r\n\r\n"
+        socket.getOutputStream().write(hdr.toByteArray(Charsets.US_ASCII))
+        socket.getOutputStream().flush()
+    }
+
+    private fun writeRangeOrOkHeader(
+        out: BufferedOutputStream,
+        payloadLen: Long,
+        start: Long,
+        actualLen: Long,
+        useChunked: Boolean,
+        isPartial: Boolean
+    ) {
+        val hdr = if (isPartial && actualLen >= 0L && payloadLen > 0L) {
+            "HTTP/1.1 206 Partial Content\r\n" +
+                "Content-Type: video/mp2t\r\n" +
+                "Content-Length: $actualLen\r\n" +
+                "Content-Range: bytes $start-${start + actualLen - 1L}/$payloadLen\r\n" +
+                "Accept-Ranges: bytes\r\n" +
+                "Cache-Control: no-store\r\n" +
+                "Connection: close\r\n\r\n"
+        } else {
+            buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: video/mp2t\r\n")
+                if (useChunked) {
+                    append("Transfer-Encoding: chunked\r\n")
+                } else if (actualLen >= 0L) {
+                    append("Content-Length: ").append(actualLen).append("\r\n")
+                    append("Accept-Ranges: bytes\r\n")
+                }
+                append("Cache-Control: no-store\r\n")
+                append("Connection: close\r\n\r\n")
+            }
         }
-        return try {
-            streamOrDownloadSegment(session, idx, targetPending, isUrgent = true)
-            targetPending.cachedResult
-        } catch (_: Throwable) {
-            targetPending.finishFailure()
-            null
+        out.write(hdr.toByteArray(Charsets.US_ASCII))
+    }
+
+    private fun probePrefixAndLength(
+        client: OkHttpClient,
+        session: PlaylistSession,
+        url: String,
+        headers: Map<String, String>
+    ): Triple<Int, Long, AttemptOutcome> {
+        val ranges = arrayOf("bytes=0-4095", "bytes=0-65535")
+        var lastOffset = 0
+        var lastTotal = -1L
+        for ((step, rangeSpec) in ranges.withIndex()) {
+            val reqBuilder = Request.Builder().url(url).header("Range", rangeSpec)
+            for ((k, v) in headers) {
+                if (v.isNotEmpty()) reqBuilder.header(k, v)
+            }
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val code = resp.code
+                    val isPerm = code == 401 || code == 403 || code == 404 || code == 410
+                    return Triple(0, -1L, if (isPerm) AttemptOutcome.PERMANENT_BEFORE_HEADER else AttemptOutcome.TRANSIENT_BEFORE_HEADER)
+                }
+                val body = resp.body ?: return Triple(0, -1L, AttemptOutcome.TRANSIENT_BEFORE_HEADER)
+                val upstreamTotal = parseUpstreamTotalLength(resp, body.contentLength())
+                val scan = readPrefixScan(session, body.byteStream(), upstreamTotal)
+                if (scan.length <= 0) return Triple(0, -1L, AttemptOutcome.TRANSIENT_BEFORE_HEADER)
+                // Header ảnh giả có thể dài hơn 4KB: thử mở rộng lên 64KB trước khi kết luận ảnh rỗng
+                if (step == 0 && resp.code == 206 && scan.offset == 0 && scan.length >= 4096 &&
+                    hasImageHeader(scan.bytes, scan.length)
+                ) {
+                    return@use
+                }
+                if (scan.dummyImage || scan.textError) {
+                    val outcome = if (scan.dummyImage && scan.length < 1024) {
+                        AttemptOutcome.PERMANENT_BEFORE_HEADER
+                    } else {
+                        AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                    }
+                    return Triple(0, -1L, outcome)
+                }
+                lastOffset = scan.offset
+                lastTotal = upstreamTotal
+            }
+            if (lastTotal >= 0L || step == 1) break
+        }
+        if (lastTotal < 0L) {
+            val headBuilder = Request.Builder().url(url).head()
+            for ((k, v) in headers) {
+                if (v.isNotEmpty()) headBuilder.header(k, v)
+            }
+            runCatching {
+                client.newCall(headBuilder.build()).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        resp.header("Content-Length")?.trim()?.toLongOrNull()?.let { lastTotal = it }
+                    }
+                }
+            }
+        }
+        return Triple(lastOffset, lastTotal, AttemptOutcome.SUCCESS)
+    }
+
+    private fun streamRangeOrHeadSegment(
+        socket: Socket,
+        session: PlaylistSession,
+        idx: Int,
+        rangeHeader: String?,
+        isHead: Boolean
+    ) {
+        val primaryUrl = session.segUrls.getOrNull(idx) ?: run {
+            writeError(socket, 404, "Segment Not Found")
+            return
+        }
+        val reqRange = parseRangeRequest(rangeHeader)
+        if (!isHead && reqRange == null) {
+            writeError(socket, 400, "Invalid Range")
+            return
+        }
+        val canUseMirror = !session.usingFallbackPlaylist && !session.fallbackUpstreamUrl.isNullOrBlank()
+        val useFallbackFirst = canUseMirror && session.preferFallback.get()
+        val existingFbUrl = if (useFallbackFirst) ensureFallbackSegUrls(session).getOrNull(idx) else null
+
+        val firstUrl: String
+        val firstHeaders: Map<String, String>
+        val firstIsPrimary: Boolean
+        if (useFallbackFirst && existingFbUrl != null) {
+            firstUrl = existingFbUrl
+            firstHeaders = session.fallbackHeaders
+            firstIsPrimary = false
+        } else {
+            firstUrl = primaryUrl
+            firstHeaders = session.activePrimaryHeaders
+            firstIsPrimary = true
+        }
+
+        val firstOutcome = attemptRangeOrHeadUrl(socket, session, firstUrl, firstHeaders, reqRange, isHead)
+        if (firstOutcome == AttemptOutcome.SUCCESS) {
+            if (firstIsPrimary) session.consecutivePrimaryFailures.set(0)
+            return
+        }
+        if (firstOutcome == AttemptOutcome.FAILED_AFTER_HEADER) return
+
+        var firstTransient = firstOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER
+        var secondUrl: String? = null
+        var secondHeaders: Map<String, String> = emptyMap()
+        var secondTransient = false
+
+        if (canUseMirror) {
+            if (firstIsPrimary) {
+                val fbUrl = ensureFallbackSegUrls(session).getOrNull(idx)
+                if (fbUrl != null) {
+                    secondUrl = fbUrl
+                    secondHeaders = session.fallbackHeaders
+                    val fbOutcome = attemptRangeOrHeadUrl(socket, session, fbUrl, session.fallbackHeaders, reqRange, isHead)
+                    if (fbOutcome == AttemptOutcome.SUCCESS) {
+                        if (firstOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER ||
+                            session.consecutivePrimaryFailures.incrementAndGet() >= FALLBACK_AFTER_FAILS
+                        ) {
+                            session.preferFallback.set(true)
+                        }
+                        return
+                    }
+                    if (fbOutcome == AttemptOutcome.FAILED_AFTER_HEADER) return
+                    secondTransient = fbOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                }
+            } else {
+                secondUrl = primaryUrl
+                secondHeaders = session.activePrimaryHeaders
+                val primaryOutcome = attemptRangeOrHeadUrl(socket, session, primaryUrl, session.activePrimaryHeaders, reqRange, isHead)
+                if (primaryOutcome == AttemptOutcome.SUCCESS) {
+                    session.consecutivePrimaryFailures.set(0)
+                    session.preferFallback.set(false)
+                    return
+                }
+                if (primaryOutcome == AttemptOutcome.FAILED_AFTER_HEADER) return
+                secondTransient = primaryOutcome == AttemptOutcome.TRANSIENT_BEFORE_HEADER
+            }
+        }
+
+        if (firstTransient || secondTransient) {
+            runCatching { Thread.sleep(200L) }
+            val retryUrl = if (firstTransient) firstUrl else secondUrl
+            val retryHeaders = if (firstTransient) firstHeaders else secondHeaders
+            if (retryUrl != null) {
+                val retryOutcome = attemptRangeOrHeadUrl(socket, session, retryUrl, retryHeaders, reqRange, isHead)
+                if (retryOutcome == AttemptOutcome.SUCCESS || retryOutcome == AttemptOutcome.FAILED_AFTER_HEADER) {
+                    if (retryOutcome == AttemptOutcome.SUCCESS) {
+                        val hitPrimary = (firstTransient && firstIsPrimary) || (!firstTransient && !firstIsPrimary)
+                        if (hitPrimary) {
+                            session.consecutivePrimaryFailures.set(0)
+                            session.preferFallback.set(false)
+                        } else if (session.consecutivePrimaryFailures.incrementAndGet() >= FALLBACK_AFTER_FAILS) {
+                            session.preferFallback.set(true)
+                        }
+                    }
+                    return
+                }
+            }
+        }
+        writeError(socket, 502, "Segment Fetch Failed")
+    }
+
+    private fun attemptRangeOrHeadUrl(
+        socket: Socket,
+        session: PlaylistSession,
+        url: String,
+        headers: Map<String, String>,
+        reqRange: ParsedRange?,
+        isHead: Boolean
+    ): AttemptOutcome {
+        val client = streamClient ?: return AttemptOutcome.TRANSIENT_BEFORE_HEADER
+        val health = hostHealthFor(url)
+        health?.acquireUrgent()
+        var headerSent = false
+        try {
+            if (isHead) {
+                if (reqRange?.start == -1L) {
+                    write416(socket, 0L)
+                    return AttemptOutcome.SUCCESS
+                }
+                val (offset, upstreamTotal, outcome) = probePrefixAndLength(client, session, url, headers)
+                if (outcome != AttemptOutcome.SUCCESS) return outcome
+                val payloadLen = if (upstreamTotal >= offset.toLong()) upstreamTotal - offset.toLong() else -1L
+                val out = BufferedOutputStream(socket.getOutputStream(), 4096)
+                if (reqRange != null && payloadLen >= 0L) {
+                    val bounds = resolveRangeBounds(reqRange, payloadLen) ?: return AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                    if (bounds.first == -1L) {
+                        write416(socket, payloadLen)
+                        return AttemptOutcome.SUCCESS
+                    }
+                    val actualLen = bounds.second - bounds.first + 1L
+                    writeRangeOrOkHeader(out, payloadLen, bounds.first, actualLen, useChunked = false, isPartial = true)
+                } else {
+                    writeRangeOrOkHeader(out, payloadLen, 0L, payloadLen, useChunked = false, isPartial = false)
+                }
+                headerSent = true
+                out.flush()
+                health?.clearPenalty()
+                return AttemptOutcome.SUCCESS
+            }
+
+            val range = reqRange ?: return AttemptOutcome.PERMANENT_BEFORE_HEADER
+            if (range.start == -1L) {
+                write416(socket, 0L)
+                return AttemptOutcome.SUCCESS
+            }
+
+            val crlf = "\r\n".toByteArray(Charsets.US_ASCII)
+            val endChunk = "0\r\n\r\n".toByteArray(Charsets.US_ASCII)
+            val readBuf = ByteArray(STREAM_READ_BUF_BYTES)
+
+            // dải bytes=0-E -> mở thẳng GET, bóc header ảnh giả rồi dừng đúng byte E (không cần probe thêm)
+            if (range.start == 0L) {
+                val reqBuilder = Request.Builder().url(url)
+                if (range.end != null) {
+                    reqBuilder.header("Range", "bytes=0-${range.end + 65536L}")
+                }
+                for ((k, v) in headers) {
+                    if (v.isNotEmpty()) reqBuilder.header(k, v)
+                }
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val code = resp.code
+                        if (code == 429 || code == 503 || code == 502) health?.penalize()
+                        val isPerm = code == 401 || code == 403 || code == 404 || code == 410
+                        return if (isPerm) AttemptOutcome.PERMANENT_BEFORE_HEADER else AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                    }
+                    val body = resp.body ?: return AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                    val bodyStream = body.byteStream()
+                    val upstreamTotal = parseUpstreamTotalLength(resp, body.contentLength())
+                    val scan = readPrefixScan(session, bodyStream, upstreamTotal)
+                    if (scan.length <= 0) return AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                    if (scan.dummyImage || scan.textError) {
+                        return if (scan.dummyImage && scan.length < 1024) {
+                            AttemptOutcome.PERMANENT_BEFORE_HEADER
+                        } else {
+                            AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                        }
+                    }
+                    val payloadLen = if (upstreamTotal >= scan.offset.toLong()) upstreamTotal - scan.offset.toLong() else -1L
+                    val bounds = resolveRangeBounds(range, payloadLen) ?: return AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                    if (bounds.first == -1L) {
+                        write416(socket, payloadLen)
+                        return AttemptOutcome.SUCCESS
+                    }
+                    val wantLen = if (bounds.second >= 0L) bounds.second + 1L else -1L
+                    val isPartial = payloadLen > 0L && wantLen >= 0L
+                    val useChunked = wantLen < 0L
+                    val out = BufferedOutputStream(socket.getOutputStream(), STREAM_READ_BUF_BYTES)
+                    writeRangeOrOkHeader(out, payloadLen, 0L, wantLen, useChunked = useChunked, isPartial = isPartial)
+                    headerSent = true
+
+                    var remaining = wantLen
+                    var written = 0L
+                    val firstAvail = scan.length - scan.offset
+                    if (firstAvail > 0) {
+                        val take = if (remaining >= 0L) minOf(firstAvail.toLong(), remaining).toInt() else firstAvail
+                        if (useChunked) {
+                            out.write((take.toString(16) + "\r\n").toByteArray(Charsets.US_ASCII))
+                            out.write(scan.bytes, scan.offset, take)
+                            out.write(crlf)
+                        } else {
+                            out.write(scan.bytes, scan.offset, take)
+                        }
+                        written += take.toLong()
+                        if (remaining >= 0L) remaining -= take.toLong()
+                    }
+                    while (remaining != 0L) {
+                        val maxRead = if (remaining > 0L) minOf(readBuf.size.toLong(), remaining).toInt() else readBuf.size
+                        val n = bodyStream.read(readBuf, 0, maxRead)
+                        if (n < 0) break
+                        if (n > 0) {
+                            if (useChunked) {
+                                out.write((n.toString(16) + "\r\n").toByteArray(Charsets.US_ASCII))
+                                out.write(readBuf, 0, n)
+                                out.write(crlf)
+                            } else {
+                                out.write(readBuf, 0, n)
+                            }
+                            written += n.toLong()
+                            if (remaining >= 0L) remaining -= n.toLong()
+                        }
+                    }
+                    if (wantLen > 0L && written < wantLen) {
+                        health?.penalize()
+                        return AttemptOutcome.FAILED_AFTER_HEADER
+                    }
+                    if (useChunked) out.write(endChunk)
+                    out.flush()
+                    health?.clearPenalty()
+                    return AttemptOutcome.SUCCESS
+                }
+            }
+
+            // dải start > 0 hoặc suffix (-N) -> probe offset ảnh giả + tổng dung lượng rồi chuyển tiếp Range sang CDN
+            val (offset, upstreamTotal, outcome) = probePrefixAndLength(client, session, url, headers)
+            if (outcome != AttemptOutcome.SUCCESS) return outcome
+            val payloadLen = if (upstreamTotal >= offset.toLong()) upstreamTotal - offset.toLong() else -1L
+            val bounds = resolveRangeBounds(range, payloadLen) ?: return AttemptOutcome.TRANSIENT_BEFORE_HEADER
+            if (bounds.first == -1L) {
+                write416(socket, payloadLen)
+                return AttemptOutcome.SUCCESS
+            }
+            val start = bounds.first
+            val end = bounds.second
+            val upstreamStart = start + offset.toLong()
+            val upstreamEnd = if (end >= 0L) end + offset.toLong() else null
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .header("Range", "bytes=$upstreamStart-${upstreamEnd ?: ""}")
+            for ((k, v) in headers) {
+                if (v.isNotEmpty()) reqBuilder.header(k, v)
+            }
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 416) {
+                    write416(socket, payloadLen)
+                    return AttemptOutcome.SUCCESS
+                }
+                if (!resp.isSuccessful) {
+                    val code = resp.code
+                    if (code == 429 || code == 503 || code == 502) health?.penalize()
+                    val isPerm = code == 401 || code == 403 || code == 404 || code == 410
+                    return if (isPerm) AttemptOutcome.PERMANENT_BEFORE_HEADER else AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                }
+                val body = resp.body ?: return AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                val bodyStream = body.byteStream()
+                var skipBytes = if (resp.code == 206) 0L else upstreamStart
+                while (skipBytes > 0L) {
+                    val n = bodyStream.read(readBuf, 0, minOf(readBuf.size.toLong(), skipBytes).toInt())
+                    if (n < 0) return AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                    skipBytes -= n.toLong()
+                }
+                val actualLen = if (end >= start && end >= 0L) {
+                    end - start + 1L
+                } else if (payloadLen > start) {
+                    payloadLen - start
+                } else {
+                    -1L
+                }
+                val isPartial = actualLen >= 0L && payloadLen > 0L
+                val useChunked = actualLen < 0L
+                val out = BufferedOutputStream(socket.getOutputStream(), STREAM_READ_BUF_BYTES)
+                writeRangeOrOkHeader(out, payloadLen, start, actualLen, useChunked = useChunked, isPartial = isPartial)
+                headerSent = true
+
+                var remaining = actualLen
+                var written = 0L
+                while (remaining != 0L) {
+                    val maxRead = if (remaining > 0L) minOf(readBuf.size.toLong(), remaining).toInt() else readBuf.size
+                    val n = bodyStream.read(readBuf, 0, maxRead)
+                    if (n < 0) break
+                    if (n > 0) {
+                        if (useChunked) {
+                            out.write((n.toString(16) + "\r\n").toByteArray(Charsets.US_ASCII))
+                            out.write(readBuf, 0, n)
+                            out.write(crlf)
+                        } else {
+                            out.write(readBuf, 0, n)
+                        }
+                        written += n.toLong()
+                        if (remaining >= 0L) remaining -= n.toLong()
+                    }
+                }
+                if (actualLen > 0L && written < actualLen) {
+                    health?.penalize()
+                    return AttemptOutcome.FAILED_AFTER_HEADER
+                }
+                if (useChunked) out.write(endChunk)
+                out.flush()
+                health?.clearPenalty()
+                return AttemptOutcome.SUCCESS
+            }
+        } catch (_: Exception) {
+            health?.penalize()
+            return if (headerSent) AttemptOutcome.FAILED_AFTER_HEADER else AttemptOutcome.TRANSIENT_BEFORE_HEADER
         } finally {
-            if (registerInFlight) session.inFlight.remove(idx, targetPending)
+            health?.release()
         }
     }
 
@@ -1632,59 +2105,18 @@ object HlsStreamProxy {
                 val upstreamLen = body.contentLength()
 
                 // Đọc phần đầu tối thiểu: dừng sớm khi chắc chắn là luồng TS thuần, hoặc tối đa 64KB nếu có header ảnh giả (PNG/JPG/GIF)
-                val firstBuf = ByteArray(4096)
-                var prefixLen = 0
-                while (prefixLen < 512) {
-                    val n = bodyStream.read(firstBuf, prefixLen, firstBuf.size - prefixLen)
-                    if (n < 0) break
-                    prefixLen += n
-                    val isRawTs = prefixLen >= 4 && firstBuf[0] == 0x47.toByte() && !hasImageHeader(firstBuf, prefixLen)
-                    if ((prefixLen >= 64 || isRawTs) && !hasImageHeader(firstBuf, prefixLen)) break
-                }
-                if (prefixLen <= 0) return AttemptOutcome.TRANSIENT_BEFORE_HEADER
-
-                val prefixBytes: ByteArray
-                var offset = 0
-                val rawTsSyncAtZeroEarly = isTsSyncAt(firstBuf, prefixLen, 0)
-                if (!rawTsSyncAtZeroEarly && hasImageHeader(firstBuf, prefixLen)) {
-                    // Tìm sync TS ngay trong 4KB đầu (streamvsmov chỉ chèn ~637B PNG) trước khi cấp phát buffer 64KB
-                    offset = findMediaOffset(firstBuf, prefixLen)
-                    if (offset > 0) {
-                        prefixBytes = firstBuf
-                    } else {
-                        val cap = ByteArray(65536)
-                        System.arraycopy(firstBuf, 0, cap, 0, prefixLen)
-                        var totalPrefix = prefixLen
-                        var nextCheck = maxOf(1024, totalPrefix)
-                        while (totalPrefix < cap.size) {
-                            val n = bodyStream.read(cap, totalPrefix, minOf(8192, cap.size - totalPrefix))
-                            if (n < 0) break
-                            totalPrefix += n
-                            if (totalPrefix >= nextCheck) {
-                                offset = findMediaOffset(cap, totalPrefix)
-                                if (offset > 0) break
-                                nextCheck = totalPrefix + 8192
-                            }
-                        }
-                        if (offset == 0) offset = findMediaOffset(cap, totalPrefix)
-                        prefixBytes = cap
-                        prefixLen = totalPrefix
-                    }
-                } else {
-                    prefixBytes = firstBuf
-                }
-
-                val rawTsSyncAtZero = offset == 0 && isTsSyncAt(prefixBytes, prefixLen, 0)
-                val isImg = !rawTsSyncAtZero && hasImageHeader(prefixBytes, prefixLen)
-                val dummyImage = offset == 0 && isImg &&
-                    (!session.hasEncryption || prefixLen < 16384 || (upstreamLen in 1L..32768L))
-                if (dummyImage || isTextErrorPayload(prefixBytes, prefixLen, offset)) {
-                    return if (dummyImage && prefixLen < 1024) {
+                val scan = readPrefixScan(session, bodyStream, upstreamLen)
+                if (scan.length <= 0) return AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                if (scan.dummyImage || scan.textError) {
+                    return if (scan.dummyImage && scan.length < 1024) {
                         AttemptOutcome.PERMANENT_BEFORE_HEADER
                     } else {
                         AttemptOutcome.TRANSIENT_BEFORE_HEADER
                     }
                 }
+                val prefixBytes = scan.bytes
+                val prefixLen = scan.length
+                val offset = scan.offset
 
                 val payloadLen = if (upstreamLen >= offset.toLong()) upstreamLen - offset.toLong() else -1L
                 if (payloadLen > 0L) {
