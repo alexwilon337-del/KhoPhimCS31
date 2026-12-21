@@ -55,8 +55,7 @@ object HlsStreamProxy {
     private const val HOST_PENALTY_MS = 60_000L
     private const val FALLBACK_AFTER_FAILS = 2
     private const val STREAM_READ_BUF_BYTES = 64 * 1024
-    private const val PREFETCH_PARK_BYTES = 1_536L * 1024L
-    private const val PREFETCH_PARK_MAX_MS = 10_000L
+    private const val ACTIVE_STREAM_BACKPRESSURE_BYTES = 2L * 1024L * 1024L
 
     // Chỉ xóa đường dẫn quảng cáo rõ ràng (/v9/<hex>/segment_, /ads/, ...), giữ nguyên các cảnh /convertv9/ của phim thật
     private val adUrlRegex = Regex(
@@ -236,14 +235,18 @@ object HlsStreamProxy {
             }
         }
 
-        /** Chỉ đánh dấu vượt trần cache; phần tải trước quá khổ sẽ tạm dừng ở 1.5MB trong appendChunk thay vì hủy bỏ. */
-        fun publishHeader(firstSlice: ByteArray, payloadLen: Long) {
+        /** Đánh dấu vượt trần cache; trả `false` để hủy sớm prefetch quá khổ (4K) khi chưa có reader nào đang chờ. */
+        fun publishHeader(firstSlice: ByteArray, payloadLen: Long): Boolean {
             synchronized(lock) {
                 totalPayloadLength = payloadLen
                 if (payloadLen > MAX_CACHE_SINGLE_SEGMENT_BYTES ||
                     firstSlice.size.toLong() > MAX_CACHE_SINGLE_SEGMENT_BYTES
                 ) {
                     cachingAborted = true
+                    if (isPrefetchOnly && activeReaders.get() == 0) {
+                        clearChunksLocked()
+                        return false
+                    }
                 }
                 if (firstSlice.isNotEmpty()) {
                     chunks.add(firstSlice)
@@ -253,12 +256,13 @@ object HlsStreamProxy {
                 headerOk = true
                 headerReady = true
                 lock.notifyAll()
+                return true
             }
         }
 
         /**
-         * Thêm chunk mới; nếu là prefetch quá trần cache (4K) và chưa có reader thì tạm dừng tại ~1.5MB
-         * để giữ độ trễ 0ms khi ExoPlayer chuyển sang segment tiếp theo mà vẫn giữ RAM thấp.
+         * Thêm chunk mới; hủy sớm nếu là prefetch vượt trần cache mà chưa có reader,
+         * và hãm tốc (backpressure ~2MB) khi đang truyền thẳng 4K cho 1 reader để tránh tràn RAM TV box yếu.
          */
         fun appendChunk(slice: ByteArray): Boolean {
             if (slice.isEmpty()) return true
@@ -268,29 +272,25 @@ object HlsStreamProxy {
                 updateInFlightLocked(bufferedBytes)
                 if (bufferedBytes > MAX_CACHE_SINGLE_SEGMENT_BYTES) {
                     cachingAborted = true
-                }
-                lock.notifyAll()
-                if (cachingAborted && isPrefetchOnly && activeReaders.get() == 0 &&
-                    bufferedBytes >= PREFETCH_PARK_BYTES && !cancelled.get()
-                ) {
-                    val deadline = System.currentTimeMillis() + PREFETCH_PARK_MAX_MS
-                    while (isPrefetchOnly && activeReaders.get() == 0 && !cancelled.get()) {
-                        val remain = deadline - System.currentTimeMillis()
-                        if (remain <= 0L) {
-                            clearChunksLocked()
-                            return false
-                        }
-                        try {
-                            lock.wait(minOf(remain, 250L))
-                        } catch (_: InterruptedException) {
-                            clearChunksLocked()
-                            return false
-                        }
-                    }
-                    if (cancelled.get()) {
+                    if (isPrefetchOnly && activeReaders.get() == 0) {
                         clearChunksLocked()
                         return false
                     }
+                }
+                lock.notifyAll()
+                while (cachingAborted && activeReaders.get() == 1 &&
+                    bufferedBytes >= ACTIVE_STREAM_BACKPRESSURE_BYTES && !cancelled.get()
+                ) {
+                    try {
+                        lock.wait(100L)
+                    } catch (_: InterruptedException) {
+                        clearChunksLocked()
+                        return false
+                    }
+                }
+                if (cancelled.get()) {
+                    clearChunksLocked()
+                    return false
                 }
             }
             return true
@@ -385,7 +385,7 @@ object HlsStreamProxy {
             try {
                 if (!awaitHeader()) return false
                 synchronized(lock) {
-                    if (releasedUpTo > 0) return false
+                    if (streamFailed || cancelled.get() || releasedUpTo > 0) return false
                 }
                 onHeaderReady?.invoke()
                 val payloadLen = totalPayloadLength
@@ -463,6 +463,7 @@ object HlsStreamProxy {
                                     releasedUpTo = nextIdx + 1
                                     bufferedBytes = (bufferedBytes - c.size.toLong()).coerceAtLeast(0L)
                                     updateInFlightLocked(bufferedBytes)
+                                    lock.notifyAll()
                                 }
                                 nextIdx++
                             } else if (completed && !streamFailed && !cancelled.get() && cr != null) {
@@ -527,6 +528,8 @@ object HlsStreamProxy {
                     } else if (completed) {
                         synchronized(lock) { clearChunksLocked() }
                     }
+                } else {
+                    synchronized(lock) { lock.notifyAll() }
                 }
             }
         }
@@ -1687,7 +1690,7 @@ object HlsStreamProxy {
                         if (hitPrimary) {
                             session.consecutivePrimaryFailures.set(0)
                             session.preferFallback.set(false)
-                        } else if (session.consecutivePrimaryFailures.incrementAndGet() >= FALLBACK_AFTER_FAILS) {
+                        } else if (firstIsPrimary && session.consecutivePrimaryFailures.incrementAndGet() >= FALLBACK_AFTER_FAILS) {
                             session.preferFallback.set(true)
                         }
                     }
@@ -2127,7 +2130,10 @@ object HlsStreamProxy {
                 } else {
                     ByteArray(0)
                 }
-                pending.publishHeader(firstSlice, payloadLen)
+                if (!pending.publishHeader(firstSlice, payloadLen)) {
+                    pending.finishFailure()
+                    return AttemptOutcome.FAILED_AFTER_HEADER
+                }
                 headerPublished = true
 
                 var receivedBodyBytes = firstSlice.size.toLong()

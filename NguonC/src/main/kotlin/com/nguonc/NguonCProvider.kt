@@ -10,7 +10,7 @@ import com.khophim.common.PageDeduplicator
 import com.khophim.common.StreamcDecryptor
 import com.khophim.common.TmdbCreditsHelper
 import com.khophim.common.applySkipSyncIds
-import com.khophim.common.is4kHint
+import com.khophim.common.resolutionFromHint
 import com.khophim.common.str
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
@@ -185,7 +185,8 @@ class NguonCProvider : MainAPI() {
     private suspend fun toSearchResponse(item: JSONObject): SearchResponse? {
         val slug = item.str("slug") ?: return null
         val title = item.str("name") ?: return null
-        val poster = fixUrlNull(item.str("poster_url") ?: item.str("thumb_url"))
+        // NguonC: thumb_url là poster dọc (300x450), poster_url là ảnh nền ngang (2048x1152)
+        val poster = fixUrlNull(item.str("thumb_url") ?: item.str("poster_url"))
         val total = EpisodeProgressHelper.parsePositiveInt(item.opt("total_episodes")) ?: 1
 
         // Nhãn DUB / SUB + số tập hiện ngoài poster
@@ -577,7 +578,7 @@ class NguonCProvider : MainAPI() {
         var found = false
         var prewarmed = false
         val sortedResults = resolvedOrExternal.sortedByDescending { (resolved, _) ->
-            if (resolved != null && is4kHint(resolved.label, resolved.streamUrl)) 1 else 0
+            if (resolved != null) resolutionFromHint(resolved.label, resolved.streamUrl) else -1
         }
         for ((resolved, ok) in sortedResults) {
             if (resolved != null) {
@@ -588,6 +589,7 @@ class NguonCProvider : MainAPI() {
                 } else {
                     HlsStreamProxy.wrapM3u8(resolved.streamUrl, resolved.headers, optimizedClient, prewarm = isFirst)
                 }
+                val qHint = resolutionFromHint(resolved.label, resolved.streamUrl)
                 callback(
                     newExtractorLink(
                         source = name,
@@ -596,7 +598,14 @@ class NguonCProvider : MainAPI() {
                         type = ExtractorLinkType.M3U8
                     ) {
                         this.referer = if (playUrl == resolved.streamUrl) resolved.referer else ""
-                        this.quality = if (is4kHint(resolved.label, resolved.streamUrl)) Qualities.P2160.value else Qualities.P1080.value
+                        this.quality = when (qHint) {
+                            2160 -> Qualities.P2160.value
+                            1080 -> Qualities.P1080.value
+                            720 -> Qualities.P720.value
+                            480 -> Qualities.P480.value
+                            360 -> Qualities.P360.value
+                            else -> Qualities.P1080.value
+                        }
                         this.headers = if (playUrl == resolved.streamUrl) resolved.headers else emptyMap()
                     }
                 )

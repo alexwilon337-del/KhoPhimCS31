@@ -11,6 +11,7 @@ import com.khophim.common.StreamcDecryptor
 import com.khophim.common.TmdbCreditsHelper
 import com.khophim.common.applySkipSyncIds
 import com.khophim.common.is4kHint
+import com.khophim.common.resolutionFromHint
 import com.khophim.common.str
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
@@ -609,18 +610,24 @@ class XiaoPhimProvider : MainAPI() {
         for (i in 0 until sources.length()) {
             sources.optJSONObject(i)?.let { sourceList.add(it) }
         }
-        // Ưu tiên 4K khả dụng (không khóa secure-play) lên đầu, kế đến streamvsmov HD, còn secure-play/media4k xuống cuối
+        // Ưu tiên 4K khả dụng lên đầu, kế đến 1080p / streamvsmov / 720p, còn secure-play/media4k xuống cuối
         sourceList.sortByDescending { src ->
             val lbl = src.str("name") ?: ""
             val u = (src.str("m3u8") ?: src.str("embed") ?: "").lowercase()
             val isSecure4k = u.contains("secure-play/media4k")
             val isPlayable4k = !isSecure4k && is4kServer(lbl, u)
+            val resScore = resolutionFromHint(lbl, u)
             when {
-                isPlayable4k && u.contains("streamvsmov") -> 210
-                isPlayable4k -> 200
-                u.contains("streamvsmov") -> 100
+                isPlayable4k && u.contains("streamvsmov") -> 260
+                isPlayable4k -> 250
                 isSecure4k -> 1
-                else -> 50
+                resScore >= 1080 && u.contains("streamvsmov") -> 210
+                resScore >= 1080 -> 200
+                resScore == 0 && u.contains("streamvsmov") -> 190
+                resScore == 0 -> 180
+                resScore >= 720 -> 120
+                resScore >= 480 -> 80
+                else -> 40
             }
         }
 
@@ -654,6 +661,7 @@ class XiaoPhimProvider : MainAPI() {
                 )
                 val useProxy = !isCasting && !m3u8.contains("secure-play/media4k", ignoreCase = true)
                 val playUrl = if (useProxy) HlsStreamProxy.wrapM3u8(m3u8, reqHeaders, optimizedClient, prewarm = !found) else m3u8
+                val qHint = resolutionFromHint(label, m3u8)
                 callback(
                     newExtractorLink(
                         source = name,
@@ -662,7 +670,14 @@ class XiaoPhimProvider : MainAPI() {
                         type = ExtractorLinkType.M3U8
                     ) {
                         this.referer = if (playUrl == m3u8) "$mainUrl/" else ""
-                        this.quality = if (is4kServer(label, m3u8)) Qualities.P2160.value else Qualities.P1080.value
+                        this.quality = when {
+                            is4kServer(label, m3u8) -> Qualities.P2160.value
+                            qHint == 1080 -> Qualities.P1080.value
+                            qHint == 720 -> Qualities.P720.value
+                            qHint == 480 -> Qualities.P480.value
+                            qHint == 360 -> Qualities.P360.value
+                            else -> Qualities.P1080.value
+                        }
                         this.headers = if (playUrl == m3u8) reqHeaders else emptyMap()
                     }
                 )

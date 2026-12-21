@@ -28,11 +28,29 @@ const val CHROME_UA =
         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
 private val resolution4kRegex = Regex("""(?:^|[^a-z0-9])(?:4k|2160p?|uhd)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+private val resolution1080Regex = Regex("""(?:^|[^a-z0-9])(?:1080p?|fhd|full\s*hd)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+private val resolution720Regex = Regex("""(?:^|[^a-z0-9])720p?(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+private val resolution480Regex = Regex("""(?:^|[^a-z0-9])(?:480p?|sd)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+private val resolution360Regex = Regex("""(?:^|[^a-z0-9])360p?(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
 
 /** Nhận diện nguồn 4K/2160p/UHD theo biên từ để không bắt nhầm mã hash ngẫu nhiên (vd: `tH4K74AQ`). */
 fun is4kHint(label: String?, url: String? = null): Boolean =
     (!label.isNullOrBlank() && resolution4kRegex.containsMatchIn(label)) ||
         (!url.isNullOrBlank() && resolution4kRegex.containsMatchIn(url))
+
+/** Suy đoán độ phân giải (2160/1080/720/480/360 hoặc 0 nếu chưa rõ) theo biên từ từ nhãn/URL. */
+fun resolutionFromHint(label: String?, url: String? = null): Int {
+    val l = label.orEmpty()
+    val u = url.orEmpty()
+    return when {
+        is4kHint(l, u) -> 2160
+        resolution1080Regex.containsMatchIn(l) || resolution1080Regex.containsMatchIn(u) -> 1080
+        resolution720Regex.containsMatchIn(l) || resolution720Regex.containsMatchIn(u) -> 720
+        resolution480Regex.containsMatchIn(l) || resolution480Regex.containsMatchIn(u) -> 480
+        resolution360Regex.containsMatchIn(l) || resolution360Regex.containsMatchIn(u) -> 360
+        else -> 0
+    }
+}
 
 /** Đọc chuỗi JSON an toàn, lọc bỏ rỗng và giá trị `"null"`. */
 fun JSONObject.str(key: String): String? {

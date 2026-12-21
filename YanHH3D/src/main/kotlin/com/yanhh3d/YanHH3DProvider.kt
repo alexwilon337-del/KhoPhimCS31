@@ -330,11 +330,11 @@ class YanHH3DProvider : MainAPI() {
         val is4k = is4kHint(label)
         val is1080 = lower.contains("1080")
         val is720 = lower.contains("720")
-        val qualBonus = when {
-            is4k -> 3
-            is1080 -> 2
-            is720 -> 1
-            else -> 0
+        val tierScore = when {
+            is4k -> 300
+            is1080 -> 200
+            is720 -> 100
+            else -> 50 // HD / nhãn chưa rõ độ phân giải
         }
         val isFb = srcUrl.contains("play-fb", true) || srcUrl.contains("fbcdn", true)
         val isTikTok = label.endsWith("-") || srcUrl.contains("tiktok", true)
@@ -347,8 +347,8 @@ class YanHH3DProvider : MainAPI() {
             isStreamc -> 25
             else -> 10 // Defifa / mirror dự phòng
         }
-        // Luôn xếp toàn bộ server 4K lên trên 1080p/HD/720p, trong cùng độ phân giải ưu tiên CDN nhanh hơn
-        return (if (is4k) 100 else 0) + cdnScore + qualBonus
+        // Xếp tuyệt đối theo độ phân giải (4K > 1080 > 720 > HD), rồi mới xếp CDN nhanh hơn trong cùng độ phân giải
+        return tierScore + cdnScore
     }
 
     private fun isTrailerServer(rawLabel: String, srcUrl: String): Boolean {
@@ -410,11 +410,8 @@ class YanHH3DProvider : MainAPI() {
                 else -> Qualities.P720.value
             }
         }
-        // Giữ nguyên P2160 cho 4K để player luôn ưu tiên 4K; chỉ hạ cấp Defifa thường khi đã có CDN nhanh hơn
-        val is4kQuality = rawQuality >= Qualities.P2160.value
-        val finalQuality = if (isDefifa && hasFastAlternative && !is4kQuality) minOf(rawQuality, Qualities.P480.value) else rawQuality
-
-        return Pair(serverLabel, finalQuality)
+        // Giữ nguyên độ phân giải thật (4K=2160, 1080=1080) để không bị rớt thẳng xuống HD 720p khi 4K lỗi
+        return Pair(serverLabel, rawQuality)
     }
 
     private fun extractStreamUrlFromHtml(srcUrl: String, html: String): String? {
