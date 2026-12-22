@@ -113,10 +113,10 @@ class KKAnimeProvider : MainAPI() {
 
     private suspend fun apiJson(path: String): JSONObject {
         return try {
-            JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 12L).text)
+            JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 8L).text)
         } catch (_: Exception) {
             ensureDomain(force = true)
-            JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 12L).text)
+            JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 8L).text)
         }
     }
 

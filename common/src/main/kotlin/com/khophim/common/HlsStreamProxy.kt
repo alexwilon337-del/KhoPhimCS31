@@ -705,11 +705,11 @@ object HlsStreamProxy {
             if (metaClient == null) {
                 metaClient = DohDns.buildOptimizedClient(
                     baseClient,
-                    connectTimeoutSec = 4L,
-                    readTimeoutSec = 10L,
+                    connectTimeoutSec = 3L,
+                    readTimeoutSec = 7L,
                     maxRequestsPerHost = 12
                 ).newBuilder()
-                    .callTimeout(14, TimeUnit.SECONDS)
+                    .callTimeout(9, TimeUnit.SECONDS)
                     .build()
             }
             if (streamClient == null) {
@@ -870,7 +870,7 @@ object HlsStreamProxy {
 
     private fun fetchPlaylistWithRetry(url: String, headers: Map<String, String>): FetchResult? {
         var fetched: FetchResult? = null
-        val backoffs = longArrayOf(200L, 500L)
+        val backoffs = longArrayOf(200L)
         for (attempt in 0..backoffs.size) {
             val res = fetchRawBytes(url, headers)
             fetched = res
@@ -1978,6 +1978,7 @@ object HlsStreamProxy {
             firstIsPrimary = true
         }
 
+        val startedAtMs = System.currentTimeMillis()
         val firstOutcome = attemptStreamUrl(session, idx, firstUrl, firstHeaders, pending, isUrgent)
         if (firstOutcome == AttemptOutcome.SUCCESS) {
             if (firstIsPrimary) session.consecutivePrimaryFailures.set(0)
@@ -2026,10 +2027,11 @@ object HlsStreamProxy {
             }
         }
 
-        // Thử lại tối đa 2 lần (200ms, 500ms) cho bất kỳ URL nào (chính hoặc mirror) bị lỗi tạm thời trước header
+        // Thử lại tối đa 2 lần (200ms, 500ms) cho lỗi nhanh trước header; bỏ retry nếu đã chờ quá 12s để tránh treo 60s
         val backoffs = longArrayOf(200L, 500L)
         for (delayMs in backoffs) {
             if (pending.cancelled.get() || (!firstTransient && !secondTransient)) break
+            if (System.currentTimeMillis() - startedAtMs >= 12_000L) break
             runCatching { Thread.sleep(delayMs) }
             if (pending.cancelled.get()) break
             if (firstTransient) {

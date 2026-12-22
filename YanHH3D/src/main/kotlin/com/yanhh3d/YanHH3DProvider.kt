@@ -51,9 +51,9 @@ class YanHH3DProvider : MainAPI() {
 
     private val probeClient: OkHttpClient by lazy {
         dohClient.newBuilder()
-            .connectTimeout(2, TimeUnit.SECONDS)
-            .readTimeout(2, TimeUnit.SECONDS)
-            .callTimeout(3, TimeUnit.SECONDS)
+            .connectTimeout(1500, TimeUnit.MILLISECONDS)
+            .readTimeout(1500, TimeUnit.MILLISECONDS)
+            .callTimeout(2000, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -188,7 +188,7 @@ class YanHH3DProvider : MainAPI() {
 
         val watchDocs = watchUrls.amap { watchUrl ->
             try {
-                if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers, timeout = 15L).document
+                if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers, timeout = 8L).document
             } catch (_: Exception) {
                 null
             }
@@ -620,12 +620,12 @@ class YanHH3DProvider : MainAPI() {
                 var resText = ""
                 for (attempt in 0 until 2) {
                     try {
-                        resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 7L).text
+                        resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 4L).text
                         if (resText.isNotBlank()) break
                     } catch (e: Exception) {
                         if (attempt == 1) throw e
                     }
-                    kotlinx.coroutines.delay(200L)
+                    kotlinx.coroutines.delay(150L)
                 }
                 if (resText.trimStart().startsWith("#EXTM3U")) {
                     srcUrl to "$mainUrl/"
@@ -675,11 +675,11 @@ class YanHH3DProvider : MainAPI() {
         }
         val allServers = cachedServers ?: run {
             val doc = try {
-                http.get(targetData, headers = headers, timeout = 15L).document
+                http.get(targetData, headers = headers, timeout = 8L).document
             } catch (e: Exception) {
                 ensureDomain(force = true)
                 resolvedDataUrl = normalizeDomainUrl(data)
-                http.get(resolvedDataUrl, headers = headers, timeout = 15L).document
+                http.get(resolvedDataUrl, headers = headers, timeout = 8L).document
             }
             parseServerPairs(doc).also { parsed ->
                 if (parsed.isNotEmpty()) {
@@ -922,7 +922,7 @@ class YanHH3DProvider : MainAPI() {
     /** Kiểm tra nhanh playlist TikTok CDN trên tối đa 3 phân đoạn phân bố (0, 1, 3) để phát hiện link chết, rỗng hoặc 120B PNG. */
     private suspend fun probeTikTokStream(streamUrl: String, referer: String): TikTokProbeResult {
         val resp = try {
-            http.get(streamUrl, referer = referer, headers = headers, timeout = 3L)
+            http.get(streamUrl, referer = referer, headers = headers, timeout = 2L)
         } catch (_: Exception) {
             return TikTokProbeResult(healthy = false, playlistText = null, workingSegments = 0, firstSegOk = false, timedOut = true)
         }

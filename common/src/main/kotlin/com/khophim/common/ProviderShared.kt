@@ -195,7 +195,7 @@ object StreamcDecryptor {
                         ),
                         referer = embedUrl,
                         requestBody = postBody,
-                        timeout = 8L
+                        timeout = 5L
                     ).text
                     if (res.isNotBlank()) break
                 } catch (_: Exception) {
@@ -233,7 +233,7 @@ object StreamcDecryptor {
             val resolver = WebViewResolver(
                 interceptUrl = Regex("""(?:\.m3u8|/eyJ)"""),
                 useOkhttp = false,
-                timeout = 6_000L
+                timeout = 4_000L
             )
             val intercepted = http.get(embedUrl, referer = "$mainUrl/", interceptor = resolver).url
             intercepted.takeIf { it != embedUrl && (it.contains("/eyJ") || it.contains(".m3u8")) }
@@ -308,7 +308,7 @@ object AnimeMappingHelper {
         }
 
         val resolved = try {
-            val text = http.get("https://api.ani.zip/mappings?themoviedb_id=$tmdbId", timeout = 4L).text
+            val text = http.get("https://api.ani.zip/mappings?themoviedb_id=$tmdbId", timeout = 3L).text
             val mappings = extractMappingsObject(text)
             ExternalIds(
                 malId = mappings?.optInt("mal_id", 0)?.takeIf { it > 0 },

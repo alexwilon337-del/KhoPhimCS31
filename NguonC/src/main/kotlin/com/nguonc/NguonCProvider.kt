@@ -80,11 +80,11 @@ class NguonCProvider : MainAPI() {
     // Gọi API, lỗi thì thử cập nhật domain từ domains.json rồi thử lại 1 lần
     private suspend fun apiGet(path: String): JSONObject? {
         return try {
-            JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 12L).text)
+            JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 8L).text)
         } catch (_: Exception) {
             ensureDomain(force = true)
             try {
-                JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 12L).text)
+                JSONObject(http.get("$mainUrl$path", headers = apiHeaders, timeout = 8L).text)
             } catch (_: Exception) {
                 null
             }

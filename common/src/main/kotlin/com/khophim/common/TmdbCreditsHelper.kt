@@ -40,7 +40,7 @@ object TmdbCreditsHelper {
 
         val parsed = try {
             val url = "https://api.themoviedb.org/3/$mediaType/$tmdbId/credits?api_key=$TMDB_API_KEY"
-            val text = http.get(url, timeout = 4L).text
+            val text = http.get(url, timeout = 3L).text
             parseCastArray(JSONObject(text).optJSONArray("cast"))
         } catch (_: Exception) {
             emptyList()

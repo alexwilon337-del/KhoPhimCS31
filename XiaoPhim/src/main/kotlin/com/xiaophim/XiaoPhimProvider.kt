@@ -51,9 +51,9 @@ class XiaoPhimProvider : MainAPI() {
 
     private val probeClient: OkHttpClient by lazy {
         optimizedClient.newBuilder()
-            .connectTimeout(2, TimeUnit.SECONDS)
-            .readTimeout(2, TimeUnit.SECONDS)
-            .callTimeout(3, TimeUnit.SECONDS)
+            .connectTimeout(1500, TimeUnit.MILLISECONDS)
+            .readTimeout(1500, TimeUnit.MILLISECONDS)
+            .callTimeout(2000, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -473,11 +473,11 @@ class XiaoPhimProvider : MainAPI() {
     override suspend fun load(url: String): LoadResponse? {
         var targetUrl = normalizeDomainUrl(url)
         val html = try {
-            http.get(targetUrl, headers = headers, timeout = 15L).text
+            http.get(targetUrl, headers = headers, timeout = 8L).text
         } catch (e: Exception) {
             ensureDomain(force = true)
             targetUrl = normalizeDomainUrl(url)
-            http.get(targetUrl, headers = headers, timeout = 15L).text
+            http.get(targetUrl, headers = headers, timeout = 8L).text
         }
         val doc by lazy { org.jsoup.Jsoup.parse(html) }
         val movie = extractMovieJsonFromText(html) ?: extractMovieJsonFromHtml(doc)
@@ -686,13 +686,19 @@ class XiaoPhimProvider : MainAPI() {
         }
         val deadVsmovHosts = HashSet<String>()
         if (hasAltSource) {
-            val checkedHosts = HashSet<String>()
+            val hostSamples = LinkedHashMap<String, String>()
             for (item in prepared) {
                 val u = item.m3u8
                 if (!u.contains("streamvsmov", ignoreCase = true)) continue
                 val host = u.toHttpUrlOrNull()?.host?.lowercase() ?: continue
-                if (checkedHosts.add(host) && !isStreamVsmovAlive(u)) {
-                    deadVsmovHosts.add(host)
+                if (!hostSamples.containsKey(host)) hostSamples[host] = u
+            }
+            if (hostSamples.isNotEmpty()) {
+                val probeResults = hostSamples.entries.toList().amap { (host, url) ->
+                    host to isStreamVsmovAlive(url)
+                }
+                for ((host, alive) in probeResults) {
+                    if (!alive) deadVsmovHosts.add(host)
                 }
             }
         }
