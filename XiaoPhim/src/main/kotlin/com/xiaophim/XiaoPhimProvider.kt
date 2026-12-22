@@ -16,13 +16,19 @@ import com.khophim.common.str
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 class XiaoPhimProvider : MainAPI() {
 
@@ -41,6 +47,41 @@ class XiaoPhimProvider : MainAPI() {
 
     private val optimizedClient: OkHttpClient by lazy {
         DohDns.buildOptimizedClient(app.baseClient)
+    }
+
+    private val probeClient: OkHttpClient by lazy {
+        optimizedClient.newBuilder()
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(2, TimeUnit.SECONDS)
+            .callTimeout(3, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val streamVsmovHealth = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+
+    private suspend fun isStreamVsmovAlive(m3u8Url: String): Boolean {
+        val host = m3u8Url.toHttpUrlOrNull()?.host?.lowercase() ?: return true
+        val now = System.currentTimeMillis()
+        streamVsmovHealth[host]?.let { (ts, alive) ->
+            if (now - ts < 5 * 60 * 1000L) return alive
+        }
+        val alive = withContext(Dispatchers.IO) {
+            try {
+                val req = Request.Builder()
+                    .url(m3u8Url)
+                    .header("User-Agent", CHROME_UA)
+                    .header("Referer", "$mainUrl/")
+                    .build()
+                probeClient.newCall(req).execute().use { resp ->
+                    resp.isSuccessful && (resp.body?.string()?.contains("#EXTM3U") == true)
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+        if (streamVsmovHealth.size >= 32) streamVsmovHealth.clear()
+        streamVsmovHealth[host] = now to alive
+        return alive
     }
 
     private val http: Requests by lazy {
@@ -606,38 +647,20 @@ class XiaoPhimProvider : MainAPI() {
 
         var found = false
         val emittedSubs = HashSet<String>()
-        val sourceList = ArrayList<JSONObject>(sources.length())
-        for (i in 0 until sources.length()) {
-            sources.optJSONObject(i)?.let { sourceList.add(it) }
-        }
-        // Ưu tiên 4K khả dụng lên đầu, kế đến 1080p / streamvsmov / 720p, còn secure-play/media4k xuống cuối
-        sourceList.sortByDescending { src ->
-            val lbl = src.str("name") ?: ""
-            val u = (src.str("m3u8") ?: src.str("embed") ?: "").lowercase()
-            val isSecure4k = u.contains("secure-play/media4k")
-            val isPlayable4k = !isSecure4k && is4kServer(lbl, u)
-            val resScore = resolutionFromHint(lbl, u)
-            when {
-                isPlayable4k && u.contains("streamvsmov") -> 260
-                isPlayable4k -> 250
-                isSecure4k -> 1
-                resScore >= 1080 && u.contains("streamvsmov") -> 210
-                resScore >= 1080 -> 200
-                resScore == 0 && u.contains("streamvsmov") -> 190
-                resScore == 0 -> 180
-                resScore >= 720 -> 120
-                resScore >= 480 -> 80
-                else -> 40
-            }
-        }
+        data class PreparedSource(
+            val label: String,
+            val m3u8: String,
+            val embed: String,
+            val sub: String
+        )
 
-        val embedOnly = ArrayList<String>()
-        for ((i, src) in sourceList.withIndex()) {
+        val prepared = ArrayList<PreparedSource>(sources.length())
+        for (i in 0 until sources.length()) {
+            val src = sources.optJSONObject(i) ?: continue
             val label = src.str("name") ?: "Server ${i + 1}"
             val rawM3u8 = src.str("m3u8") ?: ""
             val embed = src.str("embed") ?: ""
             val sub = src.str("sub") ?: ""
-
             val m3u8 = rawM3u8.ifBlank {
                 val fromQuery = Regex("""[?&]url=([^&]+)""").find(embed)?.groupValues?.getOrNull(1)
                     ?.let { raw -> runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrNull() }
@@ -649,6 +672,56 @@ class XiaoPhimProvider : MainAPI() {
                     else -> ""
                 }
             }
+            prepared.add(PreparedSource(label, m3u8, embed, sub))
+        }
+
+        // Chỉ probe streamvsmov khi có server khác dự phòng để tự đẩy host đang timeout/chết xuống dưới
+        val hasAltSource = prepared.any {
+            val u = it.m3u8.ifBlank { it.embed }.lowercase()
+            u.startsWith("http") && !u.contains("streamvsmov") && !u.contains("secure-play/media4k")
+        }
+        val deadVsmovHosts = HashSet<String>()
+        if (hasAltSource) {
+            val checkedHosts = HashSet<String>()
+            for (item in prepared) {
+                val u = item.m3u8
+                if (!u.contains("streamvsmov", ignoreCase = true)) continue
+                val host = u.toHttpUrlOrNull()?.host?.lowercase() ?: continue
+                if (checkedHosts.add(host) && !isStreamVsmovAlive(u)) {
+                    deadVsmovHosts.add(host)
+                }
+            }
+        }
+
+        // Ưu tiên 4K khả dụng lên đầu, kế đến 1080p / streamvsmov còn sống / 720p; đẩy host treo & secure-play xuống cuối
+        val sourceList = prepared.sortedByDescending { item ->
+            val u = item.m3u8.ifBlank { item.embed }.lowercase()
+            val isSecure4k = u.contains("secure-play/media4k")
+            val isVsmov = u.contains("streamvsmov")
+            val isDeadVsmov = isVsmov && (u.toHttpUrlOrNull()?.host?.lowercase() in deadVsmovHosts)
+            val isPlayable4k = !isSecure4k && !isDeadVsmov && is4kServer(item.label, u)
+            val resScore = resolutionFromHint(item.label, u)
+            when {
+                isPlayable4k && isVsmov -> 260
+                isPlayable4k -> 250
+                isSecure4k -> 1
+                isDeadVsmov -> 10
+                resScore >= 1080 && isVsmov -> 210
+                resScore >= 1080 -> 200
+                resScore == 0 && isVsmov -> 190
+                resScore == 0 -> 180
+                resScore >= 720 -> 120
+                resScore >= 480 -> 80
+                else -> 40
+            }
+        }
+
+        val embedOnly = ArrayList<String>()
+        for (item in sourceList) {
+            val label = item.label
+            val m3u8 = item.m3u8
+            val embed = item.embed
+            val sub = item.sub
 
             if (sub.startsWith("http") && emittedSubs.add(sub)) {
                 subtitleCallback(newSubtitleFile("Vietnamese", sub))
