@@ -73,7 +73,11 @@ class XiaoPhimProvider : MainAPI() {
                     .header("Referer", "$mainUrl/")
                     .build()
                 probeClient.newCall(req).execute().use { resp ->
-                    resp.isSuccessful && (resp.body?.string()?.contains("#EXTM3U") == true)
+                    if (!resp.isSuccessful) return@use false
+                    val stream = resp.body?.byteStream() ?: return@use false
+                    val buf = ByteArray(2048)
+                    val n = stream.read(buf)
+                    n > 0 && String(buf, 0, n, Charsets.UTF_8).contains("#EXTM3U")
                 }
             } catch (_: Exception) {
                 false

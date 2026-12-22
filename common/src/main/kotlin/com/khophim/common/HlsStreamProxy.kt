@@ -40,12 +40,14 @@ object HlsStreamProxy {
     private val MAX_TOTAL_CACHE_BYTES: Long = when {
         maxHeapMb <= 192L -> 12L * 1024L * 1024L
         maxHeapMb <= 384L -> 18L * 1024L * 1024L
-        else -> 24L * 1024L * 1024L
+        maxHeapMb < 512L -> 24L * 1024L * 1024L
+        else -> 44L * 1024L * 1024L
     }
     private val MAX_CACHE_SINGLE_SEGMENT_BYTES: Long = when {
         maxHeapMb <= 192L -> 4L * 1024L * 1024L
         maxHeapMb <= 384L -> 6L * 1024L * 1024L
-        else -> 8L * 1024L * 1024L
+        maxHeapMb < 512L -> 10L * 1024L * 1024L
+        else -> 24L * 1024L * 1024L
     }
     private const val DEFAULT_SMALL_LOOKAHEAD = 3
     private const val DEFAULT_MEDIUM_LOOKAHEAD = 2
@@ -55,7 +57,7 @@ object HlsStreamProxy {
     private const val HOST_PENALTY_MS = 60_000L
     private const val FALLBACK_AFTER_FAILS = 2
     private const val STREAM_READ_BUF_BYTES = 64 * 1024
-    private const val ACTIVE_STREAM_BACKPRESSURE_BYTES = 2L * 1024L * 1024L
+    private const val ACTIVE_STREAM_BACKPRESSURE_BYTES = 3L * 1024L * 1024L
 
     // Chỉ xóa đường dẫn quảng cáo rõ ràng (/v9/<hex>/segment_, /ads/, ...), giữ nguyên các cảnh /convertv9/ của phim thật
     private val adUrlRegex = Regex(
@@ -686,7 +688,8 @@ object HlsStreamProxy {
                     if (session.rewrittenPlaylist == null) {
                         loadAndRewritePlaylist(session, prefetchLimit = Int.MAX_VALUE)
                     } else if (session.segUrls.isNotEmpty()) {
-                        triggerPrefetch(session, -1, maxToSchedule = 2)
+                        val initLimit = if (session.avgSegBytes.get() <= 0L) 1 else 2
+                        triggerPrefetch(session, -1, maxToSchedule = initLimit)
                     }
                 }
             }
@@ -886,7 +889,8 @@ object HlsStreamProxy {
         session.rewrittenPlaylist?.let { cached ->
             if (session.isVod || session.isMaster) {
                 if (session.segUrls.isNotEmpty() && allowPrefetch && session.highestServedIdx < 0) {
-                    triggerPrefetch(session, -1, minOf(prefetchLimit, 2))
+                    val initLimit = if (session.avgSegBytes.get() <= 0L) 1 else minOf(prefetchLimit, 2)
+                    triggerPrefetch(session, -1, initLimit)
                 }
                 return cached
             }
@@ -913,7 +917,8 @@ object HlsStreamProxy {
             seedPlaylistLocked(session, finalResult.finalUrl, rawText, allowPrefetch)
         }
         if (session.segUrls.isNotEmpty() && allowPrefetch && session.highestServedIdx < 0) {
-            triggerPrefetch(session, -1, minOf(prefetchLimit, 2))
+            val initLimit = if (session.avgSegBytes.get() <= 0L) 1 else minOf(prefetchLimit, 2)
+            triggerPrefetch(session, -1, initLimit)
         }
         return outBytes
     }
