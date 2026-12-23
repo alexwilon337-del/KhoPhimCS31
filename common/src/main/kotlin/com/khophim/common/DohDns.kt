@@ -29,11 +29,14 @@ import java.util.concurrent.TimeUnit
  */
 object DohDns : Dns {
     private const val CACHE_TTL_MS = 20 * 60 * 1000L
+    private const val CACHE_MAX_ENTRIES = 512
     private const val IP_DEMOTE_MS = 3 * 60 * 1000L
-    private const val SYSTEM_DNS_FAST_WAIT_MS = 250L
-    private const val SYSTEM_DNS_RETRY_WAIT_MS = 1400L
+    private const val SYSTEM_DNS_FAST_WAIT_MS = 150L
+    private const val DOH_RACE_DEADLINE_MS = 1800L
+    private val ipv4LiteralRegex = Regex("""^\d{1,3}(?:\.\d{1,3}){3}$""")
     private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
     private val demotedIps = ConcurrentHashMap<String, Long>()
+    private val enrichingHosts: MutableSet<String> = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val dnsPool = Executors.newCachedThreadPool { r ->
         Thread(r, "doh-sys-dns").apply { isDaemon = true }
     }
@@ -51,13 +54,31 @@ object DohDns : Dns {
         OkHttpClient.Builder()
             .dns(Dns.SYSTEM)
             .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
-            .connectTimeout(2200, TimeUnit.MILLISECONDS)
-            .readTimeout(2500, TimeUnit.MILLISECONDS)
+            .connectTimeout(1500, TimeUnit.MILLISECONDS)
+            .readTimeout(1700, TimeUnit.MILLISECONDS)
             .build()
     }
 
     private fun ipKey(hostname: String, addr: InetAddress): String =
         "${hostname.lowercase()}|${addr.hostAddress}"
+
+    private fun putCache(hostKey: String, now: Long, addrs: List<InetAddress>) {
+        if (addrs.isEmpty()) return
+        if (cache.size >= CACHE_MAX_ENTRIES && !cache.containsKey(hostKey)) {
+            for ((k, entry) in cache.entries.toList()) {
+                if (now - entry.first >= CACHE_TTL_MS) cache.remove(k)
+            }
+            if (cache.size >= CACHE_MAX_ENTRIES) {
+                cache.entries.sortedBy { it.value.first }.take(64).forEach { cache.remove(it.key) }
+            }
+        }
+        cache[hostKey] = now to addrs
+    }
+
+    private fun isIpLiteral(hostname: String): Boolean {
+        if (ipv4LiteralRegex.matches(hostname)) return true
+        return hostname.contains(':')
+    }
 
     /** Đánh dấu tạm thời một IP bị lỗi kết nối/timeout để các request sau ưu tiên IP khác trước. */
     fun reportFailure(hostname: String, addr: InetAddress?) {
@@ -106,13 +127,16 @@ object DohDns : Dns {
             val ip = addr.hostAddress ?: continue
             if (seen.add(ip)) out.add(addr)
         }
+        // Only drop IPv6 when primary itself contains IPv4 so fresh IPv6 is not lost to stale cached IPv4
+        val primaryHasV4 = primary.any { it is Inet4Address }
         val v4 = out.filterIsInstance<Inet4Address>()
-        return if (v4.isNotEmpty()) v4 else out
+        return if (primaryHasV4 && v4.isNotEmpty()) v4 else out
     }
 
     override fun lookup(hostname: String): List<InetAddress> {
         if (hostname == "1.1.1.1" || hostname == "8.8.8.8" ||
-            hostname == "127.0.0.1" || hostname == "localhost"
+            hostname == "127.0.0.1" || hostname == "localhost" ||
+            hostname == "::1" || isIpLiteral(hostname)
         ) {
             return Dns.SYSTEM.lookup(hostname)
         }
@@ -136,43 +160,44 @@ object DohDns : Dns {
 
         val fastIpv4 = fastSys.filterIsInstance<Inet4Address>()
         if (fastIpv4.isNotEmpty()) {
+            putCache(hostKey, now, fastIpv4)
             // Nếu DNS hệ thống chỉ trả về 1 IP, làm giàu thêm danh sách IP từ DoH ở nền để sẵn sàng dự phòng khi IP đầu chậm
-            if (fastIpv4.size == 1 && !allCachedDemoted) {
-                dnsPool.execute {
-                    val extra = resolveViaDoh(hostname)
-                    if (extra.isNotEmpty()) {
-                        val merged = mergeIpv4First(fastIpv4, extra)
-                        cache[hostKey] = System.currentTimeMillis() to merged
+            if (fastIpv4.size == 1 && !allCachedDemoted && enrichingHosts.add(hostKey)) {
+                runCatching {
+                    dnsPool.execute {
+                        try {
+                            val extra = resolveViaDoh(hostname)
+                            if (extra.isNotEmpty()) {
+                                val merged = mergeIpv4First(fastIpv4, extra)
+                                putCache(hostKey, System.currentTimeMillis(), merged)
+                            }
+                        } finally {
+                            enrichingHosts.remove(hostKey)
+                        }
                     }
+                }.onFailure {
+                    enrichingHosts.remove(hostKey)
                 }
             }
-            cache[hostKey] = now to fastIpv4
             return prioritizeHealthy(hostKey, fastIpv4, now)
         }
 
-        val dohAddrs = resolveViaDoh(hostname)
-        if (dohAddrs.isNotEmpty()) {
+        // System DNS chậm hoặc toàn bộ IP cache bị demote: đua song song system DNS (nếu chưa xong) với DoH 1.1.1.1 & 8.8.8.8
+        val raced = raceSystemAndDoh(hostname, sysFut)
+        if (raced.isNotEmpty()) {
             val baseList = cachedEntry?.second.orEmpty()
-            val merged = mergeIpv4First(dohAddrs, baseList)
-            cache[hostKey] = now to merged
+            val merged = mergeIpv4First(raced, baseList)
+            putCache(hostKey, now, merged)
             return prioritizeHealthy(hostKey, merged, now)
         }
 
-        // Nếu DoH lỗi/bị chặn, đợi nốt system DNS rồi mới fallback sang DNS mặc định của app
-        val lateSys = if (sysFut != null && !sysFut.isDone) {
-            awaitLookup(sysFut, SYSTEM_DNS_RETRY_WAIT_MS)
-                .filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
-        } else {
-            fastSys
-        }
-        val lateIpv4 = lateSys.filterIsInstance<Inet4Address>()
-        if (lateIpv4.isNotEmpty()) {
-            cache[hostKey] = now to lateIpv4
-            return prioritizeHealthy(hostKey, lateIpv4, now)
+        val lateSys = fastSys.ifEmpty {
+            awaitLookup(sysFut, 50L).filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
         }
         if (lateSys.isNotEmpty()) {
-            cache[hostKey] = now to lateSys
-            return prioritizeHealthy(hostKey, lateSys, now)
+            val preferred = lateSys.filterIsInstance<Inet4Address>().ifEmpty { lateSys }
+            putCache(hostKey, now, preferred)
+            return prioritizeHealthy(hostKey, preferred, now)
         }
 
         val appFallback = runCatching { upstreamFallbackDns?.lookup(hostname) }.getOrNull()
@@ -180,7 +205,7 @@ object DohDns : Dns {
             .orEmpty()
         if (appFallback.isNotEmpty()) {
             val preferred = appFallback.filterIsInstance<Inet4Address>().ifEmpty { appFallback }
-            cache[hostKey] = now to preferred
+            putCache(hostKey, now, preferred)
             return prioritizeHealthy(hostKey, preferred, now)
         }
 
@@ -234,7 +259,9 @@ object DohDns : Dns {
                     if (ans.optInt("type") == 1) {
                         val ip = ans.optString("data").trim()
                         if (ip.isNotEmpty()) {
-                            runCatching { InetAddress.getByName(ip) }.getOrNull()?.let { addrs.add(it) }
+                            runCatching { InetAddress.getByName(ip) }.getOrNull()
+                                ?.takeIf { it is Inet4Address && !it.isLoopbackAddress && !it.isAnyLocalAddress }
+                                ?.let { addrs.add(it) }
                         }
                     }
                 }
@@ -242,6 +269,48 @@ object DohDns : Dns {
             }
         } catch (_: Exception) {
             emptyList()
+        }
+    }
+
+    private fun raceSystemAndDoh(
+        hostname: String,
+        sysFut: java.util.concurrent.Future<List<InetAddress>>?
+    ): List<InetAddress> {
+        val encoded = URLEncoder.encode(hostname, "UTF-8")
+        val endpoints = listOf(
+            "https://1.1.1.1/dns-query?name=$encoded&type=A",
+            "https://8.8.8.8/resolve?name=$encoded&type=A"
+        )
+        val futs = ArrayList<java.util.concurrent.Future<List<InetAddress>>>(endpoints.size + 1)
+        return try {
+            val ecs = ExecutorCompletionService<List<InetAddress>>(dnsPool)
+            if (sysFut != null && !sysFut.isDone) {
+                futs.add(ecs.submit(java.util.concurrent.Callable {
+                    awaitLookup(sysFut, DOH_RACE_DEADLINE_MS)
+                        .filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
+                }))
+            }
+            for (url in endpoints) {
+                futs.add(ecs.submit(java.util.concurrent.Callable { fetchDohEndpoint(url) }))
+            }
+            val deadline = System.currentTimeMillis() + DOH_RACE_DEADLINE_MS
+            var fallbackV6: List<InetAddress> = emptyList()
+            for (i in futs.indices) {
+                val remain = deadline - System.currentTimeMillis()
+                if (remain <= 0L) break
+                val fut = ecs.poll(remain, TimeUnit.MILLISECONDS) ?: break
+                val addrs = runCatching { fut.get() }.getOrNull().orEmpty()
+                val v4 = addrs.filterIsInstance<Inet4Address>()
+                if (v4.isNotEmpty()) return v4
+                if (fallbackV6.isEmpty() && addrs.isNotEmpty()) fallbackV6 = addrs
+            }
+            fallbackV6
+        } catch (_: Exception) {
+            emptyList()
+        } finally {
+            for (f in futs) {
+                if (!f.isDone) f.cancel(true)
+            }
         }
     }
 
@@ -257,9 +326,10 @@ object DohDns : Dns {
             for (url in endpoints) {
                 futs.add(ecs.submit(java.util.concurrent.Callable { fetchDohEndpoint(url) }))
             }
-            val deadline = System.currentTimeMillis() + 2800L
+            val deadline = System.currentTimeMillis() + DOH_RACE_DEADLINE_MS
             for (i in endpoints.indices) {
-                val remain = (deadline - System.currentTimeMillis()).coerceAtLeast(100L)
+                val remain = deadline - System.currentTimeMillis()
+                if (remain <= 0L) break
                 val fut = ecs.poll(remain, TimeUnit.MILLISECONDS) ?: break
                 val addrs = runCatching { fut.get() }.getOrNull().orEmpty()
                 if (addrs.isNotEmpty()) {
@@ -284,9 +354,17 @@ object DohDns : Dns {
             @Volatile
             private var activeAddr: InetAddress? = null
 
+            @Volatile
+            private var redirected: Boolean = false
+
             override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
-                activeHost = call.request().url.host
-                activeAddr = inetSocketAddress.address
+                if (!redirected) {
+                    activeHost = call.request().url.host
+                    activeAddr = inetSocketAddress.address
+                } else {
+                    activeHost = ""
+                    activeAddr = null
+                }
             }
 
             override fun connectEnd(
@@ -295,7 +373,9 @@ object DohDns : Dns {
                 proxy: Proxy,
                 protocol: Protocol?
             ) {
-                reportSuccess(call.request().url.host, inetSocketAddress.address)
+                if (!redirected) {
+                    reportSuccess(call.request().url.host, inetSocketAddress.address)
+                }
             }
 
             override fun connectFailed(
@@ -305,7 +385,7 @@ object DohDns : Dns {
                 protocol: Protocol?,
                 ioe: IOException
             ) {
-                if (!call.isCanceled()) {
+                if (!call.isCanceled() && !redirected) {
                     reportFailure(call.request().url.host, inetSocketAddress.address)
                 }
             }
@@ -313,13 +393,17 @@ object DohDns : Dns {
             override fun connectionAcquired(call: Call, connection: Connection) {
                 activeHost = connection.route().address.url.host
                 activeAddr = connection.route().socketAddress.address
+                redirected = false
             }
 
             override fun responseHeadersEnd(call: Call, response: Response) {
-                // Xóa tham chiếu host/IP cũ khi server trả 3xx redirect để không đánh dấu lỗi nhầm nếu hop sau lỗi DNS
+                // Xóa tham chiếu host/IP cũ khi server trả 3xx redirect để không đánh dấu lỗi nhầm nếu hop sau lỗi DNS/connect
                 if (response.code in 300..399) {
                     activeHost = ""
                     activeAddr = null
+                    redirected = true
+                } else if (response.code in 200..299 && activeHost.isNotEmpty() && activeAddr != null) {
+                    reportSuccess(activeHost, activeAddr)
                 }
             }
 

@@ -7,7 +7,8 @@ import com.khophim.common.EpisodeProgressHelper
 import com.khophim.common.HlsStreamProxy
 import com.khophim.common.PageDeduplicator
 import com.khophim.common.StreamcDecryptor
-import com.khophim.common.is4kHint
+import com.khophim.common.resolutionFromHint
+import com.khophim.common.str
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
@@ -54,6 +55,14 @@ class YanHH3DProvider : MainAPI() {
             .connectTimeout(1500, TimeUnit.MILLISECONDS)
             .readTimeout(1500, TimeUnit.MILLISECONDS)
             .callTimeout(2000, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    private val resolveClient: OkHttpClient by lazy {
+        dohClient.newBuilder()
+            .connectTimeout(2500, TimeUnit.MILLISECONDS)
+            .readTimeout(3500, TimeUnit.MILLISECONDS)
+            .callTimeout(4500, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -306,40 +315,120 @@ class YanHH3DProvider : MainAPI() {
     private fun decodeBase64(b64: String): String =
         String(StreamcDecryptor.decodeBase64Bytes(b64), Charsets.UTF_8)
 
+    private val nonStreamExtRegex = Regex(
+        """\.(?:jpe?g|png|webp|gif|svg|ico|css|js|woff2?|ttf|eot|json|xml|txt)(?:[?#].*)?$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val tierNoiseSuffixRegex = Regex(
+        """\s*(?:vip|sv\s*\d+|server\s*\d+|backup|dự\s*phòng|du\s*phong)\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+
     private fun cleanStreamUrl(raw: String): String {
         return raw.trim()
             .replace("\\/", "/")
             .replace("\\u0026", "&")
+            .replace("\\u003d", "=")
+            .replace("\\u003f", "?")
+            .replace("\\u002f", "/")
+            .replace("\\u0025", "%")
             .replace("&amp;", "&")
     }
 
-    private fun qualityFromLabel(label: String): Int {
+    private fun normalizeExtractedUrl(baseUrl: String, raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = cleanStreamUrl(raw)
+        if (cleaned.isBlank() ||
+            cleaned == "#" ||
+            cleaned.startsWith("javascript:", ignoreCase = true) ||
+            cleaned.startsWith("mailto:", ignoreCase = true) ||
+            cleaned.startsWith("data:", ignoreCase = true) ||
+            cleaned.startsWith("blob:", ignoreCase = true) ||
+            cleaned.startsWith("about:", ignoreCase = true)
+        ) {
+            return null
+        }
+        val candidate = when {
+            cleaned.startsWith("//") -> "https:$cleaned"
+            cleaned.startsWith("http://", ignoreCase = true) ||
+                cleaned.startsWith("https://", ignoreCase = true) -> cleaned
+            else -> baseUrl.toHttpUrlOrNull()?.resolve(cleaned)?.toString() ?: return null
+        }
+        val parsed = candidate.toHttpUrlOrNull() ?: return null
+        if (parsed.scheme != "http" && parsed.scheme != "https") return null
+        if (nonStreamExtRegex.containsMatchIn(candidate)) return null
+        return candidate
+    }
+
+    private fun originOf(url: String): String? {
+        val parsed = url.toHttpUrlOrNull() ?: return null
+        val isDefaultPort = (parsed.scheme == "http" && parsed.port == 80) ||
+            (parsed.scheme == "https" && parsed.port == 443)
+        return if (isDefaultPort) {
+            "${parsed.scheme}://${parsed.host}"
+        } else {
+            "${parsed.scheme}://${parsed.host}:${parsed.port}"
+        }
+    }
+
+    private fun detectStreamType(url: String): ExtractorLinkType {
+        val path = url.substringBefore('?').substringBefore('#').lowercase()
         return when {
-            is4kHint(label) -> Qualities.P2160.value
-            label.contains("1080") -> Qualities.P1080.value
-            label.contains("720") -> Qualities.P720.value
-            label.contains("480") -> Qualities.P480.value
-            label.contains("360") -> Qualities.P360.value
-            label.contains("hd", true) -> Qualities.P720.value
-            else -> Qualities.Unknown.value
+            path.endsWith(".m3u8") || url.contains(".m3u8", ignoreCase = true) -> ExtractorLinkType.M3U8
+            path.endsWith(".mpd") || url.contains(".mpd", ignoreCase = true) -> ExtractorLinkType.DASH
+            path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".webm") ||
+                path.endsWith(".mov") || path.endsWith(".flv") ||
+                url.contains(".mp4", ignoreCase = true) -> ExtractorLinkType.VIDEO
+            else -> ExtractorLinkType.M3U8
+        }
+    }
+
+    private fun buildStreamHeaders(streamUrl: String, referer: String): Pair<String, Map<String, String>> {
+        val isFb = streamUrl.contains("fbcdn.net", ignoreCase = true)
+        val isTikTok = streamUrl.contains("tiktok", ignoreCase = true)
+        val effectiveReferer = if (isFb) "" else referer.trim()
+        val reqHeaders = mutableMapOf("User-Agent" to CHROME_UA)
+        if (effectiveReferer.isNotBlank()) {
+            reqHeaders["Referer"] = effectiveReferer
+            val needsOrigin = !isFb && !isTikTok && (
+                effectiveReferer.contains("streamc", ignoreCase = true) ||
+                    effectiveReferer.contains("streamrpt", ignoreCase = true) ||
+                    streamUrl.contains("streamrpt", ignoreCase = true)
+                )
+            if (needsOrigin) {
+                originOf(effectiveReferer)?.let { reqHeaders["Origin"] = it }
+            }
+        }
+        return effectiveReferer to reqHeaders
+    }
+
+    private fun qualityFromLabel(label: String): Int {
+        return when (resolutionFromHint(label)) {
+            2160 -> Qualities.P2160.value
+            1440 -> 1440
+            1080 -> Qualities.P1080.value
+            720 -> Qualities.P720.value
+            480 -> Qualities.P480.value
+            360 -> Qualities.P360.value
+            else -> if (label.contains("hd", true)) Qualities.P720.value else Qualities.Unknown.value
         }
     }
 
     private fun getServerPriority(label: String, srcUrl: String): Int {
-        val lower = label.lowercase()
-        val is4k = is4kHint(label)
-        val is1080 = lower.contains("1080")
-        val is720 = lower.contains("720")
-        val tierScore = when {
-            is4k -> 300
-            is1080 -> 200
-            is720 -> 100
-            else -> 50 // HD / nhãn chưa rõ độ phân giải
+        val trimmed = label.trim()
+        val tierScore = when (resolutionFromHint(trimmed, srcUrl)) {
+            2160 -> 600
+            1440 -> 500
+            1080 -> 400
+            720 -> 300
+            480 -> 100
+            360 -> 0
+            else -> if (trimmed.contains("hd", ignoreCase = true)) 240 else 200
         }
         val isFb = srcUrl.contains("play-fb", true) || srcUrl.contains("fbcdn", true)
-        val isTikTok = label.endsWith("-") || srcUrl.contains("tiktok", true)
-        val isDrive = label.endsWith("+") || srcUrl.contains("/embed/", true)
         val isStreamc = srcUrl.contains("streamc", true)
+        val isTikTok = !isFb && !isStreamc && (trimmed.endsWith("-") || srcUrl.contains("tiktok", true))
+        val isDrive = !isFb && !isStreamc && !isTikTok && (trimmed.endsWith("+") || srcUrl.contains("/embed/", true))
         val cdnScore = when {
             isFb -> 50
             isTikTok -> 45
@@ -347,7 +436,7 @@ class YanHH3DProvider : MainAPI() {
             isStreamc -> 25
             else -> 10 // Defifa / mirror dự phòng
         }
-        // Xếp tuyệt đối theo độ phân giải (4K > 1080 > 720 > HD), rồi mới xếp CDN nhanh hơn trong cùng độ phân giải
+        // Khoảng cách 100 giữa các mức chất lượng đảm bảo CDN score (10..50) không bao giờ đảo thứ tự 4K > 2K > 1080/FHD > 720 > HD > 480 > 360
         return tierScore + cdnScore
     }
 
@@ -357,44 +446,75 @@ class YanHH3DProvider : MainAPI() {
             srcUrl.contains("facebook.com/reel", ignoreCase = true)
     }
 
-    private fun hasOnlyTrailerServers(servers: List<Pair<String, String>>): Boolean {
-        return servers.isNotEmpty() && servers.all { (label, src) -> isTrailerServer(label, src) }
+    private fun baseTierKey(rawLabel: String): String {
+        return rawLabel.trim().removeSuffix("-").removeSuffix("+").trim().lowercase()
     }
 
-    private fun baseTierKey(rawLabel: String): String {
-        return rawLabel.removeSuffix("-").removeSuffix("+").trim().lowercase()
+    private fun normalizedTierKey(rawLabel: String, url: String = ""): String {
+        val res = resolutionFromHint(rawLabel, url)
+        if (res > 0) return "res:$res"
+        var key = baseTierKey(rawLabel)
+        var prev: String
+        do {
+            prev = key
+            key = key.replace(tierNoiseSuffixRegex, "").trim()
+        } while (key != prev && key.isNotEmpty())
+        return if (key.isNotBlank()) "lbl:$key" else ""
+    }
+
+    private data class ServerFlags(
+        val isFb: Boolean,
+        val isTikTok: Boolean,
+        val isDrive: Boolean,
+        val isStreamc: Boolean,
+        val isDefifa: Boolean
+    )
+
+    private fun classifyFlags(rawLabel: String, srcUrl: String, streamUrl: String): ServerFlags {
+        val trimmed = rawLabel.trim()
+        val isFb = streamUrl.contains("fbcdn.net", ignoreCase = true) ||
+            srcUrl.contains("play-fb", ignoreCase = true) ||
+            srcUrl.contains("fbcdn.net", ignoreCase = true)
+        val isStreamc = !isFb && srcUrl.contains("streamc", ignoreCase = true)
+        val isTikTok = !isFb && !isStreamc && (
+            trimmed.endsWith("-") ||
+                streamUrl.contains("tiktok", ignoreCase = true) ||
+                srcUrl.contains("tiktok", ignoreCase = true)
+            )
+        val isDrive = !isFb && !isStreamc && !isTikTok && (
+            trimmed.endsWith("+") ||
+                srcUrl.contains("/embed/", ignoreCase = true) ||
+                streamUrl.contains("storage=drive", ignoreCase = true)
+            )
+        val isDefifa = !isFb && !isStreamc && !isTikTok && !isDrive && (
+            srcUrl.contains("streamrpt", ignoreCase = true) ||
+                streamUrl.contains("streamrpt", ignoreCase = true)
+            )
+        return ServerFlags(isFb, isTikTok, isDrive, isStreamc, isDefifa)
+    }
+
+    private fun hasOnlyTrailerServers(servers: List<Pair<String, String>>): Boolean {
+        return servers.isNotEmpty() && servers.all { (label, src) -> isTrailerServer(label, src) }
     }
 
     private fun classifyServer(
         rawLabel: String,
         srcUrl: String,
         streamUrl: String,
-        hasFastAlternative: Boolean = true,
         hasHybridMirror: Boolean = false
     ): Pair<String, Int> {
-        val cleanName = rawLabel.removeSuffix("-").removeSuffix("+").trim()
-        val isFb = streamUrl.contains("fbcdn.net", ignoreCase = true) ||
-            srcUrl.contains("play-fb", ignoreCase = true)
-        val isTikTok = rawLabel.endsWith("-") ||
-            streamUrl.contains("tiktokcdn.com", ignoreCase = true)
-        val isDrive = !isFb && !isTikTok && (
-            rawLabel.endsWith("+") ||
-                srcUrl.contains("/embed/", ignoreCase = true) ||
-                streamUrl.contains("storage=drive", ignoreCase = true)
-            )
-        val isStreamc = srcUrl.contains("streamc", ignoreCase = true)
-        val isDefifa = !isFb && !isTikTok && !isDrive && !isStreamc &&
-            srcUrl.contains("streamrpt", ignoreCase = true)
+        val cleanName = rawLabel.trim().removeSuffix("-").removeSuffix("+").trim()
+        val flags = classifyFlags(rawLabel, srcUrl, streamUrl)
 
         val serverLabel = when {
-            isFb -> {
+            flags.isFb -> {
                 val tag = if (cleanName.isNotBlank()) cleanName else "HD"
                 "$tag [FB CDN - Siêu Mượt]"
             }
-            isTikTok -> if (hasHybridMirror) "$cleanName [TikTok + Dự phòng]" else "$cleanName [TikTok CDN - Nhanh]"
-            isDrive -> "$cleanName [Google Drive - Nhanh]"
-            isStreamc -> "$cleanName [StreamC]"
-            isDefifa -> "$cleanName [Defifa - Dự phòng]"
+            flags.isTikTok -> if (hasHybridMirror) "$cleanName [TikTok + Dự phòng]" else "$cleanName [TikTok CDN - Nhanh]"
+            flags.isDrive -> "$cleanName [Google Drive - Nhanh]"
+            flags.isStreamc -> "$cleanName [StreamC]"
+            flags.isDefifa -> "$cleanName [Defifa - Dự phòng]"
             else -> cleanName.ifBlank { "Server" }
         }
 
@@ -402,72 +522,80 @@ class YanHH3DProvider : MainAPI() {
         val rawQuality = if (baseQuality != Qualities.Unknown.value) {
             baseQuality
         } else {
-            when {
-                is4kHint(rawLabel, streamUrl) -> Qualities.P2160.value
-                rawLabel.contains("1080", true) || streamUrl.contains("1080", true) -> Qualities.P1080.value
-                rawLabel.contains("720", true) || streamUrl.contains("720", true) -> Qualities.P720.value
-                isFb || isTikTok -> Qualities.P1080.value
-                else -> Qualities.P720.value
+            when (resolutionFromHint(rawLabel, streamUrl)) {
+                2160 -> Qualities.P2160.value
+                1440 -> 1440
+                1080 -> Qualities.P1080.value
+                720 -> Qualities.P720.value
+                480 -> Qualities.P480.value
+                360 -> Qualities.P360.value
+                else -> if (flags.isFb || flags.isTikTok) Qualities.P1080.value else Qualities.P720.value
             }
         }
-        // Giữ nguyên độ phân giải thật (4K=2160, 1080=1080) để không bị rớt thẳng xuống HD 720p khi 4K lỗi
+        // Giữ nguyên độ phân giải thật (4K=2160, 2K=1440, FHD/1080=1080) để không bị rớt thẳng xuống HD 720p
         return Pair(serverLabel, rawQuality)
     }
 
     private fun extractStreamUrlFromHtml(srcUrl: String, html: String): String? {
-        Regex("""data-(?:stream-url|stream|url)=["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
-            ?.let { raw ->
-                val url = cleanStreamUrl(raw)
-                if (url.startsWith("http")) return url
+        if (html.isBlank()) return null
+
+        Regex("""data-(?:stream-url|stream|url)=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)?.let { raw ->
+                normalizeExtractedUrl(srcUrl, raw)?.let { return it }
             }
 
-        Regex("""data-obf=["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
-            ?.let { b64 ->
+        Regex("""data-obf=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)?.let { b64 ->
                 try {
                     val json = JSONObject(decodeBase64(b64))
-                    val raw = json.optString("pU").ifBlank { json.optString("sU") }
-                    val url = cleanStreamUrl(raw)
-                    if (url.startsWith("http")) return url
+                    normalizeExtractedUrl(srcUrl, json.str("pU"))?.let { return it }
+                    normalizeExtractedUrl(srcUrl, json.str("sU"))?.let { return it }
                 } catch (_: Exception) {
                 }
             }
 
-        Regex("""\b(?:var|let|const)?\s*cccc\s*=\s*["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
-            ?.let { raw ->
-                val url = cleanStreamUrl(raw)
-                if (url.startsWith("http")) return url
+        Regex("""\b(?:var|let|const)?\s*cccc\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)?.let { raw ->
+                normalizeExtractedUrl(srcUrl, raw)?.let { return it }
             }
 
-        Regex("""\bm3u8Url\s*=\s*[`"']([^`"']+)[`"']""").find(html)?.groupValues?.getOrNull(1)
-            ?.let { template ->
-                val storage = Regex("""[?&]storage=([^&]+)""").find(srcUrl)?.groupValues?.getOrNull(1)
+        Regex("""\bm3u8Url\s*=\s*[`"']([^`"']+)[`"']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)?.let { template ->
+                val storage = Regex("""[?&]storage=([^&#]+)""").find(srcUrl)?.groupValues?.getOrNull(1)
                     ?: Regex("""urlParams\.get\(['"]storage['"]\)\s*\|\|\s*['"]([^'"]+)['"]""")
                         .find(html)?.groupValues?.getOrNull(1)
                     ?: "drive"
-                val url = cleanStreamUrl(template.replace("\$" + "{storage}", storage))
-                if (url.startsWith("http")) return url
+                normalizeExtractedUrl(srcUrl, template.replace("\$" + "{storage}", storage))?.let { return it }
             }
 
-        Regex("""\b(?:window\.)?streamURL\s*=\s*["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
-            ?.let { raw ->
-                val url = cleanStreamUrl(raw)
-                if (url.startsWith("http")) return url
-            }
-
-        Regex("""sources\s*:\s*\[\s*\{\s*["']?file["']?\s*:\s*["'](https?://[^"']+)["']""")
+        Regex("""\b(?:window\.)?streamURL\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
             .find(html)?.groupValues?.getOrNull(1)?.let { raw ->
-                return cleanStreamUrl(raw)
+                normalizeExtractedUrl(srcUrl, raw)?.let { return it }
             }
 
-        Regex("""["']?(?:file|src|url)["']?\s*:\s*["'](https?://[^"']+\.(?:m3u8|mp4)[^"']*)["']""")
+        Regex("""<(?:source|video)[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
             .find(html)?.groupValues?.getOrNull(1)?.let { raw ->
-                return cleanStreamUrl(raw)
+                normalizeExtractedUrl(srcUrl, raw)?.let { return it }
             }
 
-        Regex("""["'](https?://[^"'\s]+\.(?:m3u8|mp4)(?:\?[^"'\s]*)?)["']""")
+        Regex("""sources\s*:\s*\[\s*\{[^}]*["']?(?:file|src)["']?\s*:\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
             .find(html)?.groupValues?.getOrNull(1)?.let { raw ->
-                return cleanStreamUrl(raw)
+                normalizeExtractedUrl(srcUrl, raw)?.let { return it }
             }
+
+        Regex(
+            """["']?(?:file|src|url)["']?\s*:\s*["']([^"']+\.(?:m3u8|mpd|mp4|mkv|webm)[^"']*)["']""",
+            RegexOption.IGNORE_CASE
+        ).find(html)?.groupValues?.getOrNull(1)?.let { raw ->
+            normalizeExtractedUrl(srcUrl, raw)?.let { return it }
+        }
+
+        Regex(
+            """["']((?:https?:)?\\?/\\?/[a-z0-9.-]+(?::\d+)?\\?/[^"'\s]+\.(?:m3u8|mpd|mp4)(?:\?[^"'\s]*)?)["']""",
+            RegexOption.IGNORE_CASE
+        ).find(html)?.groupValues?.getOrNull(1)?.let { raw ->
+            normalizeExtractedUrl(srcUrl, raw)?.let { return it }
+        }
 
         return null
     }
@@ -485,31 +613,26 @@ class YanHH3DProvider : MainAPI() {
         fallbackReferer: String = "",
         prefetchedFallbackPlaylist: String? = null
     ) {
-        val isMp4 = streamUrl.contains(".mp4", ignoreCase = true) &&
-            !streamUrl.contains(".m3u8", ignoreCase = true)
-        val type = if (isMp4) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
-        val isFb = streamUrl.contains("fbcdn.net", ignoreCase = true)
-        val effectiveReferer = if (isFb) "" else referer
-        val reqHeaders = mutableMapOf("User-Agent" to CHROME_UA)
-        if (effectiveReferer.isNotBlank()) {
-            reqHeaders["Referer"] = effectiveReferer
-        }
-        val fbHeaders = if (!fallbackUrl.isNullOrBlank()) {
-            mutableMapOf("User-Agent" to CHROME_UA).apply {
-                if (fallbackReferer.isNotBlank()) put("Referer", fallbackReferer)
-            }
-        } else null
+        val type = detectStreamType(streamUrl)
+        val isM3u8 = type == ExtractorLinkType.M3U8
+        val (effectiveReferer, reqHeaders) = buildStreamHeaders(streamUrl, referer)
 
-        val playUrl = if (!isMp4 && !isCasting) {
+        val validFallbackUrl = fallbackUrl?.takeIf { it.isNotBlank() && it != streamUrl }
+        val fbHeaders = if (validFallbackUrl != null) {
+            buildStreamHeaders(validFallbackUrl, fallbackReferer).second
+        } else null
+        val validFallbackPlaylist = if (validFallbackUrl != null) prefetchedFallbackPlaylist else null
+
+        val playUrl = if (isM3u8 && !isCasting) {
             HlsStreamProxy.wrapM3u8(
                 upstreamUrl = streamUrl,
                 headers = reqHeaders,
                 baseClient = dohClient,
                 prewarm = prewarm,
                 prefetchedPlaylist = prefetchedPlaylist,
-                fallbackUrl = fallbackUrl,
+                fallbackUrl = validFallbackUrl,
                 fallbackHeaders = fbHeaders,
-                prefetchedFallbackPlaylist = prefetchedFallbackPlaylist
+                prefetchedFallbackPlaylist = validFallbackPlaylist
             )
         } else {
             streamUrl
@@ -536,12 +659,92 @@ class YanHH3DProvider : MainAPI() {
         val fallbackUrl: String? = null,
         val fallbackReferer: String = "",
         val prefetchedFallbackPlaylist: String? = null,
-        val isDefifa: Boolean = false
+        val isDefifa: Boolean = false,
+        val isDegraded: Boolean = false
     )
+
+    private data class SingleResolveResult(
+        val streamUrl: String,
+        val referer: String,
+        val prefetchedPlaylist: String? = null
+    )
+
+    private val LINK_CACHE_TTL_MS = 4 * 60 * 1000L
+    private val WATCH_SERVERS_CACHE_TTL_MS = 15 * 60 * 1000L
+    private val MAX_LINK_CACHE = 120
+    private val MAX_WATCH_SERVERS_CACHE = 60
 
     private val emitLock = Any()
     private val linkCache = ConcurrentHashMap<String, Pair<Long, List<ResolvedLink>>>()
     private val watchServersCache = ConcurrentHashMap<String, Pair<Long, List<Pair<String, String>>>>()
+
+    private fun <T> pruneCache(
+        cache: ConcurrentHashMap<String, Pair<Long, T>>,
+        maxSize: Int,
+        ttlMs: Long,
+        now: Long = System.currentTimeMillis()
+    ) {
+        if (cache.size < maxSize) return
+        for ((k, v) in cache) {
+            if (now - v.first >= ttlMs) cache.remove(k)
+        }
+        if (cache.size >= maxSize) {
+            val dropCount = (cache.size - maxSize) + (maxSize / 4).coerceAtLeast(1)
+            cache.entries.sortedBy { it.value.first }.take(dropCount).forEach { cache.remove(it.key) }
+        }
+    }
+
+    private fun readBodyBounded(resp: okhttp3.Response, maxBytes: Int = 1024 * 1024): String {
+        val contentLen = resp.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
+        if (contentLen > maxBytes) return ""
+        val stream = resp.body?.byteStream() ?: return ""
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) return ""
+            out.write(buf, 0, n)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    private val playlistUriRegex = Regex("URI=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
+
+    private fun playlistHasRelativeUri(plText: String): Boolean {
+        for (rawLine in plText.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#")) {
+                if (line.startsWith("#EXT-X-KEY", ignoreCase = true) ||
+                    line.startsWith("#EXT-X-MAP", ignoreCase = true) ||
+                    line.startsWith("#EXT-X-MEDIA", ignoreCase = true)
+                ) {
+                    val uri = playlistUriRegex.find(line)?.groupValues?.getOrNull(1)?.trim()
+                    if (!uri.isNullOrEmpty() && !uri.startsWith("http://", true) && !uri.startsWith("https://", true)) {
+                        return true
+                    }
+                }
+                continue
+            }
+            if (!line.startsWith("http://", true) && !line.startsWith("https://", true)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun safePrefetchedPlaylist(requestUrl: String, finalUrl: String, plText: String): String? {
+        if (!plText.contains("#EXTM3U")) return null
+        val reqBase = requestUrl.substringBefore('?').substringBefore('#').substringBeforeLast('/')
+        val finBase = finalUrl.substringBefore('?').substringBefore('#').substringBeforeLast('/')
+        if (reqBase != finBase && playlistHasRelativeUri(plText)) {
+            return null
+        }
+        return plText
+    }
 
     /** Trích xuất danh sách (tên server, srcUrl) đã sắp xếp theo độ ưu tiên từ HTML trang xem phim. */
     private fun parseServerPairs(doc: Document): List<Pair<String, String>> {
@@ -559,7 +762,10 @@ class YanHH3DProvider : MainAPI() {
             val src = fixUrlNull(
                 el.attr("data-src").ifBlank { el.attr("data-url") }.ifBlank { el.attr("data-href") }
             )
-            if (src.isNullOrBlank() || src == "#" || src.startsWith("javascript:") ||
+            if (src.isNullOrBlank() || src == "#" ||
+                src.startsWith("javascript:", ignoreCase = true) ||
+                src.startsWith("mailto:", ignoreCase = true) ||
+                src.startsWith("tel:", ignoreCase = true) ||
                 src.contains("/storage/", ignoreCase = true) ||
                 imageUrlRegex.containsMatchIn(src)
             ) {
@@ -576,8 +782,9 @@ class YanHH3DProvider : MainAPI() {
     private fun cacheWatchDocServers(watchUrl: String, doc: Document): List<Pair<String, String>> {
         val parsed = parseServerPairs(doc)
         if (parsed.isEmpty()) return parsed
-        if (watchServersCache.size >= 60) watchServersCache.clear()
-        val entry = System.currentTimeMillis() to parsed
+        val now = System.currentTimeMillis()
+        pruneCache(watchServersCache, MAX_WATCH_SERVERS_CACHE, WATCH_SERVERS_CACHE_TTL_MS, now)
+        val entry = now to parsed
         watchServersCache[watchUrl.trimEnd('/')] = entry
         doc.selectFirst("#episodes-content a.ep-item.active")?.attr("href")
             ?.let { fixUrlNull(it)?.trimEnd('/') }
@@ -587,8 +794,9 @@ class YanHH3DProvider : MainAPI() {
     }
 
     private fun isFastServerPair(rawLabel: String, srcUrl: String): Boolean {
-        return rawLabel.endsWith("-") ||
-            rawLabel.endsWith("+") ||
+        val trimmed = rawLabel.trim()
+        return trimmed.endsWith("-") ||
+            trimmed.endsWith("+") ||
             srcUrl.contains("/embed/", true) ||
             srcUrl.contains("play-fb", true) ||
             srcUrl.contains("fbcdn", true) ||
@@ -605,32 +813,109 @@ class YanHH3DProvider : MainAPI() {
             srcUrl.contains("vk.com", ignoreCase = true)
     }
 
-    private suspend fun resolveSingleServerUrl(
-        rawLabel: String,
-        srcUrl: String
-    ): Pair<String, String>? {
+    private suspend fun resolveStreamcWithValidation(srcUrl: String): SingleResolveResult? {
+        val resolved = StreamcDecryptor.resolve(http, srcUrl, mainUrl) ?: return null
+        val check = withContext<Triple<Boolean, String?, String>>(Dispatchers.IO) {
+            try {
+                val reqBuilder = Request.Builder()
+                    .url(resolved)
+                    .header("User-Agent", CHROME_UA)
+                    .header("Referer", srcUrl)
+                originOf(srcUrl)?.let { reqBuilder.header("Origin", it) }
+                probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code in listOf(401, 403, 404, 410)) {
+                        return@withContext Triple(false, null, resolved)
+                    }
+                    if (!resp.isSuccessful) {
+                        return@withContext Triple(true, null, resolved)
+                    }
+                    val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                    if (ct.startsWith("video/")) {
+                        return@withContext Triple(true, null, resp.request.url.toString())
+                    }
+                    val body = readBodyBounded(resp, 1024 * 1024)
+                    val finalUrl = resp.request.url.toString()
+                    if (body.isNotBlank() && !body.contains("#EXTM3U")) {
+                        return@withContext Triple(false, null, finalUrl)
+                    }
+                    Triple(true, safePrefetchedPlaylist(resolved, finalUrl, body), finalUrl)
+                }
+            } catch (_: Exception) {
+                Triple(true, null, resolved)
+            }
+        }
+        if (!check.first) {
+            StreamcDecryptor.invalidate(srcUrl)
+            val refreshed = StreamcDecryptor.resolve(http, srcUrl, mainUrl) ?: return null
+            if (refreshed == resolved) return null
+            return SingleResolveResult(refreshed, srcUrl, null)
+        }
+        return SingleResolveResult(resolved, srcUrl, check.second)
+    }
+
+    private suspend fun resolveSingleServerUrl(srcUrl: String): SingleResolveResult? {
+        val srcPath = srcUrl.substringBefore('?').substringBefore('#').lowercase()
         return when {
             srcUrl.contains("streamc", ignoreCase = true) -> {
-                StreamcDecryptor.resolve(http, srcUrl, mainUrl)?.let { it to srcUrl }
+                resolveStreamcWithValidation(srcUrl)
             }
-            srcUrl.contains(".mp4", ignoreCase = true) && !srcUrl.contains("streamrpt", ignoreCase = true) -> {
-                srcUrl to "$mainUrl/"
+            !srcUrl.contains("streamrpt", ignoreCase = true) && (
+                srcPath.endsWith(".mp4") ||
+                    srcPath.endsWith(".mpd") ||
+                    srcPath.endsWith(".mkv") ||
+                    srcPath.endsWith(".webm") ||
+                    srcPath.endsWith(".mov") ||
+                    srcPath.endsWith(".flv")
+                ) -> {
+                SingleResolveResult(srcUrl, "$mainUrl/")
             }
             else -> {
+                val isDefifaHint = srcUrl.contains("streamrpt", ignoreCase = true)
                 var resText = ""
+                var finalUrl = srcUrl
+                var statusCode = 0
                 for (attempt in 0 until 2) {
-                    try {
-                        resText = http.get(srcUrl, referer = "$mainUrl/", headers = headers, timeout = 4L).text
-                        if (resText.isNotBlank()) break
-                    } catch (e: Exception) {
-                        if (attempt == 1) throw e
+                    val startMs = System.currentTimeMillis()
+                    val outcome = withContext(Dispatchers.IO) {
+                        try {
+                            val req = Request.Builder()
+                                .url(srcUrl)
+                                .header("User-Agent", CHROME_UA)
+                                .header("Referer", "$mainUrl/")
+                                .build()
+                            resolveClient.newCall(req).execute().use { resp ->
+                                val code = resp.code
+                                val fUrl = resp.request.url.toString()
+                                if (!resp.isSuccessful) {
+                                    Triple(code, "", fUrl)
+                                } else {
+                                    val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                                    val body = if (ct.startsWith("video/") || ct.startsWith("image/")) {
+                                        ""
+                                    } else {
+                                        readBodyBounded(resp, 1024 * 1024)
+                                    }
+                                    Triple(code, body, fUrl)
+                                }
+                            }
+                        } catch (_: Exception) {
+                            Triple(0, "", srcUrl)
+                        }
                     }
-                    kotlinx.coroutines.delay(150L)
+                    statusCode = outcome.first
+                    resText = outcome.second
+                    finalUrl = outcome.third
+                    if (resText.isNotBlank()) break
+                    if (statusCode in 400..499) return null
+                    val elapsedMs = System.currentTimeMillis() - startMs
+                    if (isDefifaHint && statusCode == 0 && elapsedMs >= 1500L) return null
+                    if (attempt == 0) kotlinx.coroutines.delay(120L)
                 }
+                if (resText.isBlank()) return null
                 if (resText.trimStart().startsWith("#EXTM3U")) {
-                    srcUrl to "$mainUrl/"
+                    SingleResolveResult(srcUrl, "$mainUrl/", safePrefetchedPlaylist(srcUrl, finalUrl, resText))
                 } else {
-                    extractStreamUrlFromHtml(srcUrl, resText)?.let { it to srcUrl }
+                    extractStreamUrlFromHtml(finalUrl, resText)?.let { SingleResolveResult(it, srcUrl) }
                 }
             }
         }
@@ -643,14 +928,14 @@ class YanHH3DProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val targetData = normalizeDomainUrl(data)
+        val targetKey = targetData.trimEnd('/')
         val now = System.currentTimeMillis()
-        linkCache[targetData]?.let { (ts, cached) ->
-            if (now - ts < 15 * 60 * 1000L && cached.isNotEmpty()) {
+        linkCache[targetKey]?.let { (ts, cached) ->
+            if (now - ts < LINK_CACHE_TTL_MS && cached.isNotEmpty()) {
                 var prewarmedM3u8 = false
                 for (link in cached) {
-                    val isM3u8 = !link.streamUrl.contains(".mp4", ignoreCase = true) ||
-                        link.streamUrl.contains(".m3u8", ignoreCase = true)
-                    val prewarm = isM3u8 && !prewarmedM3u8
+                    val isM3u8 = detectStreamType(link.streamUrl) == ExtractorLinkType.M3U8
+                    val prewarm = isM3u8 && !prewarmedM3u8 && !isCasting
                     if (prewarm) prewarmedM3u8 = true
                     emitStreamLink(
                         callback = callback,
@@ -670,8 +955,8 @@ class YanHH3DProvider : MainAPI() {
         }
 
         var resolvedDataUrl = targetData
-        val cachedServers = watchServersCache[targetData.trimEnd('/')]?.let { (ts, list) ->
-            if (now - ts < 15 * 60 * 1000L && list.isNotEmpty()) list else null
+        val cachedServers = watchServersCache[targetKey]?.let { (ts, list) ->
+            if (now - ts < WATCH_SERVERS_CACHE_TTL_MS && list.isNotEmpty()) list else null
         }
         val allServers = cachedServers ?: run {
             val doc = try {
@@ -683,8 +968,9 @@ class YanHH3DProvider : MainAPI() {
             }
             parseServerPairs(doc).also { parsed ->
                 if (parsed.isNotEmpty()) {
-                    if (watchServersCache.size >= 60) watchServersCache.clear()
-                    watchServersCache[resolvedDataUrl.trimEnd('/')] = System.currentTimeMillis() to parsed
+                    val ts = System.currentTimeMillis()
+                    pruneCache(watchServersCache, MAX_WATCH_SERVERS_CACHE, WATCH_SERVERS_CACHE_TTL_MS, ts)
+                    watchServersCache[resolvedDataUrl.trimEnd('/')] = ts to parsed
                 }
             }
         }
@@ -693,19 +979,25 @@ class YanHH3DProvider : MainAPI() {
         val workingServers = allServers.filterNot { isTrailerServer(it.first, it.second) }
             .ifEmpty { allServers }
 
-        // Tập hợp các nhãn TikTok CDN (đuôi `-`) để ghép đôi mirror Defifa cùng độ phân giải (ví dụ `4K-` + `4K`)
-        val tikTokTiers = workingServers.mapNotNull { (rawLabel, srcUrl) ->
-            if (rawLabel.endsWith("-") || srcUrl.contains("tiktok", ignoreCase = true)) {
-                baseTierKey(rawLabel)
-            } else {
-                null
+        // Tập hợp nhãn TikTok CDN (cả chính xác và chuẩn hóa theo độ phân giải) để ghép đôi mirror Defifa dù nhãn lệch nhẹ (vd: `4K-` + `4K VIP`)
+        val tikTokExactTiers = HashSet<String>()
+        val tikTokNormTiers = HashSet<String>()
+        for ((rawLabel, srcUrl) in workingServers) {
+            val trimmed = rawLabel.trim()
+            val isTikTokCandidate = !srcUrl.contains("streamc", ignoreCase = true) &&
+                !srcUrl.contains("play-fb", ignoreCase = true) &&
+                (trimmed.endsWith("-") || srcUrl.contains("tiktok", ignoreCase = true))
+            if (isTikTokCandidate) {
+                baseTierKey(trimmed).takeIf { it.isNotEmpty() }?.let { tikTokExactTiers.add(it) }
+                normalizedTierKey(trimmed, srcUrl).takeIf { it.isNotEmpty() }?.let { tikTokNormTiers.add(it) }
             }
-        }.toHashSet()
+        }
 
         val fastAndPairedServers = workingServers.filter { (rawLabel, srcUrl) ->
             isFastServerPair(rawLabel, srcUrl) ||
-                baseTierKey(rawLabel) in tikTokTiers ||
-                is4kHint(rawLabel)
+                baseTierKey(rawLabel) in tikTokExactTiers ||
+                normalizedTierKey(rawLabel, srcUrl) in tikTokNormTiers ||
+                resolutionFromHint(rawLabel, srcUrl) >= 1080
         }.ifEmpty { workingServers }
 
         val anyExternal = AtomicBoolean(false)
@@ -717,107 +1009,132 @@ class YanHH3DProvider : MainAPI() {
             val isTikTok: Boolean,
             val isDefifa: Boolean,
             val tierKey: String,
-            val prio: Int
+            val normTierKey: String,
+            val prio: Int,
+            val prefetchedPlaylist: String? = null
         )
 
-        val resolvedRaw = fastAndPairedServers.amap { (rawLabel, srcUrl) ->
-            val prio = getServerPriority(rawLabel, srcUrl)
-            try {
-                if (isExternalExtractorUrl(srcUrl)) {
-                    if (loadExtractor(srcUrl, "$mainUrl/", subtitleCallback, callback)) {
-                        anyExternal.set(true)
-                    }
-                    return@amap null
-                }
-                val pair = resolveSingleServerUrl(rawLabel, srcUrl)
-                if (pair != null) {
-                    val (streamUrl, ref) = pair
-                    val isFb = streamUrl.contains("fbcdn.net", ignoreCase = true) ||
-                        srcUrl.contains("play-fb", ignoreCase = true)
-                    val isTikTok = !isFb && (rawLabel.endsWith("-") ||
-                        streamUrl.contains("tiktokcdn.com", ignoreCase = true) ||
-                        srcUrl.contains("tiktok", ignoreCase = true))
-                    val isDrive = !isFb && !isTikTok && (
-                        rawLabel.endsWith("+") ||
-                            srcUrl.contains("/embed/", ignoreCase = true) ||
-                            streamUrl.contains("storage=drive", ignoreCase = true)
-                        )
-                    val isStreamc = srcUrl.contains("streamc", ignoreCase = true)
-                    val isDefifa = !isFb && !isTikTok && !isDrive && !isStreamc &&
-                        srcUrl.contains("streamrpt", ignoreCase = true)
-                    RawResolved(rawLabel, srcUrl, streamUrl, ref, isTikTok, isDefifa, baseTierKey(rawLabel), prio)
-                } else {
-                    if (loadExtractor(srcUrl, targetData, subtitleCallback, callback)) {
-                        anyExternal.set(true)
-                    }
-                    null
-                }
-            } catch (_: Exception) {
-                null
-            }
-        }.filterNotNull()
-
-        // Nếu nhóm chính chưa lấy được link nào và còn các server dự phòng chưa thử, thử nốt
-        val allRaw = if (resolvedRaw.none { !it.isDefifa } && !anyExternal.get() &&
-            fastAndPairedServers.size < workingServers.size
-        ) {
-            val remaining = workingServers.filterNot { it in fastAndPairedServers }
-            val extraRaw = remaining.amap { (rawLabel, srcUrl) ->
+        suspend fun resolveBatch(servers: List<Pair<String, String>>, allowGenericExtractor: Boolean): List<RawResolved> {
+            return servers.amap { (rawLabel, srcUrl) ->
                 val prio = getServerPriority(rawLabel, srcUrl)
                 try {
                     if (isExternalExtractorUrl(srcUrl)) {
-                        if (loadExtractor(srcUrl, "$mainUrl/", subtitleCallback, callback)) {
+                        if (runCatching { loadExtractor(srcUrl, "$mainUrl/", subtitleCallback, callback) }.getOrDefault(false)) {
                             anyExternal.set(true)
                         }
                         return@amap null
                     }
-                    val pair = resolveSingleServerUrl(rawLabel, srcUrl) ?: return@amap null
-                    val (streamUrl, ref) = pair
-                    val isDefifa = srcUrl.contains("streamrpt", ignoreCase = true)
-                    RawResolved(rawLabel, srcUrl, streamUrl, ref, false, isDefifa, baseTierKey(rawLabel), prio)
+                    val res = resolveSingleServerUrl(srcUrl)
+                    if (res != null) {
+                        val flags = classifyFlags(rawLabel, srcUrl, res.streamUrl)
+                        RawResolved(
+                            rawLabel = rawLabel,
+                            srcUrl = srcUrl,
+                            streamUrl = res.streamUrl,
+                            referer = res.referer,
+                            isTikTok = flags.isTikTok,
+                            isDefifa = flags.isDefifa,
+                            tierKey = baseTierKey(rawLabel),
+                            normTierKey = normalizedTierKey(rawLabel, srcUrl),
+                            prio = prio,
+                            prefetchedPlaylist = res.prefetchedPlaylist
+                        )
+                    } else {
+                        if (allowGenericExtractor &&
+                            !srcUrl.contains("streamc", ignoreCase = true) &&
+                            !srcUrl.contains("streamrpt", ignoreCase = true)
+                        ) {
+                            if (runCatching { loadExtractor(srcUrl, resolvedDataUrl, subtitleCallback, callback) }.getOrDefault(false)) {
+                                anyExternal.set(true)
+                            }
+                        }
+                        null
+                    }
                 } catch (_: Exception) {
                     null
                 }
             }.filterNotNull()
-            resolvedRaw + extraRaw
-        } else {
-            resolvedRaw
         }
 
-        val defifaByTier = allRaw.filter { it.isDefifa }.associateBy { it.tierKey }
-        val tikTokProbeMap = allRaw.filter { it.isTikTok }.amap { item ->
-            val hasMirror = defifaByTier.containsKey(item.tierKey)
-            val probe = if (!item.streamUrl.contains(".mp4", ignoreCase = true)) {
+        val resolvedRaw = resolveBatch(fastAndPairedServers, allowGenericExtractor = true)
+        val attemptedSrcUrls = fastAndPairedServers.mapTo(HashSet()) { it.second }
+
+        // Nếu nhóm chính chưa lấy được link nào và còn các server dự phòng chưa thử, thử nốt
+        val allRaw = ArrayList<RawResolved>(resolvedRaw)
+        if (resolvedRaw.none { !it.isDefifa } && !anyExternal.get()) {
+            val remaining = workingServers.filterNot { it.second in attemptedSrcUrls }
+            if (remaining.isNotEmpty()) {
+                remaining.forEach { attemptedSrcUrls.add(it.second) }
+                allRaw.addAll(resolveBatch(remaining, allowGenericExtractor = false))
+            }
+        }
+
+        // Ghép đôi TikTok ↔ Defifa theo 2 lượt: khớp chính xác nhãn gốc trước, rồi khớp theo tier chuẩn hóa / độ phân giải
+        val defifaCandidates = allRaw.filter { it.isDefifa }
+        val assignedMirrors = HashMap<String, RawResolved>()
+        val reservedDefifaSrcs = HashSet<String>()
+        val tikTokItems = allRaw.filter { it.isTikTok }
+
+        for (tt in tikTokItems) {
+            val exact = defifaCandidates.firstOrNull { d ->
+                d.srcUrl !in reservedDefifaSrcs &&
+                    d.streamUrl != tt.streamUrl &&
+                    d.tierKey.isNotEmpty() &&
+                    d.tierKey == tt.tierKey
+            }
+            if (exact != null) {
+                assignedMirrors[tt.srcUrl] = exact
+                reservedDefifaSrcs.add(exact.srcUrl)
+            }
+        }
+        for (tt in tikTokItems) {
+            if (assignedMirrors.containsKey(tt.srcUrl)) continue
+            val norm = defifaCandidates.firstOrNull { d ->
+                d.srcUrl !in reservedDefifaSrcs &&
+                    d.streamUrl != tt.streamUrl &&
+                    tt.normTierKey.isNotEmpty() &&
+                    d.normTierKey == tt.normTierKey
+            }
+            if (norm != null) {
+                assignedMirrors[tt.srcUrl] = norm
+                reservedDefifaSrcs.add(norm.srcUrl)
+            }
+        }
+
+        val tikTokProbeMap = tikTokItems.amap { item ->
+            val mirror = assignedMirrors[item.srcUrl]
+            val probe = if (detectStreamType(item.streamUrl) == ExtractorLinkType.M3U8) {
                 probeTikTokStream(item.streamUrl, item.referer)
             } else {
-                TikTokProbeResult(healthy = true, playlistText = null, workingSegments = 1)
+                TikTokProbeResult(
+                    healthy = true,
+                    playlistText = null,
+                    workingSegments = 1,
+                    resolvedReferer = item.referer
+                )
             }
-            Triple(item, hasMirror, probe)
+            Triple(item, mirror, probe)
         }
 
         val finalLinks = ArrayList<ResolvedLink>()
-        val usedDefifaAsMirrorTiers = HashSet<String>()
+        val usedDefifaSrcUrls = HashSet<String>()
 
-        // Đánh giá xem có server CDN nhanh nào thực sự khả dụng không (FB, Drive, StreamC, hoặc TikTok khỏe)
-        var hasWorkingFast = allRaw.any { !it.isTikTok && !it.isDefifa }
-        for ((item, hasMirror, probe) in tikTokProbeMap) {
+        for ((item, mirror, probe) in tikTokProbeMap) {
+            val hasMirror = mirror != null
             val usableWithMirror = hasMirror && (probe.healthy || probe.timedOut || (probe.playlistText != null && probe.workingSegments > 0))
             val usableStandalone = !hasMirror && (probe.healthy || probe.timedOut)
             if (usableWithMirror || usableStandalone) {
-                hasWorkingFast = true
-                if (hasMirror) usedDefifaAsMirrorTiers.add(item.tierKey)
-                val mirror = if (hasMirror) defifaByTier[item.tierKey] else null
-                // Nếu TikTok timeout hoặc hỏng seg[0] / 1 phần segment bị 120B/72B/404, đảo Defifa lên chính để bắt đầu xem 4K ngay
+                if (mirror != null) usedDefifaSrcUrls.add(mirror.srcUrl)
+                // Nếu TikTok timeout hoặc hỏng seg[0] / 1 phần segment bị 120B/72B/404, đảo Defifa lên chính để bắt đầu xem ngay
                 val preferMirrorPrimary = mirror != null && (probe.timedOut || !probe.healthy || !probe.firstSegOk)
                 val (label, quality) = classifyServer(
                     item.rawLabel,
                     item.srcUrl,
                     item.streamUrl,
-                    hasFastAlternative = true,
                     hasHybridMirror = (mirror != null)
                 )
                 if (preferMirrorPrimary && mirror != null) {
-                    val cleanTier = item.rawLabel.removeSuffix("-").removeSuffix("+").trim()
+                    val cleanTier = item.rawLabel.trim().removeSuffix("-").removeSuffix("+").trim()
                     finalLinks.add(
                         ResolvedLink(
                             priority = item.prio,
@@ -829,9 +1146,10 @@ class YanHH3DProvider : MainAPI() {
                             quality = quality,
                             prefetchedPlaylist = null,
                             fallbackUrl = item.streamUrl,
-                            fallbackReferer = item.referer,
+                            fallbackReferer = probe.resolvedReferer,
                             prefetchedFallbackPlaylist = probe.playlistText,
-                            isDefifa = false
+                            isDefifa = false,
+                            isDegraded = true
                         )
                     )
                 } else {
@@ -842,12 +1160,13 @@ class YanHH3DProvider : MainAPI() {
                             srcUrl = item.srcUrl,
                             label = label,
                             streamUrl = item.streamUrl,
-                            referer = item.referer,
+                            referer = probe.resolvedReferer,
                             quality = quality,
                             prefetchedPlaylist = probe.playlistText,
                             fallbackUrl = mirror?.streamUrl,
                             fallbackReferer = mirror?.referer.orEmpty(),
-                            isDefifa = false
+                            isDefifa = false,
+                            isDegraded = probe.timedOut || !probe.healthy
                         )
                     )
                 }
@@ -856,13 +1175,12 @@ class YanHH3DProvider : MainAPI() {
 
         for (item in allRaw) {
             if (item.isTikTok) continue
-            // Defifa đã gắn làm mirror ẩn cho TikTok khỏe thì không cần hiện lặp lại, trừ khi TikTok đó chết hẳn
-            if (item.isDefifa && usedDefifaAsMirrorTiers.contains(item.tierKey)) continue
+            // Chỉ ẩn Defifa đã được gắn làm mirror thực sự cho TikTok khỏe; giữ lại mọi Defifa chưa dùng
+            if (item.isDefifa && usedDefifaSrcUrls.contains(item.srcUrl)) continue
             val (label, quality) = classifyServer(
                 item.rawLabel,
                 item.srcUrl,
                 item.streamUrl,
-                hasFastAlternative = hasWorkingFast,
                 hasHybridMirror = false
             )
             finalLinks.add(
@@ -874,17 +1192,49 @@ class YanHH3DProvider : MainAPI() {
                     streamUrl = item.streamUrl,
                     referer = item.referer,
                     quality = quality,
-                    isDefifa = item.isDefifa
+                    prefetchedPlaylist = item.prefetchedPlaylist,
+                    isDefifa = item.isDefifa,
+                    isDegraded = item.isDefifa
                 )
             )
         }
 
-        val sortedLinks = finalLinks.sortedByDescending { it.priority }
+        // Nếu sau probe toàn bộ link TikTok đều chết khiến finalLinks rỗng, thử nốt các server chưa thử
+        if (finalLinks.isEmpty() && !anyExternal.get()) {
+            val remaining = workingServers.filterNot { it.second in attemptedSrcUrls }
+            if (remaining.isNotEmpty()) {
+                val extra = resolveBatch(remaining, allowGenericExtractor = false)
+                for (item in extra) {
+                    val (label, quality) = classifyServer(item.rawLabel, item.srcUrl, item.streamUrl, hasHybridMirror = false)
+                    finalLinks.add(
+                        ResolvedLink(
+                            priority = item.prio,
+                            rawLabel = item.rawLabel,
+                            srcUrl = item.srcUrl,
+                            label = label,
+                            streamUrl = item.streamUrl,
+                            referer = item.referer,
+                            quality = quality,
+                            prefetchedPlaylist = item.prefetchedPlaylist,
+                            isDefifa = item.isDefifa,
+                            isDegraded = item.isDefifa
+                        )
+                    )
+                }
+            }
+        }
+
+        val sortedLinks = finalLinks.sortedWith(
+            compareByDescending<ResolvedLink> { it.priority }
+                .thenByDescending { it.fallbackUrl != null }
+                .thenByDescending { it.prefetchedPlaylist != null }
+                .thenBy { it.isDefifa }
+        ).distinctBy { it.streamUrl }
+
         var prewarmedM3u8 = false
         for (link in sortedLinks) {
-            val isM3u8 = !link.streamUrl.contains(".mp4", ignoreCase = true) ||
-                link.streamUrl.contains(".m3u8", ignoreCase = true)
-            val prewarm = isM3u8 && !prewarmedM3u8
+            val isM3u8 = detectStreamType(link.streamUrl) == ExtractorLinkType.M3U8
+            val prewarm = isM3u8 && !prewarmedM3u8 && !isCasting
             if (prewarm) prewarmedM3u8 = true
             emitStreamLink(
                 callback = callback,
@@ -901,12 +1251,13 @@ class YanHH3DProvider : MainAPI() {
             )
         }
 
-        if (sortedLinks.isNotEmpty()) {
+        // Chỉ cache khi có ít nhất 1 nguồn khỏe không bị suy giảm, tránh khóa người dùng vào link fallback suốt 4 phút
+        if (sortedLinks.isNotEmpty() && sortedLinks.any { !it.isDegraded }) {
             val toCache = sortedLinks.map { it.copy(prefetchedPlaylist = null, prefetchedFallbackPlaylist = null) }
-            if (linkCache.size >= 120) linkCache.clear()
+            pruneCache(linkCache, MAX_LINK_CACHE, LINK_CACHE_TTL_MS, now)
             val entry = now to toCache
-            linkCache[targetData] = entry
-            linkCache[resolvedDataUrl] = entry
+            linkCache[targetKey] = entry
+            linkCache[resolvedDataUrl.trimEnd('/')] = entry
         }
         return sortedLinks.isNotEmpty() || anyExternal.get()
     }
@@ -916,74 +1267,172 @@ class YanHH3DProvider : MainAPI() {
         val playlistText: String?,
         val workingSegments: Int,
         val firstSegOk: Boolean = healthy,
-        val timedOut: Boolean = false
+        val timedOut: Boolean = false,
+        val resolvedReferer: String = ""
     )
 
-    /** Kiểm tra nhanh playlist TikTok CDN trên tối đa 3 phân đoạn phân bố (0, 1, 3) để phát hiện link chết, rỗng hoặc 120B PNG. */
+    private fun isErrorPayloadPrefix(buf: ByteArray, len: Int): Boolean {
+        if (len <= 0) return true
+        val head = String(buf, 0, minOf(len, 128), Charsets.UTF_8).trimStart().lowercase()
+        return head.startsWith("<!doctype") ||
+            head.startsWith("<html") ||
+            head.startsWith("<error") ||
+            head.startsWith("{\"error") ||
+            head.startsWith("{\"message")
+    }
+
+    /** Kiểm tra nhanh playlist TikTok CDN trên tối đa 3 phân đoạn phân bố (0, 1, 3) để phát hiện link chết, rỗng, timeout hoặc 120B PNG. */
     private suspend fun probeTikTokStream(streamUrl: String, referer: String): TikTokProbeResult {
-        val resp = try {
-            http.get(streamUrl, referer = referer, headers = headers, timeout = 2L)
-        } catch (_: Exception) {
-            return TikTokProbeResult(healthy = false, playlistText = null, workingSegments = 0, firstSegOk = false, timedOut = true)
-        }
-        val plText = resp.text
-        if (!plText.contains("#EXTM3U")) {
-            return TikTokProbeResult(healthy = false, playlistText = null, workingSegments = 0, firstSegOk = false)
-        }
-        if (plText.contains("#EXT-X-STREAM-INF")) {
-            return TikTokProbeResult(healthy = true, playlistText = plText, workingSegments = 1, firstSegOk = true)
+        var effectiveReferer = referer.trim()
+        suspend fun fetchPlaylist(ref: String): Triple<Int, String?, String> = withContext(Dispatchers.IO) {
+            try {
+                val reqBuilder = Request.Builder()
+                    .url(streamUrl)
+                    .header("User-Agent", CHROME_UA)
+                if (ref.isNotBlank()) reqBuilder.header("Referer", ref)
+                probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) return@withContext Triple(resp.code, "", resp.request.url.toString())
+                    val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                    if (ct.startsWith("video/")) return@withContext Triple(resp.code, "", resp.request.url.toString())
+                    val body = readBodyBounded(resp, 2 * 1024 * 1024)
+                    Triple(resp.code, body, resp.request.url.toString())
+                }
+            } catch (_: java.io.IOException) {
+                Triple(0, null, streamUrl)
+            } catch (_: Exception) {
+                Triple(-1, "", streamUrl)
+            }
         }
 
-        val base = resp.url.toHttpUrlOrNull() ?: streamUrl.toHttpUrlOrNull()
+        var (code, plText, finalUrl) = fetchPlaylist(effectiveReferer)
+        if (code == 403 && effectiveReferer.isNotBlank()) {
+            val retry = fetchPlaylist("")
+            if (retry.first in 200..299 && !retry.second.isNullOrBlank()) {
+                code = retry.first
+                plText = retry.second
+                finalUrl = retry.third
+                effectiveReferer = ""
+            }
+        }
+
+        if (plText == null) {
+            return TikTokProbeResult(
+                healthy = false,
+                playlistText = null,
+                workingSegments = 0,
+                firstSegOk = false,
+                timedOut = true,
+                resolvedReferer = effectiveReferer
+            )
+        }
+        if (!plText.contains("#EXTM3U")) {
+            return TikTokProbeResult(
+                healthy = false,
+                playlistText = null,
+                workingSegments = 0,
+                firstSegOk = false,
+                resolvedReferer = effectiveReferer
+            )
+        }
+
+        val safePl = safePrefetchedPlaylist(streamUrl, finalUrl, plText)
+        if (plText.contains("#EXT-X-STREAM-INF")) {
+            val hasVariant = plText.lineSequence()
+                .map { it.trim() }
+                .any { it.isNotEmpty() && !it.startsWith("#") }
+            return TikTokProbeResult(
+                healthy = hasVariant,
+                playlistText = if (hasVariant) safePl else null,
+                workingSegments = if (hasVariant) 1 else 0,
+                firstSegOk = hasVariant,
+                resolvedReferer = effectiveReferer
+            )
+        }
+
+        val base = finalUrl.toHttpUrlOrNull() ?: streamUrl.toHttpUrlOrNull()
         val segs = plText.lineSequence()
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("#") }
             .map { raw ->
-                if (raw.startsWith("http", ignoreCase = true)) raw else (base?.resolve(raw)?.toString() ?: raw)
+                if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) {
+                    raw
+                } else {
+                    base?.resolve(raw)?.toString() ?: raw
+                }
             }
             .toList()
         if (segs.isEmpty()) {
-            return TikTokProbeResult(healthy = false, playlistText = null, workingSegments = 0, firstSegOk = false)
+            return TikTokProbeResult(
+                healthy = false,
+                playlistText = null,
+                workingSegments = 0,
+                firstSegOk = false,
+                resolvedReferer = effectiveReferer
+            )
+        }
+
+        data class SegProbe(val ok: Boolean, val timedOut: Boolean)
+        fun probeSegmentOnce(segUrl: String, ref: String): Pair<Int, SegProbe> {
+            return try {
+                val reqBuilder = Request.Builder()
+                    .url(segUrl)
+                    .header("User-Agent", CHROME_UA)
+                    .header("Range", "bytes=0-1023")
+                if (ref.isNotBlank()) reqBuilder.header("Referer", ref)
+                probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) return resp.code to SegProbe(ok = false, timedOut = false)
+                    val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                    if (ct.startsWith("text/html") || ct.contains("application/json")) {
+                        return resp.code to SegProbe(ok = false, timedOut = false)
+                    }
+                    // Phân biệt rõ 206 `bytes 0-1023/*` (tổng chưa rõ, Content-Length=1024 chỉ là độ dài range) với segment thật <= 1KB
+                    val totalLen = if (resp.code == 206) {
+                        val crTotal = resp.header("Content-Range")
+                            ?.substringAfter('/', "")
+                            ?.trim()
+                        if (crTotal.isNullOrEmpty() || crTotal == "*") -1L else crTotal.toLongOrNull() ?: -1L
+                    } else {
+                        resp.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
+                    }
+                    if (totalLen in 0..1024L) return resp.code to SegProbe(ok = false, timedOut = false)
+                    if (totalLen < 0L) {
+                        val buf = ByteArray(512)
+                        val read = resp.body?.byteStream()?.read(buf) ?: -1
+                        if (read <= 0 || isErrorPayloadPrefix(buf, read)) {
+                            return resp.code to SegProbe(ok = false, timedOut = false)
+                        }
+                    }
+                    resp.code to SegProbe(ok = true, timedOut = false)
+                }
+            } catch (_: java.io.IOException) {
+                0 to SegProbe(ok = false, timedOut = true)
+            } catch (_: Exception) {
+                -1 to SegProbe(ok = false, timedOut = false)
+            }
         }
 
         val checkIndices = listOf(0, minOf(1, segs.lastIndex), minOf(3, segs.lastIndex)).distinct()
         val results = coroutineScope {
             checkIndices.map { idx ->
                 async(Dispatchers.IO) {
-                    try {
-                        val req = Request.Builder()
-                            .url(segs[idx])
-                            .header("User-Agent", CHROME_UA)
-                            .header("Range", "bytes=0-1023")
-                            .build()
-                        probeClient.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) return@async false
-                            val totalLen = resp.header("Content-Range")
-                                ?.substringAfter('/')
-                                ?.trim()
-                                ?.toLongOrNull()
-                                ?: resp.header("Content-Length")?.trim()?.toLongOrNull()
-                                ?: -1L
-                            if (totalLen in 0..1024L) return@async false
-                            if (totalLen < 0L) {
-                                val buf = ByteArray(4)
-                                val read = resp.body?.byteStream()?.read(buf) ?: -1
-                                return@async read > 0
-                            }
-                            true
-                        }
-                    } catch (_: Exception) {
-                        true
+                    val (firstCode, firstProbe) = probeSegmentOnce(segs[idx], "")
+                    if (firstCode == 403 && effectiveReferer.isNotBlank()) {
+                        probeSegmentOnce(segs[idx], effectiveReferer).second
+                    } else {
+                        firstProbe
                     }
                 }
             }.map { it.await() }
         }
-        val working = results.count { it }
+        val working = results.count { it.ok }
+        val anyTimedOut = results.any { it.timedOut }
         return TikTokProbeResult(
             healthy = (working == checkIndices.size),
-            playlistText = plText,
+            playlistText = safePl,
             workingSegments = working,
-            firstSegOk = results.firstOrNull() == true
+            firstSegOk = results.firstOrNull()?.ok == true,
+            timedOut = anyTimedOut,
+            resolvedReferer = effectiveReferer
         )
     }
 }

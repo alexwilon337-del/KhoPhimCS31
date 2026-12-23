@@ -27,23 +27,25 @@ const val CHROME_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-private val resolution4kRegex = Regex("""(?:^|[^a-z0-9])(?:4k|2160p?|uhd)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
-private val resolution1080Regex = Regex("""(?:^|[^a-z0-9])(?:1080p?|fhd|full\s*hd)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
-private val resolution720Regex = Regex("""(?:^|[^a-z0-9])720p?(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
-private val resolution480Regex = Regex("""(?:^|[^a-z0-9])(?:480p?|sd)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
-private val resolution360Regex = Regex("""(?:^|[^a-z0-9])360p?(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+private val resolution4kRegex = Regex("""(?:^|[^a-z0-9])(?:4k|2160p?|uhd|\d{4}x2160)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+private val resolution2kRegex = Regex("""(?:^|[^a-z0-9])(?:2k|1440p?|qhd|\d{4}x1440)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+private val resolution1080Regex = Regex("""(?:^|[^a-z0-9])(?:1080p?|fhd|full\s*hd|\d{4}x1080)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+private val resolution720Regex = Regex("""(?:^|[^a-z0-9])(?:720p?|\d{3,4}x720)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+private val resolution480Regex = Regex("""(?:^|[^a-z0-9])(?:480p?|sd|\d{3,4}x480)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+private val resolution360Regex = Regex("""(?:^|[^a-z0-9])(?:360p?|\d{3,4}x360)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
 
 /** Nhận diện nguồn 4K/2160p/UHD theo biên từ để không bắt nhầm mã hash ngẫu nhiên (vd: `tH4K74AQ`). */
 fun is4kHint(label: String?, url: String? = null): Boolean =
     (!label.isNullOrBlank() && resolution4kRegex.containsMatchIn(label)) ||
         (!url.isNullOrBlank() && resolution4kRegex.containsMatchIn(url))
 
-/** Suy đoán độ phân giải (2160/1080/720/480/360 hoặc 0 nếu chưa rõ) theo biên từ từ nhãn/URL. */
+/** Suy đoán độ phân giải (2160/1440/1080/720/480/360 hoặc 0 nếu chưa rõ) theo biên từ từ nhãn/URL. */
 fun resolutionFromHint(label: String?, url: String? = null): Int {
     val l = label.orEmpty()
     val u = url.orEmpty()
     return when {
         is4kHint(l, u) -> 2160
+        resolution2kRegex.containsMatchIn(l) || resolution2kRegex.containsMatchIn(u) -> 1440
         resolution1080Regex.containsMatchIn(l) || resolution1080Regex.containsMatchIn(u) -> 1080
         resolution720Regex.containsMatchIn(l) || resolution720Regex.containsMatchIn(u) -> 720
         resolution480Regex.containsMatchIn(l) || resolution480Regex.containsMatchIn(u) -> 480
@@ -87,10 +89,7 @@ class DomainUpdater(
     ) {
         val now = System.currentTimeMillis()
         synchronized(lock) {
-            if (!force) {
-                if (lastCheck == 0L) lastCheck = now
-                return
-            }
+            if (!force) return
             if (now - lastCheck < 60 * 1000L) return
             lastCheck = now
         }
@@ -147,35 +146,39 @@ object StreamcDecryptor {
     }
 
     fun invalidate(embedUrl: String) {
-        embedCache.remove(embedUrl)
+        embedCache.remove(embedUrl.trim())
     }
 
     private fun hexToBytes(hex: String): ByteArray {
         val len = hex.length
         val data = ByteArray(len / 2)
         for (i in 0 until len step 2) {
-            data[i / 2] =
-                ((Character.digit(hex[i], 16) shl 4) + Character.digit(hex[i + 1], 16)).toByte()
+            val hi = Character.digit(hex[i], 16)
+            val lo = Character.digit(hex[i + 1], 16)
+            if (hi < 0 || lo < 0) throw IllegalArgumentException("Invalid hex char")
+            data[i / 2] = ((hi shl 4) + lo).toByte()
         }
         return data
     }
 
     suspend fun resolve(http: Requests, embedUrl: String, mainUrl: String): String? {
+        val cleanEmbed = embedUrl.trim()
+        if (!cleanEmbed.startsWith("http", ignoreCase = true)) return null
+        val cleanMain = mainUrl.trim().trimEnd('/')
         val now = System.currentTimeMillis()
-        embedCache[embedUrl]?.let { (ts, cached) ->
+        embedCache[cleanEmbed]?.let { (ts, cached) ->
             if (now - ts < CACHE_TTL_MS) return cached
+            embedCache.remove(cleanEmbed)
         }
 
+        val originHost = Regex("""^(https?://[^/?#]+)""", RegexOption.IGNORE_CASE)
+            .find(cleanEmbed)?.groupValues?.getOrNull(1)?.trimEnd('/') ?: cleanEmbed
+
         val decrypted = try {
-            val host = if (embedUrl.contains("/embed.php")) {
-                embedUrl.substringBefore("/embed.php")
-            } else {
-                Regex("""^(https?://[^/]+)""").find(embedUrl)?.groupValues?.getOrNull(1) ?: embedUrl
-            }
             val postBody = JSONObject().apply {
                 put("action", "bootstrap")
-                put("referrer", "$mainUrl/")
-                put("frame_origins", JSONArray().put(mainUrl))
+                put("referrer", "$cleanMain/")
+                put("frame_origins", JSONArray().put(cleanMain))
                 put("request_grant", true)
                 put("playlist_format", "hls")
                 put("pretty_url", true)
@@ -186,18 +189,19 @@ object StreamcDecryptor {
             var res = ""
             for (attempt in 0 until 2) {
                 try {
-                    res = http.post(
-                        embedUrl,
+                    val resp = http.post(
+                        cleanEmbed,
                         headers = mapOf(
                             "Accept" to "application/json, */*",
-                            "Origin" to host,
+                            "Origin" to originHost,
                             "User-Agent" to CHROME_UA
                         ),
-                        referer = embedUrl,
+                        referer = cleanEmbed,
                         requestBody = postBody,
                         timeout = 5L
-                    ).text
-                    if (res.isNotBlank()) break
+                    )
+                    res = resp.text
+                    if (res.isNotBlank() && res.trimStart().startsWith("{")) break
                 } catch (_: Exception) {
                     if (attempt == 1) throw Exception("streamc bootstrap failed")
                 }
@@ -205,10 +209,10 @@ object StreamcDecryptor {
 
             val envelope = JSONObject(res)
             if (envelope.optString("format") == "aesgcm-v1") {
-                val ivHex = envelope.optString("iv")
-                val dataB64 = envelope.optString("data")
-                if (ivHex.isNotEmpty() && dataB64.isNotEmpty()) {
-                    val aad = "stream-bootstrap-v1\n$embedUrl".toByteArray(Charsets.UTF_8)
+                val ivHex = envelope.optString("iv").trim()
+                val dataB64 = envelope.optString("data").trim()
+                if (ivHex.isNotEmpty() && ivHex.length % 2 == 0 && dataB64.isNotEmpty()) {
+                    val aad = "stream-bootstrap-v1\n$cleanEmbed".toByteArray(Charsets.UTF_8)
                     val key = MessageDigest.getInstance("SHA-256").digest(aad)
                     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                     cipher.init(
@@ -221,8 +225,16 @@ object StreamcDecryptor {
                         String(cipher.doFinal(decodeBase64Bytes(dataB64)), Charsets.UTF_8)
                     )
                     decryptedJson.optJSONObject("preissued")
-                        ?.optString("playlist")
-                        ?.takeIf { it.isNotBlank() }
+                        ?.str("playlist")
+                        ?.let { raw ->
+                            when {
+                                raw.startsWith("http://", ignoreCase = true) ||
+                                    raw.startsWith("https://", ignoreCase = true) -> raw
+                                raw.startsWith("//") -> "https:$raw"
+                                raw.startsWith("/") -> "$originHost$raw"
+                                else -> "$originHost/$raw"
+                            }
+                        }
                 } else null
             } else null
         } catch (_: Exception) {
@@ -235,15 +247,26 @@ object StreamcDecryptor {
                 useOkhttp = false,
                 timeout = 4_000L
             )
-            val intercepted = http.get(embedUrl, referer = "$mainUrl/", interceptor = resolver).url
-            intercepted.takeIf { it != embedUrl && (it.contains("/eyJ") || it.contains(".m3u8")) }
+            val intercepted = http.get(cleanEmbed, referer = "$cleanMain/", interceptor = resolver).url
+            intercepted.takeIf {
+                it.startsWith("http", ignoreCase = true) &&
+                    it != cleanEmbed &&
+                    (it.contains("/eyJ") || it.contains(".m3u8"))
+            }
         } catch (_: Exception) {
             null
         }
 
         if (resolved != null) {
-            if (embedCache.size >= MAX_CACHE) embedCache.clear()
-            embedCache[embedUrl] = now to resolved
+            if (embedCache.size >= MAX_CACHE) {
+                for ((k, entry) in embedCache.entries.toList()) {
+                    if (now - entry.first >= CACHE_TTL_MS) embedCache.remove(k)
+                }
+                if (embedCache.size >= MAX_CACHE) {
+                    embedCache.entries.sortedBy { it.value.first }.take(30).forEach { embedCache.remove(it.key) }
+                }
+            }
+            embedCache[cleanEmbed] = now to resolved
         }
         return resolved
     }

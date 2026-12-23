@@ -20,15 +20,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Element
+import java.io.InputStream
+import java.net.ConnectException
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.net.UnknownHostException
 
 class XiaoPhimProvider : MainAPI() {
 
@@ -52,40 +58,275 @@ class XiaoPhimProvider : MainAPI() {
     private val probeClient: OkHttpClient by lazy {
         optimizedClient.newBuilder()
             .connectTimeout(1500, TimeUnit.MILLISECONDS)
-            .readTimeout(1500, TimeUnit.MILLISECONDS)
-            .callTimeout(2000, TimeUnit.MILLISECONDS)
+            .readTimeout(1800, TimeUnit.MILLISECONDS)
+            .callTimeout(2200, TimeUnit.MILLISECONDS)
             .build()
     }
 
-    private val streamVsmovHealth = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+    private data class ProbeResult(
+        val alive: Boolean,
+        val prefetchedPlaylist: String? = null,
+        val hostDead: Boolean = false
+    )
 
-    private suspend fun isStreamVsmovAlive(m3u8Url: String): Boolean {
-        val host = m3u8Url.toHttpUrlOrNull()?.host?.lowercase() ?: return true
-        val now = System.currentTimeMillis()
-        streamVsmovHealth[host]?.let { (ts, alive) ->
-            if (now - ts < 5 * 60 * 1000L) return alive
+    private val streamVsmovHealth = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+    private val streamVsmovUrlHealth = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+    private val streamBandwidthRegex = Regex("""(?:^|[,:\s])(?:AVERAGE-)?BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+    private val mapUriRegex = Regex("URI=\"([^\"]+)\"")
+
+    private fun putHealthCache(
+        map: ConcurrentHashMap<String, Pair<Long, Boolean>>,
+        key: String,
+        alive: Boolean,
+        now: Long
+    ) {
+        if (map.size >= 32) {
+            val it = map.entries.iterator()
+            while (it.hasNext()) {
+                if (it.next().value.first <= now) it.remove()
+            }
+            if (map.size >= 32) map.clear()
         }
-        val alive = withContext(Dispatchers.IO) {
-            try {
-                val req = Request.Builder()
-                    .url(m3u8Url)
-                    .header("User-Agent", CHROME_UA)
-                    .header("Referer", "$mainUrl/")
-                    .build()
-                probeClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use false
-                    val stream = resp.body?.byteStream() ?: return@use false
-                    val buf = ByteArray(2048)
-                    val n = stream.read(buf)
-                    n > 0 && String(buf, 0, n, Charsets.UTF_8).contains("#EXTM3U")
+        val ttlMs = if (alive) 5 * 60 * 1000L else 45 * 1000L
+        map[key] = (now + ttlMs) to alive
+    }
+
+    private fun readPrefixUtf8(stream: InputStream, maxBytes: Int = 16 * 1024): Pair<String, Boolean> {
+        val out = ByteArray(maxBytes)
+        var total = 0
+        var hitEof = false
+        while (total < maxBytes) {
+            val n = stream.read(out, total, maxBytes - total)
+            if (n < 0) {
+                hitEof = true
+                break
+            }
+            if (n == 0) continue
+            total += n
+        }
+        if (!hitEof && total == maxBytes) {
+            hitEof = stream.read() < 0
+        }
+        val text = if (total > 0) String(out, 0, total, Charsets.UTF_8) else ""
+        return text to hitEof
+    }
+
+    private fun extractVariantUrls(masterText: String, baseUrl: HttpUrl): List<String> {
+        val variants = ArrayList<Pair<Long, String>>()
+        val seen = HashSet<String>()
+        var expectVariant = false
+        var lastBandwidth = 0L
+        for (rawLine in masterText.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#")) {
+                if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                    expectVariant = true
+                    lastBandwidth = streamBandwidthRegex.find(line)
+                        ?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
                 }
-            } catch (_: Exception) {
-                false
+                continue
+            }
+            if (expectVariant) {
+                val resolved = baseUrl.resolve(line)?.toString()
+                if (!resolved.isNullOrBlank() && seen.add(resolved)) {
+                    variants.add(lastBandwidth to resolved)
+                }
+                expectVariant = false
+                lastBandwidth = 0L
             }
         }
-        if (streamVsmovHealth.size >= 32) streamVsmovHealth.clear()
-        streamVsmovHealth[host] = now to alive
-        return alive
+        variants.sortByDescending { it.first }
+        return variants.map { it.second }.take(2)
+    }
+
+    private fun extractFirstMediaUrl(mediaText: String, baseUrl: HttpUrl): String? {
+        var mapFallback: String? = null
+        var expectSeg = false
+        for (rawLine in mediaText.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#")) {
+                if (line.startsWith("#EXT-X-MAP", ignoreCase = true) && mapFallback == null) {
+                    val uri = mapUriRegex.find(line)?.groupValues?.getOrNull(1)
+                    if (!uri.isNullOrBlank()) {
+                        mapFallback = baseUrl.resolve(uri)?.toString()
+                    }
+                } else if (line.startsWith("#EXTINF", ignoreCase = true)) {
+                    expectSeg = true
+                }
+                continue
+            }
+            if (expectSeg) {
+                return baseUrl.resolve(line)?.toString() ?: mapFallback
+            }
+        }
+        return mapFallback
+    }
+
+    private fun probeFirstSegment(segUrl: String, reqHeaders: Map<String, String>): ProbeResult {
+        return try {
+            val reqBuilder = Request.Builder()
+                .url(segUrl)
+                .header("Range", "bytes=0-511")
+            for ((k, v) in reqHeaders) reqBuilder.header(k, v)
+            probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                when (resp.code) {
+                    404, 410, 403 -> ProbeResult(alive = false, hostDead = false)
+                    400, 405, 416 -> ProbeResult(alive = true)
+                    in 500..599 -> ProbeResult(alive = false, hostDead = true)
+                    in 200..299 -> {
+                        val contentType = resp.header("Content-Type")?.lowercase().orEmpty()
+                        val stream = resp.body?.byteStream() ?: return@use ProbeResult(alive = false, hostDead = false)
+                        val buf = ByteArray(64)
+                        var read = 0
+                        while (read < buf.size) {
+                            val n = stream.read(buf, read, buf.size - read)
+                            if (n <= 0) break
+                            read += n
+                        }
+                        if (read <= 0) return@use ProbeResult(alive = false, hostDead = false)
+                        val isTextLike = contentType.contains("text/html") ||
+                            contentType.contains("application/json") ||
+                            contentType.contains("text/plain")
+                        if (isTextLike) {
+                            val head = String(buf, 0, read, Charsets.UTF_8).trimStart()
+                            if (contentType.contains("text/html") || head.startsWith("<") || head.startsWith("{")) {
+                                return@use ProbeResult(alive = false, hostDead = false)
+                            }
+                        }
+                        ProbeResult(alive = true)
+                    }
+                    else -> ProbeResult(alive = false, hostDead = false)
+                }
+            }
+        } catch (_: UnknownHostException) {
+            ProbeResult(alive = false, hostDead = true)
+        } catch (_: ConnectException) {
+            ProbeResult(alive = false, hostDead = true)
+        } catch (_: Exception) {
+            // Do not falsely demote slow 4K CDNs on segment read timeout alone
+            ProbeResult(alive = true)
+        }
+    }
+
+    private suspend fun probeM3u8(
+        m3u8Url: String,
+        reqHeaders: Map<String, String>,
+        checkFirstSegment: Boolean = true
+    ): ProbeResult = withContext(Dispatchers.IO) {
+        val originalHttpUrl = m3u8Url.toHttpUrlOrNull() ?: return@withContext ProbeResult(alive = false, hostDead = false)
+        try {
+            val reqBuilder = Request.Builder().url(m3u8Url)
+            for ((k, v) in reqHeaders) reqBuilder.header(k, v)
+            probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 404 || resp.code == 410) {
+                    return@use ProbeResult(alive = false, hostDead = false)
+                }
+                if (!resp.isSuccessful) {
+                    return@use ProbeResult(alive = false, hostDead = true)
+                }
+                val finalUrl = resp.request.url
+                val wasRedirected = (finalUrl != originalHttpUrl)
+                val stream = resp.body?.byteStream() ?: return@use ProbeResult(alive = false, hostDead = false)
+                val (rawText, hitEof) = readPrefixUtf8(stream)
+                val trimmed = rawText.removePrefix("\uFEFF").trimStart()
+                if (!trimmed.startsWith("#EXTM3U")) {
+                    return@use ProbeResult(alive = false, hostDead = false)
+                }
+                val safePrefetch = if (!wasRedirected && hitEof) rawText else null
+                if (trimmed.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                    val variants = extractVariantUrls(trimmed, finalUrl)
+                    if (variants.isEmpty()) {
+                        return@use ProbeResult(alive = !hitEof, hostDead = false)
+                    }
+                    var anyHostDead = false
+                    var allHostDead = true
+                    for (variantUrl in variants) {
+                        val varReq = Request.Builder().url(variantUrl)
+                        for ((k, v) in reqHeaders) varReq.header(k, v)
+                        val varResult = try {
+                            probeClient.newCall(varReq.build()).execute().use { vResp ->
+                                if (vResp.code == 404 || vResp.code == 410) {
+                                    return@use ProbeResult(alive = false, hostDead = false)
+                                }
+                                if (!vResp.isSuccessful) {
+                                    return@use ProbeResult(alive = false, hostDead = true)
+                                }
+                                val vFinalUrl = vResp.request.url
+                                val vStream = vResp.body?.byteStream()
+                                    ?: return@use ProbeResult(alive = false, hostDead = false)
+                                val (vText, vHitEof) = readPrefixUtf8(vStream)
+                                val vTrimmed = vText.removePrefix("\uFEFF").trimStart()
+                                if (!vTrimmed.startsWith("#EXTM3U")) {
+                                    return@use ProbeResult(alive = false, hostDead = false)
+                                }
+                                val vHasEntries = !vHitEof ||
+                                    vTrimmed.contains("#EXTINF", ignoreCase = true) ||
+                                    vTrimmed.contains("#EXT-X-MAP", ignoreCase = true) ||
+                                    vTrimmed.contains("#EXT-X-TARGETDURATION", ignoreCase = true) ||
+                                    vTrimmed.contains("#EXT-X-STREAM-INF", ignoreCase = true)
+                                if (!vHasEntries) {
+                                    return@use ProbeResult(alive = false, hostDead = false)
+                                }
+                                if (checkFirstSegment && !vTrimmed.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                                    val firstSeg = extractFirstMediaUrl(vTrimmed, vFinalUrl)
+                                    if (firstSeg != null) {
+                                        val segRes = probeFirstSegment(firstSeg, reqHeaders)
+                                        if (!segRes.alive) return@use segRes
+                                    }
+                                }
+                                ProbeResult(alive = true)
+                            }
+                        } catch (_: Exception) {
+                            ProbeResult(alive = false, hostDead = true)
+                        }
+                        if (varResult.alive) {
+                            return@use ProbeResult(alive = true, prefetchedPlaylist = safePrefetch)
+                        }
+                        if (varResult.hostDead) anyHostDead = true else allHostDead = false
+                    }
+                    return@use ProbeResult(alive = false, hostDead = anyHostDead && allHostDead)
+                }
+
+                val hasEntries = !hitEof ||
+                    trimmed.contains("#EXTINF", ignoreCase = true) ||
+                    trimmed.contains("#EXT-X-MAP", ignoreCase = true) ||
+                    trimmed.contains("#EXT-X-TARGETDURATION", ignoreCase = true)
+                if (!hasEntries) {
+                    return@use ProbeResult(alive = false, hostDead = false)
+                }
+                if (checkFirstSegment) {
+                    val firstSeg = extractFirstMediaUrl(trimmed, finalUrl)
+                    if (firstSeg != null) {
+                        val segRes = probeFirstSegment(firstSeg, reqHeaders)
+                        if (!segRes.alive) return@use segRes
+                    }
+                }
+                ProbeResult(alive = true, prefetchedPlaylist = safePrefetch)
+            }
+        } catch (_: Exception) {
+            ProbeResult(alive = false, hostDead = true)
+        }
+    }
+
+    private suspend fun probeStreamVsmov(m3u8Url: String): ProbeResult {
+        val host = m3u8Url.toHttpUrlOrNull()?.host?.lowercase() ?: return ProbeResult(alive = true)
+        val now = System.currentTimeMillis()
+        streamVsmovUrlHealth[m3u8Url]?.let { (expiresAt, alive) ->
+            if (now < expiresAt) return ProbeResult(alive = alive, hostDead = false)
+        }
+        streamVsmovHealth[host]?.let { (expiresAt, alive) ->
+            if (now < expiresAt && !alive) return ProbeResult(alive = false, hostDead = true)
+        }
+        val result = probeM3u8(m3u8Url, headers, checkFirstSegment = true)
+        putHealthCache(streamVsmovUrlHealth, m3u8Url, result.alive, now)
+        if (result.alive) {
+            putHealthCache(streamVsmovHealth, host, true, now)
+        } else if (result.hostDead) {
+            putHealthCache(streamVsmovHealth, host, false, now)
+        }
+        return result
     }
 
     private val http: Requests by lazy {
@@ -94,18 +335,86 @@ class XiaoPhimProvider : MainAPI() {
 
     private val headers get() = mapOf(
         "User-Agent" to CHROME_UA,
-        "Referer" to "$mainUrl/"
+        "Referer" to "${mainUrl.trimEnd('/')}/"
     )
 
     private fun normalizeDomainUrl(url: String): String {
-        return url.replace(
-            Regex("""^https?://(?:www\.)?xiaophim\.[^/]+""", RegexOption.IGNORE_CASE),
-            mainUrl
+        val cleanMain = mainUrl.trimEnd('/')
+        val trimmed = url.trim()
+        val abs = when {
+            trimmed.startsWith("//") -> "https:$trimmed"
+            trimmed.startsWith("/") -> "$cleanMain$trimmed"
+            else -> trimmed
+        }
+        return abs.replace(
+            Regex("""^https?://(?:www\.)?xiaophim\.[^/?#]+""", RegexOption.IGNORE_CASE),
+            cleanMain
         )
     }
 
+    private fun normalizeMediaUrl(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.equals("null", ignoreCase = true)) return ""
+        val cleanMain = mainUrl.trimEnd('/')
+        val abs = when {
+            trimmed.startsWith("//") -> "https:$trimmed"
+            trimmed.startsWith("/") -> "$cleanMain$trimmed"
+            else -> trimmed
+        }
+        return if (abs.startsWith("http://", ignoreCase = true) || abs.startsWith("https://", ignoreCase = true)) {
+            abs
+        } else {
+            ""
+        }
+    }
+
+    private fun originOf(url: String): String? {
+        val parsed = url.toHttpUrlOrNull() ?: return null
+        val defaultPort = if (parsed.scheme.equals("https", ignoreCase = true)) 443 else 80
+        val portPart = if (parsed.port != defaultPort) ":${parsed.port}" else ""
+        return "${parsed.scheme}://${parsed.host}$portPart"
+    }
+
+    private fun isSecure4kUrl(url: String): Boolean =
+        url.contains("secure-play/media4k", ignoreCase = true)
+
+    private fun isDirectVideoPath(cleanUrl: String): Boolean {
+        val lower = cleanUrl.lowercase()
+        return lower.endsWith(".mp4") ||
+            lower.endsWith(".mkv") ||
+            lower.endsWith(".webm") ||
+            lower.endsWith(".mov")
+    }
+
+    private fun isDirectStreamCandidate(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val cleanPath = url.substringBefore('?').substringBefore('#').lowercase()
+        if (cleanPath.endsWith(".m3u8") || cleanPath.endsWith(".mpd") || isDirectVideoPath(cleanPath)) {
+            return true
+        }
+        val lower = url.lowercase()
+        if (lower.contains("streamc") ||
+            cleanPath.endsWith(".html") ||
+            cleanPath.endsWith(".htm") ||
+            cleanPath.contains("/embed.php") ||
+            cleanPath.contains("/embed/")
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private fun inferLinkType(url: String): ExtractorLinkType {
+        val cleanPath = url.substringBefore('?').substringBefore('#').lowercase()
+        return when {
+            cleanPath.endsWith(".mpd") -> ExtractorLinkType.DASH
+            isDirectVideoPath(cleanPath) -> ExtractorLinkType.VIDEO
+            else -> ExtractorLinkType.M3U8
+        }
+    }
+
     private suspend fun ensureDomain(force: Boolean = false) =
-        domainUpdater.ensure(http, force) { mainUrl = it }
+        domainUpdater.ensure(http, force) { mainUrl = it.trimEnd('/') }
 
     override val mainPage = mainPageOf(
         "/phim-bo" to "Phim Bộ",
@@ -403,18 +712,38 @@ class XiaoPhimProvider : MainAPI() {
         val seenK4Sub = HashSet<String>()
         val seenK4Dub = HashSet<String>()
 
-        val epSub = ep.str("subtitle_url") ?: ""
+        fun normProto(raw: String?): String {
+            val t = raw?.trim().orEmpty()
+            return if (t.startsWith("//")) "https:$t" else t
+        }
+
+        val epSubBase = normProto(ep.str("subtitle_url"))
         val versions = ep.optJSONArray("versions")
-        val topM3u8 = ep.str("link_m3u8") ?: ""
-        val topEmbed = ep.str("link_embed") ?: ""
-        val hasPlayableNon4k = (!topM3u8.contains("secure-play/media4k", ignoreCase = true) &&
-            (topM3u8.isNotBlank() || topEmbed.isNotBlank())) ||
+        val topM3u8 = normProto(ep.str("link_m3u8"))
+        val topEmbed = normProto(ep.str("link_embed"))
+        fun isNonSecurePlayable(m: String, e: String): Boolean {
+            val hasM3u8 = m.isNotBlank() && !isSecure4kUrl(m)
+            val hasEmbed = e.isNotBlank() && !isSecure4kUrl(e)
+            return hasM3u8 || hasEmbed
+        }
+
+        val hasPlayableNon4k = isNonSecurePlayable(topM3u8, topEmbed) ||
             (versions != null && (0 until versions.length()).any { idx ->
                 val v = versions.optJSONObject(idx) ?: return@any false
-                val m = v.str("link_m3u8") ?: ""
-                val e = v.str("link_embed") ?: ""
-                !m.contains("secure-play/media4k", ignoreCase = true) && (m.isNotBlank() || e.isNotBlank())
+                isNonSecurePlayable(normProto(v.str("link_m3u8")), normProto(v.str("link_embed")))
             })
+
+        var fallbackSub = epSubBase
+        if (versions != null && fallbackSub.isBlank()) {
+            for (i in 0 until versions.length()) {
+                val v = versions.optJSONObject(i) ?: continue
+                val s = normProto(v.str("subtitle_url"))
+                if (s.isNotBlank()) {
+                    fallbackSub = s
+                    break
+                }
+            }
+        }
 
         if (versions != null) {
             for (i in 0 until versions.length()) {
@@ -429,12 +758,13 @@ class XiaoPhimProvider : MainAPI() {
                     v.str("server_name"),
                     v.str("server_key")
                 ).joinToString(" ")
-                val m3u8 = v.str("link_m3u8") ?: ""
-                val embed = v.str("link_embed") ?: ""
-                if (hasPlayableNon4k && m3u8.contains("secure-play/media4k", ignoreCase = true)) {
+                val m3u8 = normProto(v.str("link_m3u8"))
+                val embed = normProto(v.str("link_embed"))
+                val vIsSecure4k = isSecure4kUrl(m3u8) || (m3u8.isBlank() && isSecure4kUrl(embed))
+                if (hasPlayableNon4k && vIsSecure4k) {
                     continue
                 }
-                val sub = v.str("subtitle_url") ?: epSub
+                val sub = normProto(v.str("subtitle_url")).ifBlank { fallbackSub }
 
                 val isDub = isDubServer(hint)
                 val is4k = is4kServer(hint, m3u8)
@@ -448,14 +778,18 @@ class XiaoPhimProvider : MainAPI() {
         }
 
         val topKey = topM3u8.ifBlank { topEmbed }
+        val topIsSecure4k = isSecure4kUrl(topM3u8) || (topM3u8.isBlank() && isSecure4kUrl(topEmbed))
         if (topKey.isNotBlank() &&
-            !(hasPlayableNon4k && topM3u8.contains("secure-play/media4k", ignoreCase = true)) &&
-            !seenHdDub.contains(topKey) && !seenK4Dub.contains(topKey)
+            !(hasPlayableNon4k && topIsSecure4k) &&
+            !seenHdSub.contains(topKey) &&
+            !seenHdDub.contains(topKey) &&
+            !seenK4Sub.contains(topKey) &&
+            !seenK4Dub.contains(topKey)
         ) {
             if (is4kServer("", topM3u8)) {
-                k4SubArr.addUniqueSource(seenK4Sub, "Server 4K", topM3u8, topEmbed, epSub)
+                k4SubArr.addUniqueSource(seenK4Sub, "Server 4K", topM3u8, topEmbed, fallbackSub)
             } else {
-                hdSubArr.addUniqueSource(seenHdSub, "Server Chính", topM3u8, topEmbed, epSub)
+                hdSubArr.addUniqueSource(seenHdSub, "Server Chính", topM3u8, topEmbed, fallbackSub)
             }
         }
 
@@ -649,8 +983,12 @@ class XiaoPhimProvider : MainAPI() {
             null
         } ?: return false
 
+        val cleanMainUrl = mainUrl.trimEnd('/')
         var found = false
+        val prewarmed = AtomicBoolean(false)
         val emittedSubs = HashSet<String>()
+        val emittedStreamUrls = HashSet<String>()
+
         data class PreparedSource(
             val label: String,
             val m3u8: String,
@@ -658,138 +996,382 @@ class XiaoPhimProvider : MainAPI() {
             val sub: String
         )
 
+        data class DeferredLink(
+            val label: String,
+            val streamUrl: String,
+            val refererUrl: String,
+            val reqHeaders: Map<String, String>,
+            val isSecure4k: Boolean,
+            val isDeadStream: Boolean
+        )
+
+        data class EmbedCandidate(
+            val label: String,
+            val embedUrl: String
+        )
+
+        data class EmbedOutcome(
+            val label: String = "",
+            val embedUrl: String = "",
+            val streamUrl: String? = null,
+            val reqHeaders: Map<String, String> = emptyMap(),
+            val prefetchedPlaylist: String? = null,
+            val alive: Boolean = false,
+            val extractorEmitted: Boolean = false
+        )
+
+        fun resolveStreamVsmovPath(url: String): String {
+            if (!url.contains("streamvsmov.com/video/", ignoreCase = true)) return url
+            val cleanPath = url.substringBefore('?').substringBefore('#').trimEnd('/')
+            return if (cleanPath.endsWith(".m3u8", ignoreCase = true)) url else "$cleanPath/master.m3u8"
+        }
+
+        fun qualityFor(label: String, url: String): Int {
+            val qHint = resolutionFromHint(label, url)
+            return when {
+                qHint >= 2160 || is4kServer(label, url) -> Qualities.P2160.value
+                qHint == 1440 -> 1440
+                qHint == 1080 -> Qualities.P1080.value
+                qHint == 720 -> Qualities.P720.value
+                qHint == 480 -> Qualities.P480.value
+                qHint == 360 -> Qualities.P360.value
+                else -> Qualities.P1080.value
+            }
+        }
+
+        fun emitDirectLink(
+            label: String,
+            streamUrl: String,
+            refererUrl: String,
+            reqHeaders: Map<String, String>,
+            isSecure4k: Boolean,
+            isDeadStream: Boolean,
+            allowPrewarm: Boolean,
+            prefetchedPlaylist: String? = null
+        ): Boolean {
+            if (!emittedStreamUrls.add(streamUrl)) return false
+            val linkType = inferLinkType(streamUrl)
+            val useProxy = !isCasting && !isSecure4k && linkType == ExtractorLinkType.M3U8
+            val shouldPrewarm = allowPrewarm && useProxy && !isDeadStream && !isSecure4k &&
+                prewarmed.compareAndSet(false, true)
+            val playUrl = if (useProxy) {
+                HlsStreamProxy.wrapM3u8(
+                    upstreamUrl = streamUrl,
+                    headers = reqHeaders,
+                    baseClient = optimizedClient,
+                    prewarm = shouldPrewarm,
+                    prefetchedPlaylist = prefetchedPlaylist
+                )
+            } else {
+                streamUrl
+            }
+            callback(
+                newExtractorLink(
+                    source = name,
+                    name = "$name • $label",
+                    url = playUrl,
+                    type = linkType
+                ) {
+                    this.referer = if (playUrl == streamUrl) refererUrl else ""
+                    this.quality = qualityFor(label, streamUrl)
+                    this.headers = if (playUrl == streamUrl) reqHeaders else emptyMap()
+                }
+            )
+            return true
+        }
+
+        val queryUrlRegex = Regex("""[?&]url=([^&#]+)""")
         val prepared = ArrayList<PreparedSource>(sources.length())
         for (i in 0 until sources.length()) {
             val src = sources.optJSONObject(i) ?: continue
             val label = src.str("name") ?: "Server ${i + 1}"
-            val rawM3u8 = src.str("m3u8") ?: ""
-            val embed = src.str("embed") ?: ""
-            val sub = src.str("sub") ?: ""
-            val m3u8 = rawM3u8.ifBlank {
-                val fromQuery = Regex("""[?&]url=([^&]+)""").find(embed)?.groupValues?.getOrNull(1)
-                    ?.let { raw -> runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrNull() }
-                    ?.takeIf { it.startsWith("http", ignoreCase = true) }
+            val rawM3u8 = normalizeMediaUrl(src.str("m3u8"))
+            val embed = normalizeMediaUrl(src.str("embed"))
+            val sub = normalizeMediaUrl(src.str("sub"))
+            val m3u8 = if (rawM3u8.isNotBlank()) {
+                resolveStreamVsmovPath(rawM3u8)
+            } else {
+                val fromQuery = queryUrlRegex.find(embed)?.groupValues?.getOrNull(1)
+                    ?.let { raw -> runCatching { java.net.URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8") }.getOrNull() }
+                    ?.let { normalizeMediaUrl(it) }
+                    ?.takeIf { it.isNotBlank() }
+                val embedPath = embed.substringBefore('?').substringBefore('#').lowercase()
                 when {
-                    !fromQuery.isNullOrBlank() -> fromQuery
-                    embed.contains("streamvsmov.com/video/", ignoreCase = true) ->
-                        "${embed.substringBefore('?').trimEnd('/')}/master.m3u8"
+                    isDirectStreamCandidate(fromQuery) -> resolveStreamVsmovPath(fromQuery!!)
+                    embed.isNotBlank() && (embedPath.endsWith(".m3u8") || embedPath.endsWith(".mpd") || isDirectVideoPath(embedPath)) -> embed
+                    embed.contains("streamvsmov.com/video/", ignoreCase = true) -> resolveStreamVsmovPath(embed)
                     else -> ""
                 }
             }
             prepared.add(PreparedSource(label, m3u8, embed, sub))
         }
 
-        // Chỉ probe streamvsmov khi có server khác dự phòng để tự đẩy host đang timeout/chết xuống dưới
+        // Probe streamvsmov khi có server khác dự phòng hoặc có nhiều subdomain streamvsmov để tự đẩy host đang timeout/chết xuống dưới
         val hasAltSource = prepared.any {
             val u = it.m3u8.ifBlank { it.embed }.lowercase()
-            u.startsWith("http") && !u.contains("streamvsmov") && !u.contains("secure-play/media4k")
+            u.startsWith("http") && !u.contains("streamvsmov") && !isSecure4kUrl(u)
+        }
+        val hostSamples = LinkedHashMap<String, String>()
+        val vsmovUrlsByHost = LinkedHashMap<String, MutableList<String>>()
+        for (item in prepared) {
+            val u = item.m3u8
+            if (u.isBlank() || !u.contains("streamvsmov", ignoreCase = true)) continue
+            val host = u.toHttpUrlOrNull()?.host?.lowercase() ?: continue
+            if (!hostSamples.containsKey(host)) hostSamples[host] = u
+            val list = vsmovUrlsByHost.getOrPut(host) { ArrayList() }
+            if (!list.contains(u)) list.add(u)
         }
         val deadVsmovHosts = HashSet<String>()
-        if (hasAltSource) {
-            val hostSamples = LinkedHashMap<String, String>()
-            for (item in prepared) {
-                val u = item.m3u8
-                if (!u.contains("streamvsmov", ignoreCase = true)) continue
-                val host = u.toHttpUrlOrNull()?.host?.lowercase() ?: continue
-                if (!hostSamples.containsKey(host)) hostSamples[host] = u
+        val deadVsmovUrls = HashSet<String>()
+        val probedPlaylists = HashMap<String, String>()
+        if (hostSamples.isNotEmpty() && (hasAltSource || hostSamples.size > 1)) {
+            val probeResults = hostSamples.entries.toList().amap { (host, url) ->
+                Triple(host, url, probeStreamVsmov(url))
             }
-            if (hostSamples.isNotEmpty()) {
-                val probeResults = hostSamples.entries.toList().amap { (host, url) ->
-                    host to isStreamVsmovAlive(url)
+            val retryUrls = ArrayList<Pair<String, String>>()
+            for ((host, url, res) in probeResults) {
+                if (res.alive) {
+                    res.prefetchedPlaylist?.let { probedPlaylists[url] = it }
+                } else if (res.hostDead) {
+                    deadVsmovHosts.add(host)
+                    deadVsmovUrls.add(url)
+                } else {
+                    // Path-specific failure (e.g. 404/410): probe any alternate URLs on the same host before giving up on it
+                    deadVsmovUrls.add(url)
+                    val alts = vsmovUrlsByHost[host].orEmpty().filter { it != url }
+                    for (alt in alts) retryUrls.add(host to alt)
                 }
-                for ((host, alive) in probeResults) {
-                    if (!alive) deadVsmovHosts.add(host)
+            }
+            if (retryUrls.isNotEmpty()) {
+                val altResults = retryUrls.amap { (host, url) ->
+                    Triple(host, url, probeStreamVsmov(url))
+                }
+                for ((host, url, res) in altResults) {
+                    if (res.alive) {
+                        res.prefetchedPlaylist?.let { probedPlaylists[url] = it }
+                    } else {
+                        deadVsmovUrls.add(url)
+                        if (res.hostDead) deadVsmovHosts.add(host)
+                    }
                 }
             }
         }
 
-        // Ưu tiên 4K khả dụng lên đầu, kế đến 1080p / streamvsmov còn sống / 720p; đẩy host treo & secure-play xuống cuối
+        // Ưu tiên 4K khả dụng lên đầu, kế đến 2K/1440p / 1080p / streamvsmov còn sống / 720p; đẩy host treo & secure-play xuống cuối
         val sourceList = prepared.sortedByDescending { item ->
             val u = item.m3u8.ifBlank { item.embed }.lowercase()
-            val isSecure4k = u.contains("secure-play/media4k")
+            val isSecure4k = isSecure4kUrl(u)
             val isVsmov = u.contains("streamvsmov")
-            val isDeadVsmov = isVsmov && (u.toHttpUrlOrNull()?.host?.lowercase() in deadVsmovHosts)
-            val isPlayable4k = !isSecure4k && !isDeadVsmov && is4kServer(item.label, u)
+            val host = if (isVsmov) u.toHttpUrlOrNull()?.host?.lowercase() else null
+            val isDeadVsmov = isVsmov && (item.m3u8 in deadVsmovUrls || (host != null && host in deadVsmovHosts))
+            val is4k = is4kServer(item.label, u)
+            val isPlayable4k = !isSecure4k && !isDeadVsmov && is4k
             val resScore = resolutionFromHint(item.label, u)
             when {
                 isPlayable4k && isVsmov -> 260
                 isPlayable4k -> 250
                 isSecure4k -> 1
+                isDeadVsmov && is4k -> 15
                 isDeadVsmov -> 10
+                resScore >= 1440 && isVsmov -> 235
+                resScore >= 1440 -> 225
                 resScore >= 1080 && isVsmov -> 210
                 resScore >= 1080 -> 200
                 resScore == 0 && isVsmov -> 190
                 resScore == 0 -> 180
+                resScore >= 720 && isVsmov -> 125
                 resScore >= 720 -> 120
                 resScore >= 480 -> 80
                 else -> 40
             }
         }
 
-        val embedOnly = ArrayList<String>()
+        val embedOnly = ArrayList<EmbedCandidate>()
+        val seenEmbeds = HashSet<String>()
+        val deferredLinks = ArrayList<DeferredLink>()
+        var hasHealthyM3u8 = false
+
         for (item in sourceList) {
             val label = item.label
             val m3u8 = item.m3u8
             val embed = item.embed
             val sub = item.sub
 
-            if (sub.startsWith("http") && emittedSubs.add(sub)) {
+            if (sub.isNotBlank() && emittedSubs.add(sub)) {
                 subtitleCallback(newSubtitleFile("Vietnamese", sub))
             }
 
-            if (m3u8.startsWith("http")) {
-                val reqHeaders = mapOf(
-                    "User-Agent" to CHROME_UA,
-                    "Referer" to "$mainUrl/"
-                )
-                val useProxy = !isCasting && !m3u8.contains("secure-play/media4k", ignoreCase = true)
-                val playUrl = if (useProxy) HlsStreamProxy.wrapM3u8(m3u8, reqHeaders, optimizedClient, prewarm = !found) else m3u8
-                val qHint = resolutionFromHint(label, m3u8)
-                callback(
-                    newExtractorLink(
-                        source = name,
-                        name = "$name • $label",
-                        url = playUrl,
-                        type = ExtractorLinkType.M3U8
-                    ) {
-                        this.referer = if (playUrl == m3u8) "$mainUrl/" else ""
-                        this.quality = when {
-                            is4kServer(label, m3u8) -> Qualities.P2160.value
-                            qHint == 1080 -> Qualities.P1080.value
-                            qHint == 720 -> Qualities.P720.value
-                            qHint == 480 -> Qualities.P480.value
-                            qHint == 360 -> Qualities.P360.value
-                            else -> Qualities.P1080.value
-                        }
-                        this.headers = if (playUrl == m3u8) reqHeaders else emptyMap()
-                    }
-                )
-                found = true
-            } else if (embed.startsWith("http") && !embed.contains("secure-play/media4k", ignoreCase = true)) {
-                embedOnly.add(embed)
-            }
-        }
-        if (!found && embedOnly.isNotEmpty()) {
-            val extResults = embedOnly.amap { embedUrl ->
-                if (embedUrl.contains("streamc", ignoreCase = true)) {
-                    val decUrl = StreamcDecryptor.resolve(http, embedUrl, mainUrl)
-                    if (decUrl != null) {
-                        val reqHeaders = mapOf("User-Agent" to CHROME_UA, "Referer" to embedUrl)
-                        val playUrl = if (isCasting) decUrl else HlsStreamProxy.wrapM3u8(decUrl, reqHeaders, optimizedClient, prewarm = true)
-                        callback(
-                            newExtractorLink(name, "$name • StreamC", playUrl, ExtractorLinkType.M3U8) {
-                                this.referer = if (playUrl == decUrl) embedUrl else ""
-                                this.quality = Qualities.P1080.value
-                                this.headers = if (playUrl == decUrl) reqHeaders else emptyMap()
-                            }
+            if (m3u8.isNotBlank()) {
+                val isSecure4k = isSecure4kUrl(m3u8)
+                val host = if (m3u8.contains("streamvsmov", ignoreCase = true)) {
+                    m3u8.toHttpUrlOrNull()?.host?.lowercase()
+                } else null
+                val isDeadStream = m3u8 in deadVsmovUrls || (host != null && host in deadVsmovHosts)
+                val reqHeaders = if (isSecure4k) {
+                    mapOf(
+                        "User-Agent" to CHROME_UA,
+                        "Referer" to "$cleanMainUrl/",
+                        "Origin" to cleanMainUrl
+                    )
+                } else {
+                    mapOf(
+                        "User-Agent" to CHROME_UA,
+                        "Referer" to "$cleanMainUrl/"
+                    )
+                }
+                if (isSecure4k || isDeadStream) {
+                    deferredLinks.add(
+                        DeferredLink(
+                            label = label,
+                            streamUrl = m3u8,
+                            refererUrl = "$cleanMainUrl/",
+                            reqHeaders = reqHeaders,
+                            isSecure4k = isSecure4k,
+                            isDeadStream = isDeadStream
                         )
-                        return@amap true
+                    )
+                } else {
+                    if (emitDirectLink(
+                            label = label,
+                            streamUrl = m3u8,
+                            refererUrl = "$cleanMainUrl/",
+                            reqHeaders = reqHeaders,
+                            isSecure4k = false,
+                            isDeadStream = false,
+                            allowPrewarm = true,
+                            prefetchedPlaylist = probedPlaylists[m3u8]
+                        )
+                    ) {
+                        found = true
+                        hasHealthyM3u8 = true
                     }
                 }
-                runCatching { loadExtractor(embedUrl, "$mainUrl/", subtitleCallback, callback) }.getOrDefault(false)
+            } else if (embed.isNotBlank() && !isSecure4kUrl(embed) && seenEmbeds.add(embed)) {
+                embedOnly.add(EmbedCandidate(label, embed))
             }
-            if (extResults.any { it }) found = true
         }
+
+        if (!hasHealthyM3u8 && embedOnly.isNotEmpty()) {
+            val outcomes = embedOnly.amap { candidate ->
+                val embedUrl = candidate.embedUrl
+                if (embedUrl.contains("streamc", ignoreCase = true)) {
+                    val embedOrigin = originOf(embedUrl)
+                    val reqHeaders = buildMap {
+                        put("User-Agent", CHROME_UA)
+                        put("Referer", embedUrl)
+                        if (!embedOrigin.isNullOrBlank()) put("Origin", embedOrigin)
+                    }
+                    var decUrl = withTimeoutOrNull(7_000L) {
+                        runCatching { StreamcDecryptor.resolve(http, embedUrl, cleanMainUrl) }.getOrNull()
+                    }?.let { normalizeMediaUrl(it) }?.takeIf { it.isNotBlank() }
+
+                    var probeRes: ProbeResult? = null
+                    if (decUrl != null && inferLinkType(decUrl) == ExtractorLinkType.M3U8) {
+                        probeRes = probeM3u8(decUrl, reqHeaders, checkFirstSegment = false)
+                        if (!probeRes.alive) {
+                            StreamcDecryptor.invalidate(embedUrl)
+                            val retried = withTimeoutOrNull(5_000L) {
+                                runCatching { StreamcDecryptor.resolve(http, embedUrl, cleanMainUrl) }.getOrNull()
+                            }?.let { normalizeMediaUrl(it) }?.takeIf { it.isNotBlank() }
+                            if (retried != null) {
+                                val changed = retried != decUrl
+                                decUrl = retried
+                                probeRes = if (changed && inferLinkType(retried) == ExtractorLinkType.M3U8) {
+                                    probeM3u8(retried, reqHeaders, checkFirstSegment = false)
+                                } else if (inferLinkType(retried) != ExtractorLinkType.M3U8) {
+                                    null
+                                } else {
+                                    probeRes
+                                }
+                            }
+                        }
+                    }
+
+                    if (decUrl != null && (probeRes == null || probeRes.alive)) {
+                        return@amap EmbedOutcome(
+                            label = candidate.label.ifBlank { "StreamC" },
+                            embedUrl = embedUrl,
+                            streamUrl = decUrl,
+                            reqHeaders = reqHeaders,
+                            prefetchedPlaylist = probeRes?.prefetchedPlaylist,
+                            alive = true
+                        )
+                    }
+                    val extOk = withTimeoutOrNull(6_000L) {
+                        runCatching { loadExtractor(embedUrl, "$cleanMainUrl/", subtitleCallback, callback) }
+                            .getOrDefault(false)
+                    } ?: false
+                    if (extOk) {
+                        return@amap EmbedOutcome(extractorEmitted = true)
+                    }
+                    if (decUrl != null) {
+                        return@amap EmbedOutcome(
+                            label = candidate.label.ifBlank { "StreamC" },
+                            embedUrl = embedUrl,
+                            streamUrl = decUrl,
+                            reqHeaders = reqHeaders,
+                            alive = false
+                        )
+                    }
+                    return@amap EmbedOutcome()
+                }
+                val extOk = withTimeoutOrNull(6_000L) {
+                    runCatching { loadExtractor(embedUrl, "$cleanMainUrl/", subtitleCallback, callback) }
+                        .getOrDefault(false)
+                } ?: false
+                EmbedOutcome(extractorEmitted = extOk)
+            }
+
+            if (outcomes.any { it.extractorEmitted }) found = true
+
+            val healthyEmbeds = outcomes
+                .filter { it.alive && !it.streamUrl.isNullOrBlank() }
+                .sortedByDescending { resolutionFromHint(it.label, it.streamUrl) }
+            for (o in healthyEmbeds) {
+                if (emitDirectLink(
+                        label = o.label,
+                        streamUrl = o.streamUrl!!,
+                        refererUrl = o.embedUrl,
+                        reqHeaders = o.reqHeaders,
+                        isSecure4k = false,
+                        isDeadStream = false,
+                        allowPrewarm = true,
+                        prefetchedPlaylist = o.prefetchedPlaylist
+                    )
+                ) {
+                    found = true
+                }
+            }
+
+            for (o in outcomes.filter { !it.alive && !it.streamUrl.isNullOrBlank() }) {
+                val entry = DeferredLink(
+                    label = o.label,
+                    streamUrl = o.streamUrl!!,
+                    refererUrl = o.embedUrl,
+                    reqHeaders = o.reqHeaders,
+                    isSecure4k = false,
+                    isDeadStream = true
+                )
+                val firstSecureIdx = deferredLinks.indexOfFirst { it.isSecure4k }
+                if (firstSecureIdx >= 0) deferredLinks.add(firstSecureIdx, entry) else deferredLinks.add(entry)
+            }
+        }
+
+        for (d in deferredLinks) {
+            if (emitDirectLink(
+                    label = d.label,
+                    streamUrl = d.streamUrl,
+                    refererUrl = d.refererUrl,
+                    reqHeaders = d.reqHeaders,
+                    isSecure4k = d.isSecure4k,
+                    isDeadStream = d.isDeadStream,
+                    allowPrewarm = false
+                )
+            ) {
+                found = true
+            }
+        }
+
         return found
     }
 }
