@@ -1039,7 +1039,7 @@ class XiaoPhimProvider : MainAPI() {
             }
         }
 
-        fun emitDirectLink(
+        suspend fun emitDirectLink(
             label: String,
             streamUrl: String,
             refererUrl: String,
