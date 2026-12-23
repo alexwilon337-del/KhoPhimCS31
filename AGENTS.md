@@ -42,3 +42,14 @@ Quy tắc làm việc cho AI coding agent trong repository **KhoPhimCS31** (repo
 
 - Môi trường phát triển có sẵn: `git`, `node`, `npm`, `python3`, `uv`, `gh`, `docker`, `eslint`, `prettier`, `ruff`, `pytest`, `vitest`, `gitleaks`, `repomix`, `bd` (beads), `bru` (Bruno CLI).
 - **Không sử dụng/cài đặt MCP server** trừ khi người dùng yêu cầu rõ ràng.
+
+## Tối ưu token (luôn áp dụng)
+
+Luôn tuân thủ quy tắc cốt lõi từ skill `token-efficiency` (chỉ gọi `lookup_skill` để xem hướng dẫn đầy đủ khi xử lý dữ liệu lớn, log dài hoặc diff phức tạp):
+
+- Tái sử dụng bằng chứng hiện có; trước mỗi tool call chỉ lấy đúng thông tin mà bước kế tiếp cần.
+- Tìm bằng tên file/`rg` giới hạn trước, rồi đọc đúng đoạn code liên quan; xem `git diff --stat` trước khi mở diff chi tiết.
+- Lọc dữ liệu tại nguồn (`jq`, `cut`, `awk`) thay vì đổ toàn bộ JSON/văn bản vào ngữ cảnh.
+- Dùng cờ quiet/tắt màu, lưu log dài ra file để đọc phần cần thiết và giữ nguyên exit status.
+- Không đọc, sửa hay quét các file ngoài phạm vi yêu cầu; giữ nguyên lỗi và ràng buộc quan trọng.
+- Gộp các lệnh độc lập chạy song song; không poll lặp lại; cân nhắc chi phí phối hợp trước khi gọi subagent.
