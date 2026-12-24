@@ -57,16 +57,17 @@ class XiaoPhimProvider : MainAPI() {
 
     private val probeClient: OkHttpClient by lazy {
         optimizedClient.newBuilder()
-            .connectTimeout(1500, TimeUnit.MILLISECONDS)
-            .readTimeout(1800, TimeUnit.MILLISECONDS)
-            .callTimeout(2200, TimeUnit.MILLISECONDS)
+            .connectTimeout(2000, TimeUnit.MILLISECONDS)
+            .readTimeout(2500, TimeUnit.MILLISECONDS)
+            .callTimeout(3500, TimeUnit.MILLISECONDS)
             .build()
     }
 
     private data class ProbeResult(
         val alive: Boolean,
         val prefetchedPlaylist: String? = null,
-        val hostDead: Boolean = false
+        val hostDead: Boolean = false,
+        val timedOut: Boolean = false
     )
 
     private val streamVsmovHealth = ConcurrentHashMap<String, Pair<Long, Boolean>>()
@@ -215,16 +216,24 @@ class XiaoPhimProvider : MainAPI() {
         reqHeaders: Map<String, String>,
         checkFirstSegment: Boolean = true
     ): ProbeResult = withContext(Dispatchers.IO) {
+        fun classifyHttpFailure(code: Int): ProbeResult = when {
+            code in 500..599 -> ProbeResult(alive = false, hostDead = true)
+            code == 403 || code == 405 || code == 429 -> ProbeResult(alive = false, hostDead = false, timedOut = true)
+            else -> ProbeResult(alive = false, hostDead = false)
+        }
+
+        fun classifyException(e: Exception): ProbeResult {
+            val isUnreachable = e is java.net.UnknownHostException || e is java.net.ConnectException
+            return ProbeResult(alive = false, hostDead = isUnreachable, timedOut = !isUnreachable)
+        }
+
         val originalHttpUrl = m3u8Url.toHttpUrlOrNull() ?: return@withContext ProbeResult(alive = false, hostDead = false)
         try {
             val reqBuilder = Request.Builder().url(m3u8Url)
             for ((k, v) in reqHeaders) reqBuilder.header(k, v)
             probeClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (resp.code == 404 || resp.code == 410) {
-                    return@use ProbeResult(alive = false, hostDead = false)
-                }
                 if (!resp.isSuccessful) {
-                    return@use ProbeResult(alive = false, hostDead = true)
+                    return@use classifyHttpFailure(resp.code)
                 }
                 val finalUrl = resp.request.url
                 val wasRedirected = (finalUrl != originalHttpUrl)
@@ -242,16 +251,14 @@ class XiaoPhimProvider : MainAPI() {
                     }
                     var anyHostDead = false
                     var allHostDead = true
+                    var anyTimedOut = false
                     for (variantUrl in variants) {
                         val varReq = Request.Builder().url(variantUrl)
                         for ((k, v) in reqHeaders) varReq.header(k, v)
                         val varResult = try {
                             probeClient.newCall(varReq.build()).execute().use { vResp ->
-                                if (vResp.code == 404 || vResp.code == 410) {
-                                    return@use ProbeResult(alive = false, hostDead = false)
-                                }
                                 if (!vResp.isSuccessful) {
-                                    return@use ProbeResult(alive = false, hostDead = true)
+                                    return@use classifyHttpFailure(vResp.code)
                                 }
                                 val vFinalUrl = vResp.request.url
                                 val vStream = vResp.body?.byteStream()
@@ -278,15 +285,20 @@ class XiaoPhimProvider : MainAPI() {
                                 }
                                 ProbeResult(alive = true)
                             }
-                        } catch (_: Exception) {
-                            ProbeResult(alive = false, hostDead = true)
+                        } catch (e: Exception) {
+                            classifyException(e)
                         }
                         if (varResult.alive) {
                             return@use ProbeResult(alive = true, prefetchedPlaylist = safePrefetch)
                         }
+                        if (varResult.timedOut) anyTimedOut = true
                         if (varResult.hostDead) anyHostDead = true else allHostDead = false
                     }
-                    return@use ProbeResult(alive = false, hostDead = anyHostDead && allHostDead)
+                    return@use ProbeResult(
+                        alive = false,
+                        hostDead = anyHostDead && allHostDead,
+                        timedOut = anyTimedOut && !anyHostDead
+                    )
                 }
 
                 val hasEntries = !hitEof ||
@@ -305,8 +317,8 @@ class XiaoPhimProvider : MainAPI() {
                 }
                 ProbeResult(alive = true, prefetchedPlaylist = safePrefetch)
             }
-        } catch (_: Exception) {
-            ProbeResult(alive = false, hostDead = true)
+        } catch (e: Exception) {
+            classifyException(e)
         }
     }
 
@@ -320,7 +332,9 @@ class XiaoPhimProvider : MainAPI() {
             if (now < expiresAt && !alive) return ProbeResult(alive = false, hostDead = true)
         }
         val result = probeM3u8(m3u8Url, headers, checkFirstSegment = true)
-        putHealthCache(streamVsmovUrlHealth, m3u8Url, result.alive, now)
+        if (!result.timedOut) {
+            putHealthCache(streamVsmovUrlHealth, m3u8Url, result.alive, now)
+        }
         if (result.alive) {
             putHealthCache(streamVsmovHealth, host, true, now)
         } else if (result.hostDead) {
@@ -434,7 +448,7 @@ class XiaoPhimProvider : MainAPI() {
             ?: el.selectFirst("h4.item-title a")?.text()?.trim()?.ifBlank { null }
             ?: return null
         val img = el.selectFirst("img")
-        val poster = fixUrlNull(img?.attr("src")?.ifBlank { null } ?: img?.attr("data-src"))
+        val poster = fixUrlNull(img?.attr("data-src")?.ifBlank { null } ?: img?.attr("src"))
         val badgeText = el.selectFirst(".pin-new strong")?.text()?.trim() ?: ""
         val tvType = if (isMoviePage) TvType.Movie else TvType.TvSeries
         val epNum = EpisodeProgressHelper.parseEpCountFromBadge(badgeText, isMovie = isMoviePage)
@@ -758,16 +772,18 @@ class XiaoPhimProvider : MainAPI() {
                     v.str("server_name"),
                     v.str("server_key")
                 ).joinToString(" ")
-                val m3u8 = normProto(v.str("link_m3u8"))
+                val rawM3u8 = normProto(v.str("link_m3u8"))
                 val embed = normProto(v.str("link_embed"))
+                val hasCleanEmbed = embed.isNotBlank() && !isSecure4kUrl(embed)
+                val m3u8 = if (hasPlayableNon4k && isSecure4kUrl(rawM3u8) && hasCleanEmbed) "" else rawM3u8
                 val vIsSecure4k = isSecure4kUrl(m3u8) || (m3u8.isBlank() && isSecure4kUrl(embed))
-                if (hasPlayableNon4k && vIsSecure4k) {
+                if (hasPlayableNon4k && vIsSecure4k && !hasCleanEmbed) {
                     continue
                 }
                 val sub = normProto(v.str("subtitle_url")).ifBlank { fallbackSub }
 
                 val isDub = isDubServer(hint)
-                val is4k = is4kServer(hint, m3u8)
+                val is4k = is4kServer(hint, m3u8.ifBlank { embed })
                 when {
                     is4k && isDub -> k4DubArr.addUniqueSource(seenK4Dub, vName, m3u8, embed, "")
                     is4k && !isDub -> k4SubArr.addUniqueSource(seenK4Sub, vName, m3u8, embed, sub)
@@ -777,19 +793,21 @@ class XiaoPhimProvider : MainAPI() {
             }
         }
 
-        val topKey = topM3u8.ifBlank { topEmbed }
-        val topIsSecure4k = isSecure4kUrl(topM3u8) || (topM3u8.isBlank() && isSecure4kUrl(topEmbed))
+        val topHasCleanEmbed = topEmbed.isNotBlank() && !isSecure4kUrl(topEmbed)
+        val effTopM3u8 = if (hasPlayableNon4k && isSecure4kUrl(topM3u8) && topHasCleanEmbed) "" else topM3u8
+        val topKey = effTopM3u8.ifBlank { topEmbed }
+        val topIsSecure4k = isSecure4kUrl(effTopM3u8) || (effTopM3u8.isBlank() && isSecure4kUrl(topEmbed))
         if (topKey.isNotBlank() &&
-            !(hasPlayableNon4k && topIsSecure4k) &&
+            !(hasPlayableNon4k && topIsSecure4k && !topHasCleanEmbed) &&
             !seenHdSub.contains(topKey) &&
             !seenHdDub.contains(topKey) &&
             !seenK4Sub.contains(topKey) &&
             !seenK4Dub.contains(topKey)
         ) {
-            if (is4kServer("", topM3u8)) {
-                k4SubArr.addUniqueSource(seenK4Sub, "Server 4K", topM3u8, topEmbed, fallbackSub)
+            if (is4kServer("", effTopM3u8.ifBlank { topEmbed })) {
+                k4SubArr.addUniqueSource(seenK4Sub, "Server 4K", effTopM3u8, topEmbed, fallbackSub)
             } else {
-                hdSubArr.addUniqueSource(seenHdSub, "Server Chính", topM3u8, topEmbed, fallbackSub)
+                hdSubArr.addUniqueSource(seenHdSub, "Server Chính", effTopM3u8, topEmbed, fallbackSub)
             }
         }
 
@@ -1035,7 +1053,15 @@ class XiaoPhimProvider : MainAPI() {
                 qHint == 720 -> Qualities.P720.value
                 qHint == 480 -> Qualities.P480.value
                 qHint == 360 -> Qualities.P360.value
-                else -> Qualities.P1080.value
+                else -> Qualities.Unknown.value
+            }
+        }
+
+        fun resolutionSortRank(label: String, url: String): Int {
+            if (is4kServer(label, url)) return 2160
+            return when (val q = resolutionFromHint(label, url)) {
+                0 -> 900
+                else -> q
             }
         }
 
@@ -1086,9 +1112,11 @@ class XiaoPhimProvider : MainAPI() {
             val src = sources.optJSONObject(i) ?: continue
             val label = src.str("name") ?: "Server ${i + 1}"
             val rawM3u8 = normalizeMediaUrl(src.str("m3u8"))
-            val embed = normalizeMediaUrl(src.str("embed"))
+            val rawEmbed = normalizeMediaUrl(src.str("embed"))
             val sub = normalizeMediaUrl(src.str("sub"))
-            val m3u8 = if (rawM3u8.isNotBlank()) {
+            val m3u8IsDirect = rawM3u8.isNotBlank() && isDirectStreamCandidate(rawM3u8)
+            val embed = if (rawEmbed.isNotBlank()) rawEmbed else if (rawM3u8.isNotBlank() && !m3u8IsDirect) rawM3u8 else ""
+            val m3u8 = if (m3u8IsDirect) {
                 resolveStreamVsmovPath(rawM3u8)
             } else {
                 val fromQuery = queryUrlRegex.find(embed)?.groupValues?.getOrNull(1)
@@ -1106,18 +1134,23 @@ class XiaoPhimProvider : MainAPI() {
             prepared.add(PreparedSource(label, m3u8, embed, sub))
         }
 
-        // Probe streamvsmov khi có server khác dự phòng hoặc có nhiều subdomain streamvsmov để tự đẩy host đang timeout/chết xuống dưới
+        // Probe streamvsmov khi có server khác dự phòng hoặc có nhiều subdomain streamvsmov; chọn URL độ phân giải cao nhất mỗi host làm mẫu
         val hasAltSource = prepared.any {
             val u = it.m3u8.ifBlank { it.embed }.lowercase()
             u.startsWith("http") && !u.contains("streamvsmov") && !isSecure4kUrl(u)
         }
         val hostSamples = LinkedHashMap<String, String>()
+        val hostSampleRanks = HashMap<String, Int>()
         val vsmovUrlsByHost = LinkedHashMap<String, MutableList<String>>()
         for (item in prepared) {
             val u = item.m3u8
             if (u.isBlank() || !u.contains("streamvsmov", ignoreCase = true)) continue
             val host = u.toHttpUrlOrNull()?.host?.lowercase() ?: continue
-            if (!hostSamples.containsKey(host)) hostSamples[host] = u
+            val rank = resolutionSortRank(item.label, u)
+            if (!hostSamples.containsKey(host) || rank > (hostSampleRanks[host] ?: -1)) {
+                hostSamples[host] = u
+                hostSampleRanks[host] = rank
+            }
             val list = vsmovUrlsByHost.getOrPut(host) { ArrayList() }
             if (!list.contains(u)) list.add(u)
         }
@@ -1189,7 +1222,7 @@ class XiaoPhimProvider : MainAPI() {
         val embedOnly = ArrayList<EmbedCandidate>()
         val seenEmbeds = HashSet<String>()
         val deferredLinks = ArrayList<DeferredLink>()
-        var hasHealthyM3u8 = false
+        var hasHighResM3u8 = false
 
         for (item in sourceList) {
             val label = item.label
@@ -1243,7 +1276,9 @@ class XiaoPhimProvider : MainAPI() {
                         )
                     ) {
                         found = true
-                        hasHealthyM3u8 = true
+                        if (is4kServer(label, m3u8) || resolutionFromHint(label, m3u8) >= 1080) {
+                            hasHighResM3u8 = true
+                        }
                     }
                 }
             } else if (embed.isNotBlank() && !isSecure4kUrl(embed) && seenEmbeds.add(embed)) {
@@ -1251,7 +1286,7 @@ class XiaoPhimProvider : MainAPI() {
             }
         }
 
-        if (!hasHealthyM3u8 && embedOnly.isNotEmpty()) {
+        if (!hasHighResM3u8 && embedOnly.isNotEmpty()) {
             val outcomes = embedOnly.amap { candidate ->
                 val embedUrl = candidate.embedUrl
                 if (embedUrl.contains("streamc", ignoreCase = true)) {
@@ -1268,7 +1303,8 @@ class XiaoPhimProvider : MainAPI() {
                     var probeRes: ProbeResult? = null
                     if (decUrl != null && inferLinkType(decUrl) == ExtractorLinkType.M3U8) {
                         probeRes = probeM3u8(decUrl, reqHeaders, checkFirstSegment = false)
-                        if (!probeRes.alive) {
+                        // Chỉ invalidate cache & retry khi lỗi cứng (401/403/404/410/non-M3U8), không hạ oan khi timeout
+                        if (!probeRes.alive && !probeRes.timedOut) {
                             StreamcDecryptor.invalidate(embedUrl)
                             val retried = withTimeoutOrNull(5_000L) {
                                 runCatching { StreamcDecryptor.resolve(http, embedUrl, cleanMainUrl) }.getOrNull()
@@ -1287,7 +1323,7 @@ class XiaoPhimProvider : MainAPI() {
                         }
                     }
 
-                    if (decUrl != null && (probeRes == null || probeRes.alive)) {
+                    if (decUrl != null && (probeRes == null || probeRes.alive || probeRes.timedOut)) {
                         return@amap EmbedOutcome(
                             label = candidate.label.ifBlank { "StreamC" },
                             embedUrl = embedUrl,
@@ -1326,7 +1362,7 @@ class XiaoPhimProvider : MainAPI() {
 
             val healthyEmbeds = outcomes
                 .filter { it.alive && !it.streamUrl.isNullOrBlank() }
-                .sortedByDescending { resolutionFromHint(it.label, it.streamUrl) }
+                .sortedByDescending { resolutionSortRank(it.label, it.streamUrl!!) }
             for (o in healthyEmbeds) {
                 if (emitDirectLink(
                         label = o.label,

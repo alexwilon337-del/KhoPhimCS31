@@ -60,6 +60,8 @@ object HlsStreamProxy {
     private const val MAX_IMAGE_PREFIX_SCAN_BYTES = 256 * 1024
     private const val PROBE_CACHE_TTL_MS = 10 * 60 * 1000L
     private const val PREFETCH_PARK_TIMEOUT_MS = 10_000L
+    private const val FALLBACK_PLAYLIST_TTL_MS = 30_000L
+    private const val PRIMARY_REPROBE_INTERVAL_MS = 90_000L
     private val ACTIVE_STREAM_BACKPRESSURE_BYTES: Long =
         if (maxHeapMb <= 192L) 2L * 1024L * 1024L else 3L * 1024L * 1024L
     private val PREFETCH_PARK_BYTES: Long =
@@ -76,6 +78,8 @@ object HlsStreamProxy {
     private val resolutionAttrRegex = Regex("""RESOLUTION=(\d+)x(\d+)""", RegexOption.IGNORE_CASE)
     private val bandwidthAttrRegex = Regex("""(?:^|[,:\s])BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
     private val avgBandwidthAttrRegex = Regex("""(?:^|[,:\s])AVERAGE-BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+    private val codecsAttrRegex = Regex("""(?:^|[,:\s])CODECS="([^"]+)"""", RegexOption.IGNORE_CASE)
+    private val frameRateAttrRegex = Regex("""(?:^|[,:\s])FRAME-RATE=([0-9.]+)""", RegexOption.IGNORE_CASE)
 
     private val sessionSeq = AtomicInteger(1)
     private val sessions = ConcurrentHashMap<Int, PlaylistSession>()
@@ -677,6 +681,15 @@ object HlsStreamProxy {
         var usingFallbackPlaylist: Boolean = false
 
         @Volatile
+        var hasMapTag: Boolean = false
+
+        @Volatile
+        var fallbackCachedAt: Long = 0L
+
+        @Volatile
+        var lastPrimaryRetryAt: Long = 0L
+
+        @Volatile
         var variantFallbackUrls: List<String> = emptyList()
 
         @Volatile
@@ -791,7 +804,7 @@ object HlsStreamProxy {
             ) {
                 val fbUrl = fallbackUrl ?: upstreamUrl
                 val fbParsed = parseMediaFallback(prefetchedFallbackPlaylist!!, fbUrl.toHttpUrlOrNull())
-                if (fbParsed.segUrls.size == session.segUrls.size) {
+                if (isFallbackCompatible(session, fbParsed)) {
                     session.fallbackSegUrls = fbParsed.segUrls
                     session.fallbackSegByteRanges = fbParsed.segByteRanges
                     session.fallbackAuxEntries = fbParsed.auxEntries
@@ -1022,8 +1035,10 @@ object HlsStreamProxy {
 
     private fun loadAndRewritePlaylist(session: PlaylistSession, prefetchLimit: Int = Int.MAX_VALUE): ByteArray? {
         val allowPrefetch = prefetchLimit > 0
+        val now = System.currentTimeMillis()
         session.rewrittenPlaylist?.let { cached ->
-            if (session.isVod || session.isMaster) {
+            val fallbackExpired = session.usingFallbackPlaylist && (now - session.fallbackCachedAt >= FALLBACK_PLAYLIST_TTL_MS)
+            if (!fallbackExpired && (session.isVod || session.isMaster)) {
                 if (session.segUrls.isNotEmpty() && allowPrefetch && session.highestServedIdx < 0) {
                     val initLimit = if (session.avgSegBytes.get() <= 0L) 1 else minOf(prefetchLimit, 2)
                     triggerPrefetch(session, -1, initLimit)
@@ -1032,61 +1047,83 @@ object HlsStreamProxy {
             }
         }
         val outBytes = synchronized(session.playlistLock) {
-            session.rewrittenPlaylist?.let { cached ->
-                if (session.isVod || session.isMaster) return@synchronized cached
+            val nowLocked = System.currentTimeMillis()
+            val existingCached = session.rewrittenPlaylist
+            val fallbackExpired = session.usingFallbackPlaylist && (nowLocked - session.fallbackCachedAt >= FALLBACK_PLAYLIST_TTL_MS)
+            if (existingCached != null && !fallbackExpired && (session.isVod || session.isMaster)) {
+                return@synchronized existingCached
             }
+            val prevHeaders = session.activePrimaryHeaders
+            val prevUsingFallback = session.usingFallbackPlaylist
             var finalResult = fetchPlaylistWithRetry(session.upstreamUrl, session.headers)
             var rawText = finalResult?.bytes?.toString(Charsets.UTF_8)
             if (finalResult != null && isUsableM3u8(rawText)) {
+                session.activePrimaryHeaders = session.headers
+                session.usingFallbackPlaylist = false
+                session.fallbackCachedAt = 0L
                 val seededBytes = seedPlaylistLocked(session, finalResult.finalUrl, rawText!!, allowPrefetch)
                 if (session.isMaster || session.segUrls.isNotEmpty()) {
                     return@synchronized seededBytes
                 }
+                session.activePrimaryHeaders = prevHeaders
+                session.usingFallbackPlaylist = prevUsingFallback
+            }
+            // Nếu playlist fallback cũ chỉ hết TTL mà nguồn chính vẫn lỗi, giữ lại bản cũ nếu chưa có gì tốt hơn
+            if (existingCached != null && fallbackExpired && !session.isMaster && session.segUrls.isNotEmpty()) {
+                session.fallbackCachedAt = nowLocked
+                return@synchronized existingCached
             }
             if (!session.fallbackUpstreamUrl.isNullOrBlank()) {
                 val fbRes = fetchPlaylistWithRetry(session.fallbackUpstreamUrl, session.fallbackHeaders)
                 val fbText = fbRes?.bytes?.toString(Charsets.UTF_8)
                 if (fbRes != null && isUsableM3u8(fbText)) {
-                    val prevHeaders = session.activePrimaryHeaders
                     session.activePrimaryHeaders = session.fallbackHeaders
                     session.usingFallbackPlaylist = true
+                    session.fallbackCachedAt = nowLocked
                     val seededBytes = seedPlaylistLocked(session, fbRes.finalUrl, fbText!!, allowPrefetch)
                     if (session.isMaster || session.segUrls.isNotEmpty()) {
                         return@synchronized seededBytes
                     }
                     session.activePrimaryHeaders = prevHeaders
-                    session.usingFallbackPlaylist = false
+                    session.usingFallbackPlaylist = prevUsingFallback
+                    session.fallbackCachedAt = 0L
                 }
             }
-            if (session.variantFallbackUrls.isNotEmpty()) {
-                for (vfUrl in session.variantFallbackUrls) {
-                    val vfRes = fetchRawBytes(vfUrl, session.activePrimaryHeaders)
-                    val vfText = vfRes.bytes?.toString(Charsets.UTF_8)
-                    if (isUsableM3u8(vfText)) {
-                        session.usingFallbackPlaylist = true
-                        val seededBytes = seedPlaylistLocked(session, vfRes.finalUrl, vfText!!, allowPrefetch)
-                        if (session.isMaster || session.segUrls.isNotEmpty()) {
-                            return@synchronized seededBytes
-                        }
-                        session.usingFallbackPlaylist = false
-                    }
-                }
-            }
+            // Ưu tiên mirror master cùng chất lượng cao trước khi hạ xuống các variant thấp hơn trên cùng host
             val masterFb = session.masterFallbackUrl
             if (!masterFb.isNullOrBlank() && masterFb != session.upstreamUrl) {
                 val fbHeaders = session.masterFallbackHeaders.ifEmpty { session.fallbackHeaders }
                 val fbRes = fetchPlaylistWithRetry(masterFb, fbHeaders)
                 val fbText = fbRes?.bytes?.toString(Charsets.UTF_8)
                 if (fbRes != null && isUsableM3u8(fbText)) {
-                    val prevHeaders = session.activePrimaryHeaders
                     session.activePrimaryHeaders = fbHeaders
                     session.usingFallbackPlaylist = true
+                    session.fallbackCachedAt = nowLocked
                     val seededBytes = seedPlaylistLocked(session, fbRes.finalUrl, fbText!!, allowPrefetch)
                     if (session.isMaster || session.segUrls.isNotEmpty()) {
                         return@synchronized seededBytes
                     }
                     session.activePrimaryHeaders = prevHeaders
-                    session.usingFallbackPlaylist = false
+                    session.usingFallbackPlaylist = prevUsingFallback
+                    session.fallbackCachedAt = 0L
+                }
+            }
+            if (session.variantFallbackUrls.isNotEmpty()) {
+                for (vfUrl in session.variantFallbackUrls) {
+                    val vfRes = fetchRawBytes(vfUrl, session.headers)
+                    val vfText = vfRes.bytes?.toString(Charsets.UTF_8)
+                    if (isUsableM3u8(vfText)) {
+                        session.activePrimaryHeaders = session.headers
+                        session.usingFallbackPlaylist = true
+                        session.fallbackCachedAt = nowLocked
+                        val seededBytes = seedPlaylistLocked(session, vfRes.finalUrl, vfText!!, allowPrefetch)
+                        if (session.isMaster || session.segUrls.isNotEmpty()) {
+                            return@synchronized seededBytes
+                        }
+                        session.activePrimaryHeaders = prevHeaders
+                        session.usingFallbackPlaylist = prevUsingFallback
+                        session.fallbackCachedAt = 0L
+                    }
                 }
             }
             null
@@ -1359,13 +1396,15 @@ object HlsStreamProxy {
         // 1. Master playlist (#EXT-X-STREAM-INF)
         if (rawText.contains("#EXT-X-STREAM-INF")) {
             session.isVod = false
-            session.isMaster = true
             data class MasterVariant(
                 val infLine: String,
                 val absUrl: String,
+                val isAudioOnly: Boolean,
                 val effectiveHeight: Int,
+                val rankHeight: Int,
                 val effectivePixels: Long,
-                val effectiveBandwidth: Long
+                val effectiveBandwidth: Long,
+                val frameRate: Double
             )
             val headerLines = ArrayList<String>(lines.size)
             val variants = ArrayList<MasterVariant>()
@@ -1405,26 +1444,55 @@ object HlsStreamProxy {
                     val resMatch = resolutionAttrRegex.find(inf)
                     val w = resMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
                     val h = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
-                    val hintH = resolutionFromHint(abs)
+                    val hintH = resolutionFromHint(null, abs)
                     val effH = if (h > 0) h else hintH
-                    val effPixels = if (w > 0 && h > 0) w.toLong() * h.toLong() else effH.toLong() * effH.toLong()
+                    val codecs = codecsAttrRegex.find(inf)?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
+                    val hasVideoCodec = codecs.isEmpty() || codecs.split(',').any { c ->
+                        val t = c.trim()
+                        t.startsWith("avc") || t.startsWith("hvc") || t.startsWith("hev") ||
+                            t.startsWith("dvh") || t.startsWith("dva") || t.startsWith("av01") ||
+                            t.startsWith("vp09") || t.startsWith("vp9") || t.startsWith("vp8") ||
+                            t.startsWith("mp4v")
+                    }
+                    val isAudioOnly = w == 0 && h == 0 && hintH == 0 && codecs.isNotEmpty() && !hasVideoCodec
                     val bw = bandwidthAttrRegex.find(inf)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
                     val avgBw = avgBandwidthAttrRegex.find(inf)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
-                    variants.add(MasterVariant(inf, abs, effH, effPixels, maxOf(bw, avgBw)))
+                    val effBw = if (avgBw > 0L) avgBw else bw
+                    val fps = frameRateAttrRegex.find(inf)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 0.0
+                    val rankH = when {
+                        effH > 0 -> effH
+                        isAudioOnly -> 0
+                        effBw >= 8_000_000L -> 2160
+                        effBw >= 2_500_000L -> 1080
+                        effBw >= 1_000_000L -> 720
+                        else -> 0
+                    }
+                    val effPixels = if (w > 0 && h > 0) {
+                        w.toLong() * h.toLong()
+                    } else if (rankH > 0) {
+                        (rankH.toLong() * 16L / 9L) * rankH.toLong()
+                    } else {
+                        0L
+                    }
+                    variants.add(MasterVariant(inf, abs, isAudioOnly, effH, rankH, effPixels, effBw, fps))
                     continue
                 }
                 headerLines.add(line)
             }
             if (variants.isEmpty()) {
+                session.isMaster = false
                 return headerLines.joinToString("\n")
             }
 
-            // Ưu tiên độ phân giải thực tế cao nhất (RESOLUTION / gợi ý URL) trước, sau đó mới xét BANDWIDTH để không bị kẹt ở bản 360p/480p/720p
-            val ranked = variants.sortedWith(
-                compareByDescending<MasterVariant> { it.effectiveHeight > 0 }
+            session.isMaster = true
+            val videoVariants = variants.filterNot { it.isAudioOnly }.ifEmpty { variants }
+            // Ưu tiên độ phân giải thực tế (tránh bản 480p gắn nhãn đè lên bản thiếu nhãn 8Mbps), dùng AVERAGE-BANDWIDTH và FRAME-RATE khi bằng nhau
+            val ranked = videoVariants.sortedWith(
+                compareByDescending<MasterVariant> { it.rankHeight }
+                    .thenByDescending { it.effectiveHeight > 0 }
                     .thenByDescending { it.effectivePixels }
-                    .thenByDescending { it.effectiveHeight }
                     .thenByDescending { it.effectiveBandwidth }
+                    .thenByDescending { it.frameRate }
             )
             val best = ranked.firstOrNull { it.absUrl != finalUrl } ?: ranked[0]
             val bestSid = registerSession(best.absUrl, session.activePrimaryHeaders)
@@ -1432,11 +1500,17 @@ object HlsStreamProxy {
             val fallbacks = ranked.map { it.absUrl }.filter { it != best.absUrl && it != finalUrl }.distinct()
             sessions[bestSid]?.let { child ->
                 child.variantFallbackUrls = fallbacks
-                if (!session.fallbackUpstreamUrl.isNullOrBlank() &&
-                    session.fallbackUpstreamUrl != session.upstreamUrl
-                ) {
+                val validMasterFb = !session.usingFallbackPlaylist &&
+                    !session.fallbackUpstreamUrl.isNullOrBlank() &&
+                    session.fallbackUpstreamUrl != session.upstreamUrl &&
+                    session.fallbackUpstreamUrl != finalUrl &&
+                    session.fallbackUpstreamUrl != best.absUrl
+                if (validMasterFb) {
                     child.masterFallbackUrl = session.fallbackUpstreamUrl
                     child.masterFallbackHeaders = session.fallbackHeaders
+                } else {
+                    child.masterFallbackUrl = null
+                    child.masterFallbackHeaders = emptyMap()
                 }
             }
 
@@ -1481,8 +1555,17 @@ object HlsStreamProxy {
     private data class ParsedFallbackPlaylist(
         val segUrls: List<String>,
         val segByteRanges: List<Pair<Long, Long>?>,
-        val auxEntries: List<AuxEntry>
+        val auxEntries: List<AuxEntry>,
+        val hasEncryption: Boolean = false,
+        val hasMapTag: Boolean = false,
+        val isFmp4: Boolean = false
     )
+
+    private fun isFallbackCompatible(session: PlaylistSession, fb: ParsedFallbackPlaylist): Boolean =
+        fb.segUrls.size == session.segUrls.size &&
+            fb.hasEncryption == session.hasEncryption &&
+            fb.hasMapTag == session.hasMapTag &&
+            fb.isFmp4 == session.isFmp4
 
     private fun parseByteRangeSpec(spec: String, defaultStart: Long?): Pair<Long, Long>? {
         val clean = spec.trim().trim('"')
@@ -1663,16 +1746,28 @@ object HlsStreamProxy {
         val ranges = ArrayList<Pair<Long, Long>?>(total)
         val auxList = ArrayList<AuxEntry>()
         val auxIndexMap = HashMap<String, Int>()
+        var anyFmp4 = parsed.hasMapTag
         for (sec in parsed.survivingSections) {
             for (seg in sec.segments) {
                 urls.add(seg.resolvedUri)
                 ranges.add(seg.byteRange)
+                val ext = segmentExtension(seg.resolvedUri, parsed.hasMapTag)
+                if (ext == "m4s" || ext == "mp4" || ext == "m4a" || ext == "m4v" || ext == "cmfv" || ext == "cmfa") {
+                    anyFmp4 = true
+                }
                 for (tag in seg.tags) {
                     rewriteAuxTagUri(tag, baseUrl, auxList, auxIndexMap, 0, 0)
                 }
             }
         }
-        return ParsedFallbackPlaylist(urls, ranges, auxList)
+        return ParsedFallbackPlaylist(
+            segUrls = urls,
+            segByteRanges = ranges,
+            auxEntries = auxList,
+            hasEncryption = rawTextHasKey(parsed.survivingSections),
+            hasMapTag = parsed.hasMapTag,
+            isFmp4 = anyFmp4
+        )
     }
 
     private fun rewriteMediaPlaylist(
@@ -1717,6 +1812,7 @@ object HlsStreamProxy {
 
         session.isVod = parsed.hasEndList
         session.isMaster = false
+        session.hasMapTag = parsed.hasMapTag
         session.isFmp4 = parsed.hasMapTag || fmp4List.any { it }
         session.hasEncryption = rawTextHasKey(survivingSections)
         session.auxEntries = auxList
@@ -1945,13 +2041,22 @@ object HlsStreamProxy {
         return rangePart.substringBefore('-').trim().toLongOrNull()?.takeIf { it >= 0L }
     }
 
-    private fun isFmp4BoxAt(bytes: ByteArray, length: Int, off: Int): Boolean {
-        if (off < 0 || off + 8 > length) return false
-        val size = ((bytes[off].toInt() and 0xFF) shl 24) or
-            ((bytes[off + 1].toInt() and 0xFF) shl 16) or
-            ((bytes[off + 2].toInt() and 0xFF) shl 8) or
-            (bytes[off + 3].toInt() and 0xFF)
-        if (size < 8 && size != 1) return false
+    private fun readBoxSize(bytes: ByteArray, length: Int, off: Int): Long {
+        if (off < 0 || off + 8 > length) return -1L
+        val s = ((bytes[off].toLong() and 0xFFL) shl 24) or
+            ((bytes[off + 1].toLong() and 0xFFL) shl 16) or
+            ((bytes[off + 2].toLong() and 0xFFL) shl 8) or
+            (bytes[off + 3].toLong() and 0xFFL)
+        if (s >= 8L) return s
+        if (s == 1L && off + 16 <= length) {
+            var ext = 0L
+            for (i in 8 until 16) ext = (ext shl 8) or (bytes[off + i].toLong() and 0xFFL)
+            return if (ext >= 16L) ext else -1L
+        }
+        return -1L
+    }
+
+    private fun isKnownFmp4TypeAt(bytes: ByteArray, off: Int): Boolean {
         val t0 = bytes[off + 4].toInt() and 0xFF
         val t1 = bytes[off + 5].toInt() and 0xFF
         val t2 = bytes[off + 6].toInt() and 0xFF
@@ -1962,6 +2067,23 @@ object HlsStreamProxy {
             (t0 == 'm'.code && t1 == 'o'.code && t2 == 'o'.code && t3 == 'v'.code) ||
             (t0 == 's'.code && t1 == 'i'.code && t2 == 'd'.code && t3 == 'x'.code) ||
             (t0 == 'e'.code && t1 == 'm'.code && t2 == 's'.code && t3 == 'g'.code)
+    }
+
+    private fun isFmp4BoxAt(bytes: ByteArray, length: Int, off: Int, strict: Boolean = false): Boolean {
+        if (off < 0 || off + 8 > length) return false
+        val size = readBoxSize(bytes, length, off)
+        if (size < 8L || !isKnownFmp4TypeAt(bytes, off)) return false
+        if (!strict) return true
+        val isFtyp = bytes[off + 4] == 'f'.code.toByte() && bytes[off + 5] == 't'.code.toByte() &&
+            bytes[off + 6] == 'y'.code.toByte() && bytes[off + 7] == 'p'.code.toByte()
+        if (isFtyp && size in 16L..256L) return true
+        // Nếu không phải ftyp rõ ràng thì kiểm tra hộp kế tiếp ngay sau box hiện tại để tránh khớp giả trong metadata ảnh
+        val nextOff = off + size
+        if (nextOff in (off + 8L)..(length - 8L)) {
+            val nextSize = readBoxSize(bytes, length, nextOff.toInt())
+            return nextSize >= 8L && isKnownFmp4TypeAt(bytes, nextOff.toInt())
+        }
+        return false
     }
 
     private fun isWebVttHeader(bytes: ByteArray, length: Int): Boolean {
@@ -1993,15 +2115,19 @@ object HlsStreamProxy {
             return PrefixScan(firstBuf, 0, 0, dummyImage = false, textError = false)
         }
 
-        if (!allowImageStrip) {
-            return PrefixScan(firstBuf, prefixLen, 0, dummyImage = false, textError = false)
+        if (!allowImageStrip || session.hasEncryption) {
+            val isImgEnc = session.hasEncryption && hasImageHeader(firstBuf, prefixLen)
+            val dummyEnc = isImgEnc && (prefixLen < 16384 || (upstreamLen in 1L..32768L))
+            val textErr = !session.hasEncryption && isTextErrorPayload(firstBuf, prefixLen, 0)
+            return PrefixScan(firstBuf, prefixLen, 0, dummyImage = dummyEnc, textError = textErr)
         }
 
         val prefixBytes: ByteArray
         var offset = 0
+        var hitEof = false
         val rawMediaAtZeroEarly = isTsSyncAt(firstBuf, prefixLen, 0) || isFmp4BoxAt(firstBuf, prefixLen, 0) || isWebVttHeader(firstBuf, prefixLen)
         if (!rawMediaAtZeroEarly && hasImageHeader(firstBuf, prefixLen)) {
-            offset = findMediaOffset(firstBuf, prefixLen, isFmp4Hint)
+            offset = findMediaOffset(firstBuf, prefixLen, isFmp4Hint, atEof = false)
             if (offset > 0) {
                 prefixBytes = firstBuf
             } else {
@@ -2016,15 +2142,18 @@ object HlsStreamProxy {
                     }
                     val stepRead = if (totalPrefix >= 65536) 16384 else 8192
                     val n = bodyStream.read(cap, totalPrefix, minOf(stepRead, cap.size - totalPrefix))
-                    if (n < 0) break
+                    if (n < 0) {
+                        hitEof = true
+                        break
+                    }
                     totalPrefix += n
                     if (totalPrefix >= nextCheck) {
-                        offset = findMediaOffset(cap, totalPrefix, isFmp4Hint)
+                        offset = findMediaOffset(cap, totalPrefix, isFmp4Hint, atEof = false)
                         if (offset > 0) break
                         nextCheck = totalPrefix + stepRead
                     }
                 }
-                if (offset == 0) offset = findMediaOffset(cap, totalPrefix, isFmp4Hint)
+                if (offset == 0) offset = findMediaOffset(cap, totalPrefix, isFmp4Hint, atEof = hitEof)
                 prefixBytes = cap
                 prefixLen = totalPrefix
             }
@@ -2034,8 +2163,7 @@ object HlsStreamProxy {
 
         val rawMediaAtZero = offset == 0 && (isTsSyncAt(prefixBytes, prefixLen, 0) || isFmp4BoxAt(prefixBytes, prefixLen, 0) || isWebVttHeader(prefixBytes, prefixLen))
         val isImg = !rawMediaAtZero && hasImageHeader(prefixBytes, prefixLen)
-        val dummyImage = offset == 0 && isImg &&
-            (!session.hasEncryption || prefixLen < 16384 || (upstreamLen in 1L..32768L))
+        val dummyImage = offset == 0 && isImg
         val textError = isTextErrorPayload(prefixBytes, prefixLen, offset)
         return PrefixScan(prefixBytes, prefixLen, offset, dummyImage, textError)
     }
@@ -2542,7 +2670,7 @@ object HlsStreamProxy {
             if (txt != null && txt.contains("#EXTM3U")) {
                 session.fallbackLookupAttempted = true
                 val parsed = parseMediaFallback(txt, res.finalUrl.toHttpUrlOrNull())
-                if (parsed.segUrls.size == session.segUrls.size) {
+                if (isFallbackCompatible(session, parsed)) {
                     session.fallbackSegUrls = parsed.segUrls
                     session.fallbackSegByteRanges = parsed.segByteRanges
                     session.fallbackAuxEntries = parsed.auxEntries
@@ -2572,7 +2700,13 @@ object HlsStreamProxy {
         val primaryBr = session.segByteRanges.getOrNull(idx)
         val isFmp4 = session.segIsFmp4.getOrNull(idx) ?: session.isFmp4
         val canUseMirror = !session.usingFallbackPlaylist && !session.fallbackUpstreamUrl.isNullOrBlank()
-        val useFallbackFirst = canUseMirror && session.preferFallback.get()
+        val nowMs = System.currentTimeMillis()
+        val reprobePrimary = canUseMirror && session.preferFallback.get() &&
+            (nowMs - session.lastPrimaryRetryAt >= PRIMARY_REPROBE_INTERVAL_MS)
+        if (reprobePrimary) {
+            session.lastPrimaryRetryAt = nowMs
+        }
+        val useFallbackFirst = canUseMirror && session.preferFallback.get() && !reprobePrimary
         val existingFbUrl = if (useFallbackFirst) ensureFallbackSegUrls(session).getOrNull(idx) else null
         val existingFbBr = if (useFallbackFirst) session.fallbackSegByteRanges.getOrNull(idx) else null
 
@@ -2595,7 +2729,10 @@ object HlsStreamProxy {
         val startedAtMs = System.currentTimeMillis()
         val firstOutcome = attemptStreamUrl(session, idx, firstUrl, firstHeaders, firstBr, isFmp4, pending, isUrgent)
         if (firstOutcome == AttemptOutcome.SUCCESS) {
-            if (firstIsPrimary) session.consecutivePrimaryFailures.set(0)
+            if (firstIsPrimary) {
+                session.consecutivePrimaryFailures.set(0)
+                if (reprobePrimary) session.preferFallback.set(false)
+            }
             return
         }
         if (pending.cancelled.get()) {
@@ -2623,6 +2760,7 @@ object HlsStreamProxy {
                         if (firstOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER ||
                             session.consecutivePrimaryFailures.incrementAndGet() >= FALLBACK_AFTER_FAILS
                         ) {
+                            session.lastPrimaryRetryAt = System.currentTimeMillis()
                             session.preferFallback.set(true)
                         }
                         return
@@ -2920,7 +3058,14 @@ object HlsStreamProxy {
             isRiffWebp
     }
 
-    private fun isTsSyncAt(bytes: ByteArray, length: Int, off: Int): Boolean {
+    private fun isTsSyncAt(bytes: ByteArray, length: Int, off: Int, requireThree: Boolean = false): Boolean {
+        if (requireThree) {
+            if (off + 564 >= length) return false
+            return bytes[off] == 0x47.toByte() &&
+                bytes[off + 188] == 0x47.toByte() &&
+                bytes[off + 376] == 0x47.toByte() &&
+                bytes[off + 564] == 0x47.toByte()
+        }
         if (off + 188 >= length) return false
         if (bytes[off] != 0x47.toByte() || bytes[off + 188] != 0x47.toByte()) return false
         val ok3 = off + 376 >= length || bytes[off + 376] == 0x47.toByte()
@@ -2931,15 +3076,22 @@ object HlsStreamProxy {
     /**
      * Tìm vị trí bắt đầu luồng MPEG-TS hoặc fMP4 thật sau header ảnh giả (PNG/GIF/JPG/WebP) mà không copy mảng byte.
      */
-    private fun findMediaOffset(bytes: ByteArray, length: Int = bytes.size, isFmp4Hint: Boolean = false): Int {
+    private fun findMediaOffset(
+        bytes: ByteArray,
+        length: Int = bytes.size,
+        isFmp4Hint: Boolean = false,
+        atEof: Boolean = false
+    ): Int {
         if (length < 384 || !hasImageHeader(bytes, length)) return 0
 
-        val limit = minOf(MAX_IMAGE_PREFIX_SCAN_BYTES, length - 188 - 1)
-        for (off in 8..limit) {
-            if (isTsSyncAt(bytes, length, off)) {
+        val tsLimit = if (atEof) minOf(MAX_IMAGE_PREFIX_SCAN_BYTES, length - 188 - 1) else minOf(MAX_IMAGE_PREFIX_SCAN_BYTES, length - 564 - 1)
+        val fmp4Limit = minOf(MAX_IMAGE_PREFIX_SCAN_BYTES, length - 16)
+        val maxLimit = maxOf(tsLimit, if (isFmp4Hint) fmp4Limit else 0)
+        for (off in 8..maxLimit) {
+            if (off <= tsLimit && isTsSyncAt(bytes, length, off, requireThree = !atEof)) {
                 return off
             }
-            if (isFmp4Hint && isFmp4BoxAt(bytes, length, off)) {
+            if (isFmp4Hint && off <= fmp4Limit && isFmp4BoxAt(bytes, length, off, strict = true)) {
                 return off
             }
         }

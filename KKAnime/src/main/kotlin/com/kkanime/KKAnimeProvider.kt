@@ -156,6 +156,7 @@ class KKAnimeProvider : MainAPI() {
     }
 
     private fun resolutionSortRank(qHint: Int): Int = when (qHint) {
+        4320 -> 4320
         2160 -> 2160
         1440 -> 1440
         1080 -> 1080
@@ -164,21 +165,24 @@ class KKAnimeProvider : MainAPI() {
     }
 
     private fun qualityFromHint(qHint: Int): Int = when (qHint) {
-        2160 -> Qualities.P2160.value
+        4320, 2160 -> Qualities.P2160.value
         1440 -> 1440
         1080 -> Qualities.P1080.value
         720 -> Qualities.P720.value
         480 -> Qualities.P480.value
         360 -> Qualities.P360.value
-        else -> Qualities.P1080.value
+        else -> Qualities.Unknown.value
     }
 
     private fun mirrorPairKey(url: String, qHint: Int): String? {
+        if (qHint <= 0) return null
         val parsed = url.toHttpUrlOrNull() ?: return null
         val path = parsed.encodedPath
         if (path.length <= 16) return null
-        val lower = path.lowercase()
-        if (lower == "/index.m3u8" || lower == "/playlist.m3u8" || lower == "/master.m3u8") return null
+        val fileName = path.substringAfterLast('/').lowercase()
+        if (fileName == "index.m3u8" || fileName == "playlist.m3u8" || fileName == "master.m3u8" || fileName == "video.m3u8") {
+            return null
+        }
         val querySig = parsed.encodedQuery.orEmpty()
         return "$qHint|$path|$querySig"
     }
@@ -416,7 +420,7 @@ class KKAnimeProvider : MainAPI() {
         }
 
         val resolvedList = ArrayList<ResolvedLink>()
-        val embedOnly = LinkedHashSet<String>()
+        val embedOnly = LinkedHashMap<String, String>() // embedUrl -> serverName
         val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
         val mainOrigin = mainUrl.trimEnd('/')
 
@@ -426,23 +430,30 @@ class KKAnimeProvider : MainAPI() {
             val embed = normalizeStreamUrl(obj.str("embed") ?: obj.str("link_embed"), mainUrl)
 
             if (m3u8 != null) {
-                val playerOrigin = embed?.let { originOf(it) } ?: mainOrigin
-                val reqReferer = "$playerOrigin/"
-                val reqHeaders = mapOf(
-                    "User-Agent" to CHROME_UA,
-                    "Referer" to reqReferer,
-                    "Origin" to playerOrigin
-                )
-                resolvedList.add(
-                    ResolvedLink(
-                        label = "$name • $serverName",
-                        streamUrl = m3u8,
-                        referer = reqReferer,
-                        headers = reqHeaders,
-                        type = detectLinkType(m3u8),
-                        qHint = resolutionFromHint(serverName, m3u8)
+                if (m3u8.contains("streamc", ignoreCase = true) && !m3u8.contains(".m3u8", ignoreCase = true)) {
+                    embedOnly.putIfAbsent(m3u8, serverName)
+                } else {
+                    val playerOrigin = embed?.let { originOf(it) } ?: mainOrigin
+                    val reqReferer = "$playerOrigin/"
+                    val reqHeaders = mapOf(
+                        "User-Agent" to CHROME_UA,
+                        "Referer" to reqReferer,
+                        "Origin" to playerOrigin
                     )
-                )
+                    resolvedList.add(
+                        ResolvedLink(
+                            label = "$name • $serverName",
+                            streamUrl = m3u8,
+                            referer = reqReferer,
+                            headers = reqHeaders,
+                            type = detectLinkType(m3u8),
+                            qHint = resolutionFromHint(serverName, m3u8)
+                        )
+                    )
+                    if (embed != null && !embed.contains("secure-play/media4k", ignoreCase = true)) {
+                        embedOnly.putIfAbsent(embed, serverName)
+                    }
+                }
             } else if (embed != null) {
                 val directFromEmbed = extractDirectUrlFromEmbed(embed)
                 if (directFromEmbed != null) {
@@ -463,16 +474,16 @@ class KKAnimeProvider : MainAPI() {
                         )
                     )
                 } else {
-                    embedOnly.add(embed)
+                    embedOnly.putIfAbsent(embed, serverName)
                 }
             }
         }
 
-        // If no direct streams exist, try resolving any streamc embeds before falling back to loadExtractor
-        if (resolvedList.isEmpty() && embedOnly.any { it.contains("streamc", ignoreCase = true) }) {
-            val streamcResolved = embedOnly
-                .filter { it.contains("streamc", ignoreCase = true) }
-                .amap { embedUrl ->
+        val hasHighResDirect = resolvedList.any { it.qHint >= 1080 }
+        val streamcEmbeds = embedOnly.entries.filter { it.key.contains("streamc", ignoreCase = true) }
+        if (!hasHighResDirect && streamcEmbeds.isNotEmpty()) {
+            val streamcResolved = streamcEmbeds
+                .amap { (embedUrl, srvName) ->
                     val raw = try {
                         StreamcDecryptor.resolve(http, embedUrl, mainUrl)
                     } catch (e: CancellationException) {
@@ -488,12 +499,12 @@ class KKAnimeProvider : MainAPI() {
                         "Origin" to embedOrigin
                     )
                     ResolvedLink(
-                        label = "$name • StreamC",
+                        label = "$name • ${srvName.ifBlank { "StreamC" }}",
                         streamUrl = streamUrl,
                         referer = embedUrl,
                         headers = reqHeaders,
                         type = detectLinkType(streamUrl),
-                        qHint = resolutionFromHint(name, streamUrl)
+                        qHint = resolutionFromHint(srvName, streamUrl)
                     )
                 }
                 .filterNotNull()
@@ -534,6 +545,7 @@ class KKAnimeProvider : MainAPI() {
 
         var found = false
         var prewarmed = false
+        var hasHighResEmitted = false
         for (resolved in dedupedLinks) {
             val isM3u8 = resolved.type == ExtractorLinkType.M3U8
             val shouldPrewarm = !isCasting && isM3u8 && !prewarmed
@@ -565,9 +577,11 @@ class KKAnimeProvider : MainAPI() {
                 }
             )
             found = true
+            if (resolved.qHint >= 1080) hasHighResEmitted = true
         }
-        if (!found && embedOnly.isNotEmpty()) {
-            val extResults = embedOnly.toList().amap { embedUrl ->
+        val nonStreamcEmbeds = embedOnly.keys.filterNot { it.contains("streamc", ignoreCase = true) }
+        if (!hasHighResEmitted && nonStreamcEmbeds.isNotEmpty()) {
+            val extResults = nonStreamcEmbeds.amap { embedUrl ->
                 try {
                     withTimeoutOrNull(8_000L) {
                         loadExtractor(embedUrl, "$mainUrl/", safeSubtitleCallback, safeCallback)

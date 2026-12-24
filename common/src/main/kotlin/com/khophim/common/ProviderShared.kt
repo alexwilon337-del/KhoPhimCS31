@@ -27,31 +27,67 @@ const val CHROME_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-private val resolution4kRegex = Regex("""(?:^|[^a-z0-9])(?:4k|2160p?|uhd|\d{4}x2160)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
-private val resolution2kRegex = Regex("""(?:^|[^a-z0-9])(?:2k|1440p?|qhd|\d{4}x1440)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
-private val resolution1080Regex = Regex("""(?:^|[^a-z0-9])(?:1080p?|fhd|full\s*hd|\d{4}x1080)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
-private val resolution720Regex = Regex("""(?:^|[^a-z0-9])(?:720p?|\d{3,4}x720)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
-private val resolution480Regex = Regex("""(?:^|[^a-z0-9])(?:480p?|sd|\d{3,4}x480)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
-private val resolution360Regex = Regex("""(?:^|[^a-z0-9])(?:360p?|\d{3,4}x360)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+private const val RES_END = """(?:p?(?:24|25|30|48|50|60|120)?(?:$|[^a-z0-9])|p(?:8|10|12)bit(?:$|[^a-z0-9]))"""
+private val resolution8kRegex = Regex("""(?:^|[^a-z0-9])(?:8k|4320$RES_END|\d{4}x4320(?:$|[^a-z0-9]))""", RegexOption.IGNORE_CASE)
+private val resolution4kRegex = Regex("""(?:^|[^a-z0-9])(?:4k(?:24|25|30|50|60|120)?(?:$|[^a-z0-9])|uhd(?:4k)?(?:$|[^a-z0-9])|2160$RES_END|\d{4}x2160(?:$|[^a-z0-9])|3840x1[5-9]\d\d(?:$|[^a-z0-9])|4096x(?:1[6-9]\d\d|2\d\d\d)(?:$|[^a-z0-9]))""", RegexOption.IGNORE_CASE)
+private val resolution2kRegex = Regex("""(?:^|[^a-z0-9])(?:2k(?:24|25|30|50|60|120)?(?:$|[^a-z0-9])|w?qhd(?:$|[^a-z0-9])|1440$RES_END|2560x(?:10[5-9]\d|1[1-4]\d\d)(?:$|[^a-z0-9])|\d{4}x1440(?:$|[^a-z0-9]))""", RegexOption.IGNORE_CASE)
+private val resolution1080Regex = Regex("""(?:^|[^a-z0-9])(?:(?:fhd|full\s*hd)(?:1080)?(?:$|[^a-z0-9])|1080$RES_END|1920x(?:8\d\d|9\d\d|10\d\d)(?:$|[^a-z0-9])|\d{4}x1080(?:$|[^a-z0-9]))""", RegexOption.IGNORE_CASE)
+private val resolution720Regex = Regex("""(?:^|[^a-z0-9])(?:hd720(?:$|[^a-z0-9])|720$RES_END|1280x(?:5\d\d|6\d\d|7[0-2]\d)(?:$|[^a-z0-9])|\d{3,4}x720(?:$|[^a-z0-9]))""", RegexOption.IGNORE_CASE)
+private val resolution480Regex = Regex("""(?:^|[^a-z0-9])(?:480$RES_END|\d{3,4}x480(?:$|[^a-z0-9]))""", RegexOption.IGNORE_CASE)
+private val resolutionSdLabelRegex = Regex("""(?:^|[^a-z0-9])sd(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+private val resolution360Regex = Regex("""(?:^|[^a-z0-9])(?:360$RES_END|\d{3,4}x360(?:$|[^a-z0-9]))""", RegexOption.IGNORE_CASE)
 
-/** Nhận diện nguồn 4K/2160p/UHD theo biên từ để không bắt nhầm mã hash ngẫu nhiên (vd: `tH4K74AQ`). */
-fun is4kHint(label: String?, url: String? = null): Boolean =
-    (!label.isNullOrBlank() && resolution4kRegex.containsMatchIn(label)) ||
-        (!url.isNullOrBlank() && resolution4kRegex.containsMatchIn(url))
+private val urlStripHostQueryRegex = Regex("""^https?://[^/?#]+""", RegexOption.IGNORE_CASE)
+private val base64TokenSegmentRegex = Regex("""[A-Za-z0-9_-]{24,}""")
 
-/** Suy đoán độ phân giải (2160/1440/1080/720/480/360 hoặc 0 nếu chưa rõ) theo biên từ từ nhãn/URL. */
-fun resolutionFromHint(label: String?, url: String? = null): Int {
-    val l = label.orEmpty()
-    val u = url.orEmpty()
+private fun urlPathForHint(url: String?): String {
+    if (url.isNullOrBlank()) return ""
+    val noQuery = url.substringBefore('?').substringBefore('#')
+    val path = urlStripHostQueryRegex.replace(noQuery, "")
+    // Bỏ qua các token dài giống base64/hash để tránh khớp nhầm `_4k_` hoặc `-sd-` ngẫu nhiên
+    return path.split('/').filter { seg ->
+        seg.isNotEmpty() && !base64TokenSegmentRegex.matches(seg.substringBefore('.'))
+    }.joinToString("/")
+}
+
+private fun matchResolutionText(text: String, allowBareSd: Boolean): Int {
+    if (text.isBlank()) return 0
     return when {
-        is4kHint(l, u) -> 2160
-        resolution2kRegex.containsMatchIn(l) || resolution2kRegex.containsMatchIn(u) -> 1440
-        resolution1080Regex.containsMatchIn(l) || resolution1080Regex.containsMatchIn(u) -> 1080
-        resolution720Regex.containsMatchIn(l) || resolution720Regex.containsMatchIn(u) -> 720
-        resolution480Regex.containsMatchIn(l) || resolution480Regex.containsMatchIn(u) -> 480
-        resolution360Regex.containsMatchIn(l) || resolution360Regex.containsMatchIn(u) -> 360
+        resolution8kRegex.containsMatchIn(text) -> 4320
+        resolution4kRegex.containsMatchIn(text) -> 2160
+        resolution2kRegex.containsMatchIn(text) -> 1440
+        resolution1080Regex.containsMatchIn(text) -> 1080
+        resolution720Regex.containsMatchIn(text) -> 720
+        resolution480Regex.containsMatchIn(text) -> 480
+        allowBareSd && resolutionSdLabelRegex.containsMatchIn(text) -> 480
+        resolution360Regex.containsMatchIn(text) -> 360
         else -> 0
     }
+}
+
+/** Nhận diện nguồn 4K/2160p/UHD/8K theo biên từ (tránh khớp host/query/hash ngẫu nhiên). */
+fun is4kHint(label: String?, url: String? = null): Boolean {
+    val l = label.orEmpty()
+    if (l.isNotBlank()) {
+        if (resolution8kRegex.containsMatchIn(l) || resolution4kRegex.containsMatchIn(l)) return true
+        // Nếu label đã chỉ rõ độ phân giải thấp hơn thì không để URL ghi đè thành 4K
+        if (matchResolutionText(l, allowBareSd = true) > 0) return false
+    }
+    val uPath = urlPathForHint(url)
+    return uPath.isNotEmpty() && (resolution8kRegex.containsMatchIn(uPath) || resolution4kRegex.containsMatchIn(uPath))
+}
+
+/** Suy đoán độ phân giải (4320/2160/1440/1080/720/480/360 hoặc 0 nếu chưa rõ); ưu tiên label trước path URL. */
+fun resolutionFromHint(label: String?, url: String? = null): Int {
+    val fromLabel = matchResolutionText(label.orEmpty(), allowBareSd = true)
+    if (fromLabel > 0) return fromLabel
+    val uPath = urlPathForHint(url)
+    if (uPath.isEmpty()) return 0
+    // Tên file ở cuối path ưu tiên hơn tên thư mục (vd: /1080/chunk_480p.m3u8 -> 480)
+    val fileName = uPath.substringAfterLast('/')
+    val fromFile = matchResolutionText(fileName, allowBareSd = false)
+    if (fromFile > 0) return fromFile
+    return matchResolutionText(uPath, allowBareSd = false)
 }
 
 /** Đọc chuỗi JSON an toàn, lọc bỏ rỗng và giá trị `"null"`. */

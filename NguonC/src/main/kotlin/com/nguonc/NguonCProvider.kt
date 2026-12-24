@@ -140,6 +140,7 @@ class NguonCProvider : MainAPI() {
     }
 
     private fun resolutionSortRank(qHint: Int): Int = when (qHint) {
+        4320 -> 4320
         2160 -> 2160
         1440 -> 1440
         1080 -> 1080
@@ -148,21 +149,24 @@ class NguonCProvider : MainAPI() {
     }
 
     private fun qualityFromHint(qHint: Int): Int = when (qHint) {
-        2160 -> Qualities.P2160.value
+        4320, 2160 -> Qualities.P2160.value
         1440 -> 1440
         1080 -> Qualities.P1080.value
         720 -> Qualities.P720.value
         480 -> Qualities.P480.value
         360 -> Qualities.P360.value
-        else -> Qualities.P1080.value
+        else -> Qualities.Unknown.value
     }
 
     private fun mirrorPairKey(url: String, qHint: Int): String? {
+        if (qHint <= 0) return null
         val parsed = url.toHttpUrlOrNull() ?: return null
         val path = parsed.encodedPath
         if (path.length <= 16) return null
-        val lower = path.lowercase()
-        if (lower == "/index.m3u8" || lower == "/playlist.m3u8" || lower == "/master.m3u8") return null
+        val fileName = path.substringAfterLast('/').lowercase()
+        if (fileName == "index.m3u8" || fileName == "playlist.m3u8" || fileName == "master.m3u8" || fileName == "video.m3u8") {
+            return null
+        }
         val querySig = parsed.encodedQuery.orEmpty()
         return "$qHint|$path|$querySig"
     }
@@ -681,13 +685,26 @@ class NguonCProvider : MainAPI() {
             return StreamcResolution(first, null)
         }
 
-        val probe = try {
+        var probe = try {
             probePlaylistForStreamc(first, embedHeaders)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             // Transient timeout/network error: keep resolved URL so HlsStreamProxy can retry
             return StreamcResolution(first, null)
+        }
+
+        if (probe.first == 403) {
+            val bareProbe = try {
+                probePlaylistForStreamc(first, mapOf("User-Agent" to CHROME_UA))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            if (bareProbe != null && bareProbe.first in 200..299 && bareProbe.second?.contains("#EXTM3U") == true) {
+                probe = bareProbe
+            }
         }
 
         val (code, bodyText, finalUrl) = probe
@@ -852,6 +869,7 @@ class NguonCProvider : MainAPI() {
 
         var found = false
         var prewarmed = false
+        var hasHighResEmitted = false
         for (resolved in dedupedLinks) {
             val isM3u8 = resolved.type == ExtractorLinkType.M3U8
             val shouldPrewarm = !isCasting && isM3u8 && !prewarmed
@@ -885,9 +903,10 @@ class NguonCProvider : MainAPI() {
                 }
             )
             found = true
+            if (resolved.qHint >= 1080) hasHighResEmitted = true
         }
 
-        if (!found && embedOnly.isNotEmpty()) {
+        if (!hasHighResEmitted && embedOnly.isNotEmpty()) {
             val extResults = embedOnly.amap { embedUrl ->
                 try {
                     withTimeoutOrNull(8_000L) {
