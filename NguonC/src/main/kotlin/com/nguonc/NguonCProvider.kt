@@ -41,6 +41,7 @@ class NguonCProvider : MainAPI() {
         TvType.Movie,
         TvType.TvSeries,
         TvType.Anime,
+        TvType.AnimeMovie,
         TvType.AsianDrama
     )
 
@@ -158,40 +159,48 @@ class NguonCProvider : MainAPI() {
         else -> Qualities.Unknown.value
     }
 
+    private val genericM3u8Names = setOf(
+        "index.m3u8", "playlist.m3u8", "master.m3u8", "video.m3u8",
+        "chunklist.m3u8", "manifest.m3u8", "hls.m3u8", "stream.m3u8",
+        "media.m3u8", "prog_index.m3u8", "variant.m3u8",
+        "master_playlist.m3u8", "playlist_dvr.m3u8"
+    )
+
     private fun mirrorPairKey(url: String, qHint: Int): String? {
         if (qHint <= 0) return null
         val parsed = url.toHttpUrlOrNull() ?: return null
         val path = parsed.encodedPath
         if (path.length <= 16) return null
         val fileName = path.substringAfterLast('/').lowercase()
-        if (fileName == "index.m3u8" || fileName == "playlist.m3u8" || fileName == "master.m3u8" || fileName == "video.m3u8") {
+        if (fileName in genericM3u8Names) {
             return null
         }
         val querySig = parsed.encodedQuery.orEmpty()
         return "$qHint|$path|$querySig"
     }
 
+    private suspend fun fetchApiJson(path: String): Pair<Int, JSONObject?> {
+        val resp = http.get("${mainUrl.trimEnd('/')}$path", headers = apiHeaders, timeout = 8L)
+        val text = resp.text.removePrefix("\uFEFF").trim()
+        if (resp.code == 404 && text.startsWith("{")) {
+            return 404 to null
+        }
+        if (resp.code !in 200..299 || !text.startsWith("{")) {
+            throw IllegalStateException("HTTP ${resp.code}")
+        }
+        return resp.code to JSONObject(text)
+    }
+
     // Gọi API, lỗi thì thử cập nhật domain từ domains.json rồi thử lại 1 lần
     private suspend fun apiGet(path: String): JSONObject? {
-        suspend fun fetchOnce(): Pair<Int, JSONObject?> {
-            val resp = http.get("$mainUrl$path", headers = apiHeaders, timeout = 8L)
-            val text = resp.text.trim()
-            if (resp.code == 404 && text.startsWith("{")) {
-                return 404 to null
-            }
-            if (resp.code !in 200..299 || !text.startsWith("{")) {
-                throw IllegalStateException("HTTP ${resp.code}")
-            }
-            return resp.code to JSONObject(text)
-        }
         return try {
-            fetchOnce().second
+            fetchApiJson(path).second
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             ensureDomain(force = true)
             try {
-                fetchOnce().second
+                fetchApiJson(path).second
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -233,19 +242,23 @@ class NguonCProvider : MainAPI() {
     private suspend fun resolveMeta(
         movie: JSONObject,
         fallbackCasts: List<String>,
-        isAnime: Boolean
+        isAnime: Boolean,
+        isSingleMovie: Boolean = false
     ): ResolvedMeta {
         val origName = movie.str("original_name")
         val tmdbObj = movie.optJSONObject("tmdb")
-        val tmdbId = tmdbObj?.optInt("id", 0) ?: 0
+        val tmdbId = tmdbObj?.optInt("id", 0)?.takeIf { it > 0 }
+            ?: tmdbObj?.str("id")?.toIntOrNull()?.takeIf { it > 0 }
+            ?: 0
         val tmdbType = tmdbObj?.str("type")?.lowercase()
         val imdbId = movie.optJSONObject("imdb")?.str("id")?.takeIf { it.startsWith("tt") }
+        val isMovieMeta = tmdbType == "movie" || (tmdbType.isNullOrEmpty() && isSingleMovie)
         val (actors, animeIds) = coroutineScope {
             val castJob = async {
                 TmdbCreditsHelper.fetchCast(
                     http = http,
                     tmdbId = tmdbId,
-                    isMovie = (tmdbType == "movie"),
+                    isMovie = isMovieMeta,
                     fallbackNames = fallbackCasts
                 )
             }
@@ -285,10 +298,11 @@ class NguonCProvider : MainAPI() {
     }
 
     private fun stripHtml(s: String): String {
-        return s.replace(Regex("<[^>]*>"), "")
-            .replace("&nbsp;", " ")
-            .replace("&amp;", "&")
-            .trim()
+        return if (s.contains('<') || s.contains('&')) {
+            org.jsoup.Jsoup.parse(s).text().trim()
+        } else {
+            s.trim()
+        }
     }
 
     private suspend fun toSearchResponse(item: JSONObject): SearchResponse? {
@@ -308,7 +322,7 @@ class NguonCProvider : MainAPI() {
             isMovie = (total <= 1 && rawEp.contains("full", ignoreCase = true))
         ) ?: if (rawEp.contains("full", ignoreCase = true) && total <= 1) total else null
 
-        return newAnimeSearchResponse(title, "$mainUrl/phim/$slug", TvType.Anime) {
+        return newAnimeSearchResponse(title, "${mainUrl.trimEnd('/')}/phim/$slug", TvType.Anime) {
             this.posterUrl = poster
             addDubStatus(
                 hasDub,
@@ -323,6 +337,8 @@ class NguonCProvider : MainAPI() {
         val cur = (item.str("current_episode") ?: "").lowercase()
         if (cur.contains("hoàn tất") || cur.contains("hoan tat") ||
             cur.contains("hoàn thành") || cur.contains("hoan thanh") ||
+            cur.contains("trailer") || cur.contains("sắp chiếu") || cur.contains("sap chieu") ||
+            cur.contains("teaser") || cur.contains("preview") ||
             cur.contains("full") || Regex("""\bend\b""").containsMatchIn(cur)
         ) {
             return false
@@ -334,7 +350,7 @@ class NguonCProvider : MainAPI() {
             return pairCur < pairTotal
         }
         val total = EpisodeProgressHelper.parsePositiveInt(item.opt("total_episodes")) ?: 0
-        val epNum = pairCur ?: Regex("\\d+").find(cur)?.value?.toIntOrNull()
+        val epNum = pairCur ?: EpisodeProgressHelper.parseEpCountFromBadge(cur)
         if (total > 1) return epNum == null || epNum < total
         return cur.contains("tập", ignoreCase = true) || cur.contains("tap", ignoreCase = true)
     }
@@ -364,6 +380,7 @@ class NguonCProvider : MainAPI() {
             val results = ArrayList<SearchResponse>()
             val seenUrls = HashSet<String>()
             var hasMore = false
+            var highestPage = -1
             for ((p, json) in pageResponses) {
                 if (json == null) continue
                 val arr = json.optJSONArray("items")
@@ -378,7 +395,8 @@ class NguonCProvider : MainAPI() {
                     }
                 }
                 val paginate = json.optJSONObject("paginate")
-                if (paginate != null) {
+                if (paginate != null && p >= highestPage) {
+                    highestPage = p
                     hasMore = paginate.optInt("current_page", p) < paginate.optInt("total_page", p)
                 }
             }
@@ -405,7 +423,9 @@ class NguonCProvider : MainAPI() {
     // ---------- Tìm kiếm ----------
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val keyword = URLEncoder.encode(query, "UTF-8")
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) return emptyList()
+        val keyword = URLEncoder.encode(cleanQuery, "UTF-8")
         val json = apiGet("/api/films/search?keyword=$keyword") ?: return emptyList()
         return PageDeduplicator.dedupeList(parseItems(json))
     }
@@ -420,7 +440,7 @@ class NguonCProvider : MainAPI() {
 
         val title = movie.str("name") ?: return null
         val poster = fixUrlNull(movie.str("thumb_url") ?: movie.str("poster_url"))
-        val background = fixUrlNull(movie.str("poster_url"))
+        val background = fixUrlNull(movie.str("poster_url") ?: movie.str("thumb_url"))
         val plot = movie.str("description")?.let { stripHtml(it) }
         val totalEpisodes = EpisodeProgressHelper.parsePositiveInt(movie.opt("total_episodes")) ?: 0
         val langText = (movie.str("language") ?: "").lowercase()
@@ -431,7 +451,7 @@ class NguonCProvider : MainAPI() {
 
         // Năm + thể loại + định dạng + quốc gia
         var year: Int? = movie.str("year")?.toIntOrNull()
-        var formatName = ""
+        val formats = ArrayList<String>()
         val tags = ArrayList<String>()
         val countries = ArrayList<String>()
         val category = movie.optJSONObject("category")
@@ -445,8 +465,8 @@ class NguonCProvider : MainAPI() {
                     val itemName = list.optJSONObject(i)?.str("name") ?: continue
                     when {
                         groupName.contains("Năm", ignoreCase = true) -> year = itemName.toIntOrNull() ?: year
-                        groupName.contains("Thể loại", ignoreCase = true) -> tags.add(itemName)
-                        groupName.contains("Định dạng", ignoreCase = true) -> formatName = itemName
+                        groupName.contains("Thể loại", ignoreCase = true) -> if (!tags.contains(itemName)) tags.add(itemName)
+                        groupName.contains("Định dạng", ignoreCase = true) -> formats.add(itemName)
                         groupName.contains("Quốc gia", ignoreCase = true) -> countries.add(itemName)
                     }
                 }
@@ -501,12 +521,11 @@ class NguonCProvider : MainAPI() {
         val tmdbObj = movie.optJSONObject("tmdb")
         val tmdbRawType = tmdbObj?.str("type")?.lowercase()
         val tmdbSeason = tmdbObj?.optInt("season", 0) ?: 0
-        val isMovieFormat = formatName.contains("Phim lẻ", ignoreCase = true) ||
-            (tmdbRawType == "movie" && !formatName.contains("Phim bộ", ignoreCase = true))
+        val isMovieFormat = formats.any { it.contains("Phim lẻ", ignoreCase = true) } ||
+            (tmdbRawType == "movie" && formats.none { it.contains("Phim bộ", ignoreCase = true) })
         val isSingleMovie = isMovieFormat && totalEpisodes <= 1 && dubMap.size <= 1 && subMap.size <= 1
 
-        val isAnimeHint = formatName.contains("Hoạt hình", ignoreCase = true) ||
-            formatName.contains("Anime", ignoreCase = true) ||
+        val isAnimeHint = formats.any { it.contains("Hoạt hình", ignoreCase = true) || it.contains("Anime", ignoreCase = true) } ||
             tags.any { it.contains("Hoạt hình", ignoreCase = true) || it.contains("Anime", ignoreCase = true) }
         val isAsianCountry = countries.any { c ->
             listOf("Hàn", "Trung", "Nhật", "Thái", "Đài", "Hồng Kông", "Việt")
@@ -521,11 +540,12 @@ class NguonCProvider : MainAPI() {
         val meta = resolveMeta(
             movie = movie,
             fallbackCasts = rawActors,
-            isAnime = isAnimeHint
+            isAnime = isAnimeHint,
+            isSingleMovie = isSingleMovie
         )
 
         val isAnime = isAnimeHint
-        val fullUrl = "$mainUrl/phim/$slug"
+        val fullUrl = "${mainUrl.trimEnd('/')}/phim/$slug"
 
         if (isSingleMovie) {
             val movieType = if (isAnime) TvType.AnimeMovie else TvType.Movie
@@ -591,16 +611,46 @@ class NguonCProvider : MainAPI() {
         }
     }
 
+    private fun parseEpisodeNumber(rawName: String): Int? {
+        val clean = rawName.trim()
+        if (clean.isEmpty()) return null
+        if (clean.all { it.isDigit() }) return clean.toIntOrNull()?.takeIf { it > 0 }
+        val labeled = Regex("""(?:tập|tap|ep|episode)\s*(\d+)""", RegexOption.IGNORE_CASE)
+            .find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (labeled != null && labeled > 0) return labeled
+        val leading = Regex("""^(\d+)\b(?!\s*(?:k|p|fps|hz|bit|mb|gb|phút|phut|min)\b)""", RegexOption.IGNORE_CASE)
+            .find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        return leading?.takeIf { it > 0 }
+    }
+
     private fun buildEpisodes(map: Map<String, Pair<String, JSONArray>>, season: Int?): List<Episode> {
-        val list = ArrayList<Episode>()
+        val parsed = ArrayList<Triple<String, Int?, JSONArray>>(map.size)
+        val usedNums = HashSet<Int>()
         for ((_, entry) in map) {
-            val (epName, links) = entry
-            val number = Regex("\\d+").find(epName)?.value?.toIntOrNull()
-            val label = if (epName.isNotEmpty() && epName.all { it.isDigit() }) "Tập $epName" else epName
+            val (rawName, links) = entry
+            val epName = rawName.trim()
+            val number = parseEpisodeNumber(epName)
+            if (number != null) usedNums.add(number)
+            parsed.add(Triple(epName, number, links))
+        }
+        var nextFallback = (usedNums.maxOrNull() ?: 0) + 1
+        val list = ArrayList<Episode>(parsed.size)
+        for ((idx, triple) in parsed.withIndex()) {
+            val (epName, explicitNum, links) = triple
+            val label = when {
+                epName.isEmpty() -> "Tập ${idx + 1}"
+                epName.all { it.isDigit() } -> "Tập $epName"
+                else -> epName
+            }
+            val assignedNum = when {
+                explicitNum != null -> explicitNum
+                epName.equals("Full", ignoreCase = true) && usedNums.add(1) -> 1
+                else -> nextFallback++
+            }
             list.add(
                 newEpisode(links.toString()) {
                     this.name = label
-                    this.episode = number ?: (list.size + 1)
+                    this.episode = assignedNum
                     if (season != null && season > 0) {
                         this.season = season
                     }
@@ -625,7 +675,9 @@ class NguonCProvider : MainAPI() {
 
     private data class StreamcResolution(
         val url: String,
-        val prefetchedPlaylist: String?
+        val prefetchedPlaylist: String?,
+        val headers: Map<String, String>,
+        val referer: String
     )
 
     private suspend fun probePlaylistForStreamc(
@@ -642,7 +694,7 @@ class NguonCProvider : MainAPI() {
             if (!resp.isSuccessful) return@use Triple(code, null, finalUrl)
             val body = resp.body ?: return@use Triple(code, null, finalUrl)
             val contentType = body.contentType()?.toString()?.lowercase().orEmpty()
-            if (contentType.startsWith("video/") || contentType.startsWith("audio/")) {
+            if (contentType.startsWith("video/") || contentType.startsWith("audio/") || contentType.startsWith("image/")) {
                 return@use Triple(code, null, finalUrl)
             }
             val maxBytes = 2 * 1024 * 1024
@@ -662,7 +714,7 @@ class NguonCProvider : MainAPI() {
                 }
                 out.write(buffer, 0, n)
             }
-            Triple(code, out.toString("UTF-8"), finalUrl)
+            Triple(code, out.toString("UTF-8").removePrefix("\uFEFF"), finalUrl)
         }
     }
 
@@ -673,6 +725,7 @@ class NguonCProvider : MainAPI() {
             "Referer" to embed,
             "Origin" to embedOrigin
         )
+        val bareHeaders = mapOf("User-Agent" to CHROME_UA)
         val rawFirst = try {
             StreamcDecryptor.resolve(http, embed, mainUrl)
         } catch (e: CancellationException) {
@@ -682,7 +735,7 @@ class NguonCProvider : MainAPI() {
         }
         val first = normalizeStreamUrl(rawFirst, embedOrigin) ?: return null
         if (detectLinkType(first) != ExtractorLinkType.M3U8) {
-            return StreamcResolution(first, null)
+            return StreamcResolution(first, null, embedHeaders, embed)
         }
 
         var probe = try {
@@ -691,12 +744,13 @@ class NguonCProvider : MainAPI() {
             throw e
         } catch (_: Exception) {
             // Transient timeout/network error: keep resolved URL so HlsStreamProxy can retry
-            return StreamcResolution(first, null)
+            return StreamcResolution(first, null, embedHeaders, embed)
         }
 
-        if (probe.first == 403) {
+        var usedBareHeaders = false
+        if (probe.first == 401 || probe.first == 403) {
             val bareProbe = try {
-                probePlaylistForStreamc(first, mapOf("User-Agent" to CHROME_UA))
+                probePlaylistForStreamc(first, bareHeaders)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -704,19 +758,22 @@ class NguonCProvider : MainAPI() {
             }
             if (bareProbe != null && bareProbe.first in 200..299 && bareProbe.second?.contains("#EXTM3U") == true) {
                 probe = bareProbe
+                usedBareHeaders = true
             }
         }
 
         val (code, bodyText, finalUrl) = probe
         if (code in 200..299 && bodyText != null && bodyText.contains("#EXTM3U")) {
             val safeFinal = normalizeStreamUrl(finalUrl, embedOrigin) ?: first
-            return StreamcResolution(safeFinal, bodyText)
+            val workingHeaders = if (usedBareHeaders) bareHeaders else embedHeaders
+            val workingReferer = if (usedBareHeaders) "" else embed
+            return StreamcResolution(safeFinal, bodyText, workingHeaders, workingReferer)
         }
 
         val definitelyInvalid = code == 401 || code == 403 || code == 404 || code == 410 ||
             (code in 200..299 && bodyText != null && !bodyText.contains("#EXTM3U"))
         if (!definitelyInvalid) {
-            return StreamcResolution(first, null)
+            return StreamcResolution(first, null, embedHeaders, embed)
         }
 
         StreamcDecryptor.invalidate(embed)
@@ -731,7 +788,7 @@ class NguonCProvider : MainAPI() {
         if (refreshed == first) {
             return null
         }
-        return StreamcResolution(refreshed, null)
+        return StreamcResolution(refreshed, null, embedHeaders, embed)
     }
 
     override suspend fun loadLinks(
@@ -760,16 +817,19 @@ class NguonCProvider : MainAPI() {
             val embed = normalizeStreamUrl(obj.str("embed") ?: obj.str("link_embed"), mainUrl)
 
             if (m3u8 != null && !isLikelyStreamcEmbed(m3u8)) {
+                val streamcEmbed = embed?.takeIf { m3u8.contains("streamc", ignoreCase = true) }
+                val refOrigin = if (streamcEmbed != null) originOf(streamcEmbed) else mainOrigin
+                val reqReferer = streamcEmbed ?: "$mainOrigin/"
                 val reqHeaders = mapOf(
                     "User-Agent" to CHROME_UA,
-                    "Referer" to "$mainUrl/",
-                    "Origin" to mainOrigin
+                    "Referer" to reqReferer,
+                    "Origin" to refOrigin
                 )
                 val qHint = resolutionFromHint("$name • $serverName", m3u8)
                 ResolvedServerLink(
                     label = "$name • $serverName",
                     streamUrl = m3u8,
-                    referer = "$mainUrl/",
+                    referer = reqReferer,
                     headers = reqHeaders,
                     type = detectLinkType(m3u8),
                     qHint = qHint
@@ -783,18 +843,12 @@ class NguonCProvider : MainAPI() {
                 if (streamcCandidate != null) {
                     val streamcRes = resolveStreamcWithRetry(streamcCandidate)
                     if (streamcRes != null) {
-                        val embedOrigin = originOf(streamcCandidate)
-                        val reqHeaders = mapOf(
-                            "User-Agent" to CHROME_UA,
-                            "Referer" to streamcCandidate,
-                            "Origin" to embedOrigin
-                        )
                         val qHint = resolutionFromHint("$name • $serverName", streamcRes.url)
                         ResolvedServerLink(
                             label = "$name • $serverName",
                             streamUrl = streamcRes.url,
-                            referer = streamcCandidate,
-                            headers = reqHeaders,
+                            referer = streamcRes.referer,
+                            headers = streamcRes.headers,
                             type = detectLinkType(streamcRes.url),
                             qHint = qHint,
                             prefetchedPlaylist = streamcRes.prefetchedPlaylist
@@ -907,10 +961,11 @@ class NguonCProvider : MainAPI() {
         }
 
         if (!hasHighResEmitted && embedOnly.isNotEmpty()) {
+            val extTimeout = if (found) 4_000L else 8_000L
             val extResults = embedOnly.amap { embedUrl ->
                 try {
-                    withTimeoutOrNull(8_000L) {
-                        loadExtractor(embedUrl, "$mainUrl/", safeSubtitleCallback, safeCallback)
+                    withTimeoutOrNull(extTimeout) {
+                        loadExtractor(embedUrl, "$mainOrigin/", safeSubtitleCallback, safeCallback)
                     } ?: false
                 } catch (e: CancellationException) {
                     throw e

@@ -13,7 +13,7 @@ object EpisodeProgressHelper {
     private val labeledEpRegex = Regex("""(?:tập|tap|ep|episode)\s*(\d+)""", RegexOption.IGNORE_CASE)
     private val firstNumRegex = Regex("""\b(\d+)\b""")
     private val nonEpUnitRegex = Regex(
-        """^\s*(?:phút|phut|min|mins|minute|minutes|p|h|giờ|gio|hr|hrs|k|gb|mb|fps|hz|bit)\b""",
+        """^\s*(?:phút|phut|min|mins|minute|minutes|p|h|giờ|gio|hr|hrs|k|gb|mb|fps|hz|bit)(?=$|[^\p{L}\p{N}])""",
         RegexOption.IGNORE_CASE
     )
 
@@ -107,6 +107,12 @@ object EpisodeProgressHelper {
             currLower.contains("hoan tat") ||
             currLower.contains("hoan thanh") ||
             currLower == "full" ||
+            currLower == "tập full" ||
+            currLower == "tap full" ||
+            currLower.contains("full bộ") ||
+            currLower.contains("full bo") ||
+            currLower.contains("trọn bộ") ||
+            currLower.contains("tron bo") ||
             Regex("""\bend\b""").containsMatchIn(currLower)
 
         val explicitOngoing = statusLower.contains("ongoing") ||

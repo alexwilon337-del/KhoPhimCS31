@@ -56,6 +56,7 @@ object DohDns : Dns {
             .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
             .connectTimeout(1500, TimeUnit.MILLISECONDS)
             .readTimeout(1700, TimeUnit.MILLISECONDS)
+            .callTimeout(1800, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -258,7 +259,7 @@ object DohDns : Dns {
                     val ans = answers.optJSONObject(i) ?: continue
                     if (ans.optInt("type") == 1) {
                         val ip = ans.optString("data").trim()
-                        if (ip.isNotEmpty()) {
+                        if (ip.isNotEmpty() && ipv4LiteralRegex.matches(ip)) {
                             runCatching { InetAddress.getByName(ip) }.getOrNull()
                                 ?.takeIf { it is Inet4Address && !it.isLoopbackAddress && !it.isAnyLocalAddress }
                                 ?.let { addrs.add(it) }
@@ -358,7 +359,7 @@ object DohDns : Dns {
             private var redirected: Boolean = false
 
             override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
-                if (!redirected) {
+                if (!redirected && proxy.type() == Proxy.Type.DIRECT) {
                     activeHost = call.request().url.host
                     activeAddr = inetSocketAddress.address
                 } else {
@@ -373,7 +374,7 @@ object DohDns : Dns {
                 proxy: Proxy,
                 protocol: Protocol?
             ) {
-                if (!redirected) {
+                if (!redirected && proxy.type() == Proxy.Type.DIRECT) {
                     reportSuccess(call.request().url.host, inetSocketAddress.address)
                 }
             }
@@ -385,14 +386,19 @@ object DohDns : Dns {
                 protocol: Protocol?,
                 ioe: IOException
             ) {
-                if (!call.isCanceled() && !redirected) {
+                if (!call.isCanceled() && !redirected && proxy.type() == Proxy.Type.DIRECT) {
                     reportFailure(call.request().url.host, inetSocketAddress.address)
                 }
             }
 
             override fun connectionAcquired(call: Call, connection: Connection) {
-                activeHost = connection.route().address.url.host
-                activeAddr = connection.route().socketAddress.address
+                if (connection.route().proxy.type() == Proxy.Type.DIRECT) {
+                    activeHost = connection.route().address.url.host
+                    activeAddr = connection.route().socketAddress.address
+                } else {
+                    activeHost = ""
+                    activeAddr = null
+                }
                 redirected = false
             }
 
@@ -425,7 +431,7 @@ object DohDns : Dns {
         readTimeoutSec: Long = 12L,
         maxRequestsPerHost: Int = 12
     ): OkHttpClient {
-        if (baseClient.dns !== this) {
+        if (baseClient.dns !== this && baseClient.dns !== Dns.SYSTEM) {
             upstreamFallbackDns = baseClient.dns
         }
         return baseClient.newBuilder()

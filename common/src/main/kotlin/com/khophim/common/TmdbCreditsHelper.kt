@@ -3,6 +3,7 @@ package com.khophim.common
 import com.lagradost.cloudstream3.Actor
 import com.lagradost.cloudstream3.ActorData
 import com.lagradost.nicehttp.Requests
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -42,6 +43,8 @@ object TmdbCreditsHelper {
             val url = "https://api.themoviedb.org/3/$mediaType/$tmdbId/credits?api_key=$TMDB_API_KEY"
             val text = http.get(url, timeout = 3L).text
             parseCastArray(JSONObject(text).optJSONArray("cast"))
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             emptyList()
         }
@@ -62,14 +65,11 @@ object TmdbCreditsHelper {
         val out = ArrayList<ActorData>(limit)
         for (i in 0 until limit) {
             val obj = castArr.optJSONObject(i) ?: continue
-            val actorName = obj.optString("name").trim().ifEmpty {
-                obj.optString("original_name").trim()
-            }
-            if (actorName.isEmpty() || actorName == "null") continue
+            val actorName = obj.str("name") ?: obj.str("original_name") ?: continue
 
-            val profilePath = obj.optString("profile_path").trim()
-            val imgUrl = if (profilePath.startsWith("/")) "$TMDB_IMAGE_BASE$profilePath" else null
-            val role = obj.optString("character").trim().takeIf { it.isNotEmpty() && it != "null" }
+            val profilePath = obj.str("profile_path")
+            val imgUrl = if (profilePath != null && profilePath.startsWith("/")) "$TMDB_IMAGE_BASE$profilePath" else null
+            val role = obj.str("character")
 
             out.add(ActorData(Actor(actorName, imgUrl), roleString = role))
         }

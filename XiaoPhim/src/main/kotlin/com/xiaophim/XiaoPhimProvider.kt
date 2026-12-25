@@ -16,6 +16,7 @@ import com.khophim.common.str
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.Requests
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -67,7 +68,8 @@ class XiaoPhimProvider : MainAPI() {
         val alive: Boolean,
         val prefetchedPlaylist: String? = null,
         val hostDead: Boolean = false,
-        val timedOut: Boolean = false
+        val timedOut: Boolean = false,
+        val httpCode: Int = 0
     )
 
     private val streamVsmovHealth = ConcurrentHashMap<String, Pair<Long, Boolean>>()
@@ -217,9 +219,9 @@ class XiaoPhimProvider : MainAPI() {
         checkFirstSegment: Boolean = true
     ): ProbeResult = withContext(Dispatchers.IO) {
         fun classifyHttpFailure(code: Int): ProbeResult = when {
-            code in 500..599 -> ProbeResult(alive = false, hostDead = true)
-            code == 403 || code == 405 || code == 429 -> ProbeResult(alive = false, hostDead = false, timedOut = true)
-            else -> ProbeResult(alive = false, hostDead = false)
+            code in 500..599 -> ProbeResult(alive = false, hostDead = true, httpCode = code)
+            code == 403 || code == 405 || code == 429 -> ProbeResult(alive = false, hostDead = false, timedOut = true, httpCode = code)
+            else -> ProbeResult(alive = false, hostDead = false, httpCode = code)
         }
 
         fun classifyException(e: Exception): ProbeResult {
@@ -243,7 +245,7 @@ class XiaoPhimProvider : MainAPI() {
                 if (!trimmed.startsWith("#EXTM3U")) {
                     return@use ProbeResult(alive = false, hostDead = false)
                 }
-                val safePrefetch = if (!wasRedirected && hitEof) rawText else null
+                val safePrefetch = if (!wasRedirected && hitEof) trimmed else null
                 if (trimmed.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
                     val variants = extractVariantUrls(trimmed, finalUrl)
                     if (variants.isEmpty()) {
@@ -252,6 +254,7 @@ class XiaoPhimProvider : MainAPI() {
                     var anyHostDead = false
                     var allHostDead = true
                     var anyTimedOut = false
+                    var firstAuthCode = 0
                     for (variantUrl in variants) {
                         val varReq = Request.Builder().url(variantUrl)
                         for ((k, v) in reqHeaders) varReq.header(k, v)
@@ -285,11 +288,16 @@ class XiaoPhimProvider : MainAPI() {
                                 }
                                 ProbeResult(alive = true)
                             }
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             classifyException(e)
                         }
                         if (varResult.alive) {
                             return@use ProbeResult(alive = true, prefetchedPlaylist = safePrefetch)
+                        }
+                        if (firstAuthCode == 0 && (varResult.httpCode == 401 || varResult.httpCode == 403)) {
+                            firstAuthCode = varResult.httpCode
                         }
                         if (varResult.timedOut) anyTimedOut = true
                         if (varResult.hostDead) anyHostDead = true else allHostDead = false
@@ -297,7 +305,8 @@ class XiaoPhimProvider : MainAPI() {
                     return@use ProbeResult(
                         alive = false,
                         hostDead = anyHostDead && allHostDead,
-                        timedOut = anyTimedOut && !anyHostDead
+                        timedOut = anyTimedOut && !anyHostDead,
+                        httpCode = firstAuthCode
                     )
                 }
 
@@ -317,6 +326,8 @@ class XiaoPhimProvider : MainAPI() {
                 }
                 ProbeResult(alive = true, prefetchedPlaylist = safePrefetch)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             classifyException(e)
         }
@@ -441,14 +452,29 @@ class XiaoPhimProvider : MainAPI() {
         "/c/chau-tinh-tri.chau-tinh-tri" to "Châu Tinh Trì"
     )
 
+    private fun isValidHref(raw: String?): Boolean {
+        val t = raw?.trim().orEmpty()
+        return t.isNotEmpty() && t != "#" &&
+            !t.startsWith("javascript:", ignoreCase = true) &&
+            !t.startsWith("mailto:", ignoreCase = true) &&
+            !t.startsWith("tel:", ignoreCase = true)
+    }
+
+    private fun fixImageUrl(raw: String?): String? {
+        val t = raw?.trim().orEmpty()
+        if (t.isEmpty() || t.startsWith("data:", ignoreCase = true)) return null
+        return fixUrlNull(t)
+    }
+
     private fun toSearchResponse(el: Element, isMoviePage: Boolean = false): SearchResponse? {
         val link = el.selectFirst("h4.item-title a, a.v-thumbnail") ?: return null
-        val href = fixUrlNull(link.attr("href")) ?: return null
+        val rawHref = link.attr("href").takeIf { isValidHref(it) } ?: return null
+        val href = fixUrlNull(rawHref) ?: return null
         val title = el.selectFirst("h4.item-title a")?.attr("title")?.trim()?.ifBlank { null }
             ?: el.selectFirst("h4.item-title a")?.text()?.trim()?.ifBlank { null }
             ?: return null
         val img = el.selectFirst("img")
-        val poster = fixUrlNull(img?.attr("data-src")?.ifBlank { null } ?: img?.attr("src"))
+        val poster = fixImageUrl(img?.attr("data-src")) ?: fixImageUrl(img?.attr("src"))
         val badgeText = el.selectFirst(".pin-new strong")?.text()?.trim() ?: ""
         val tvType = if (isMoviePage) TvType.Movie else TvType.TvSeries
         val epNum = EpisodeProgressHelper.parseEpCountFromBadge(badgeText, isMovie = isMoviePage)
@@ -465,6 +491,8 @@ class XiaoPhimProvider : MainAPI() {
         val sep = if (request.data.contains("?")) "&" else "?"
         val doc = try {
             http.get("$mainUrl${request.data}${sep}page=$page", headers = headers, timeout = 10L).document
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             ensureDomain(force = true)
             http.get("$mainUrl${request.data}${sep}page=$page", headers = headers, timeout = 10L).document
@@ -486,6 +514,8 @@ class XiaoPhimProvider : MainAPI() {
                 headers = searchHeaders,
                 timeout = 10L
             ).text
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             ensureDomain(force = true)
             http.get(
@@ -594,71 +624,75 @@ class XiaoPhimProvider : MainAPI() {
             } catch (_: Exception) {
                 continue
             }
-            val seasonsKeyIdx = unescaped.indexOf("\"seasons\":")
-            if (seasonsKeyIdx == -1) continue
+            var searchFrom = 0
+            while (searchFrom < unescaped.length) {
+                val seasonsKeyIdx = unescaped.indexOf("\"seasons\":", searchFrom)
+                if (seasonsKeyIdx == -1) break
+                searchFrom = seasonsKeyIdx + "\"seasons\":".length
 
-            // Tìm từ đầu chunk các `{` ở cùng cấp với `"seasons":`
-            val stack = ArrayDeque<Int>()
-            var inStr = false
-            var escape = false
-            for (i in 0 until seasonsKeyIdx) {
-                val c = unescaped[i]
-                if (escape) {
-                    escape = false
-                    continue
+                // Tìm từ đầu chunk các `{` ở cùng cấp với `"seasons":`
+                val stack = ArrayDeque<Int>()
+                var inStr = false
+                var escape = false
+                for (i in 0 until seasonsKeyIdx) {
+                    val c = unescaped[i]
+                    if (escape) {
+                        escape = false
+                        continue
+                    }
+                    if (c == '\\' && inStr) {
+                        escape = true
+                        continue
+                    }
+                    if (c == '"') {
+                        inStr = !inStr
+                        continue
+                    }
+                    if (!inStr) {
+                        if (c == '{') stack.addLast(i)
+                        else if (c == '}' && stack.isNotEmpty()) stack.removeLast()
+                    }
                 }
-                if (c == '\\' && inStr) {
-                    escape = true
-                    continue
-                }
-                if (c == '"') {
-                    inStr = !inStr
-                    continue
-                }
-                if (!inStr) {
-                    if (c == '{') stack.addLast(i)
-                    else if (c == '}' && stack.isNotEmpty()) stack.removeLast()
-                }
-            }
-            val startIdx = stack.lastOrNull() ?: continue
+                val startIdx = stack.lastOrNull() ?: continue
 
-            // Quét xuôi từ `startIdx` để tìm dấu `}` đóng cân bằng
-            var depth = 0
-            inStr = false
-            escape = false
-            var endIdx = -1
-            for (i in startIdx until unescaped.length) {
-                val c = unescaped[i]
-                if (escape) {
-                    escape = false
-                    continue
-                }
-                if (c == '\\' && inStr) {
-                    escape = true
-                    continue
-                }
-                if (c == '"') {
-                    inStr = !inStr
-                    continue
-                }
-                if (!inStr) {
-                    if (c == '{') depth++
-                    else if (c == '}') {
-                        depth--
-                        if (depth == 0) {
-                            endIdx = i
-                            break
+                // Quét xuôi từ `startIdx` để tìm dấu `}` đóng cân bằng
+                var depth = 0
+                inStr = false
+                escape = false
+                var endIdx = -1
+                for (i in startIdx until unescaped.length) {
+                    val c = unescaped[i]
+                    if (escape) {
+                        escape = false
+                        continue
+                    }
+                    if (c == '\\' && inStr) {
+                        escape = true
+                        continue
+                    }
+                    if (c == '"') {
+                        inStr = !inStr
+                        continue
+                    }
+                    if (!inStr) {
+                        if (c == '{') depth++
+                        else if (c == '}') {
+                            depth--
+                            if (depth == 0) {
+                                endIdx = i
+                                break
+                            }
                         }
                     }
                 }
-            }
-            if (endIdx > startIdx) {
-                val parsed = try {
-                    JSONObject(unescaped.substring(startIdx, endIdx + 1))
-                } catch (_: Exception) {
-                    null
+                if (endIdx > startIdx) {
+                    val parsed = try {
+                        JSONObject(unescaped.substring(startIdx, endIdx + 1))
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (parsed != null && parsed.optJSONArray("seasons") != null) return parsed
                 }
-                if (parsed != null) return parsed
             }
         }
         return null
@@ -826,6 +860,8 @@ class XiaoPhimProvider : MainAPI() {
         var targetUrl = normalizeDomainUrl(url)
         val html = try {
             http.get(targetUrl, headers = headers, timeout = 8L).text
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             ensureDomain(force = true)
             targetUrl = normalizeDomainUrl(url)
@@ -924,6 +960,7 @@ class XiaoPhimProvider : MainAPI() {
                 )
                 for ((groupLabel, eps) in groupList) {
                     if (eps.isEmpty()) continue
+                    eps.sortBy { it.episode ?: Int.MAX_VALUE }
                     val assignedSeason = nextSeasonIndex++
                     eps.forEach { it.season = assignedSeason }
                     allEpisodes.addAll(eps)
@@ -933,8 +970,9 @@ class XiaoPhimProvider : MainAPI() {
         }
 
         val rawType = (movie?.str("type") ?: "").lowercase()
-        val isMovieForTmdb = rawType == "single" || rawType == "1" || rawType == "movie" ||
-            allEpisodes.all { it.name == "Full" }
+        val isExplicitMovie = rawType == "single" || rawType == "1" || rawType == "movie"
+        val isMovieForTmdb = isExplicitMovie ||
+            (allEpisodes.isNotEmpty() && allEpisodes.all { it.name.equals("Full", ignoreCase = true) })
         val isSingle = isMovieForTmdb && !multiSeason && seasonNames.size <= 1
         val isAnimeType = rawType == "hoathinh"
         val (actorList, animeIds) = coroutineScope {
@@ -968,7 +1006,7 @@ class XiaoPhimProvider : MainAPI() {
             rawCurrentText = rawCurrEp,
             rawTotal = rawTotalEp,
             actualMaxEp = actualMaxEp,
-            isSingleMovie = (isSingle && allEpisodes.size == 1)
+            isSingleMovie = isMovieForTmdb
         )
 
         val tvType = if (rawType == "hoathinh") TvType.Anime else TvType.TvSeries
@@ -1031,6 +1069,7 @@ class XiaoPhimProvider : MainAPI() {
         data class EmbedOutcome(
             val label: String = "",
             val embedUrl: String = "",
+            val refererUrl: String = "",
             val streamUrl: String? = null,
             val reqHeaders: Map<String, String> = emptyMap(),
             val prefetchedPlaylist: String? = null,
@@ -1040,8 +1079,10 @@ class XiaoPhimProvider : MainAPI() {
 
         fun resolveStreamVsmovPath(url: String): String {
             if (!url.contains("streamvsmov.com/video/", ignoreCase = true)) return url
-            val cleanPath = url.substringBefore('?').substringBefore('#').trimEnd('/')
-            return if (cleanPath.endsWith(".m3u8", ignoreCase = true)) url else "$cleanPath/master.m3u8"
+            val qIdx = url.indexOfAny(charArrayOf('?', '#'))
+            val base = (if (qIdx >= 0) url.substring(0, qIdx) else url).trimEnd('/')
+            val tail = if (qIdx >= 0) url.substring(qIdx) else ""
+            return if (base.endsWith(".m3u8", ignoreCase = true)) url else "$base/master.m3u8$tail"
         }
 
         fun qualityFor(label: String, url: String): Int {
@@ -1287,6 +1328,15 @@ class XiaoPhimProvider : MainAPI() {
         }
 
         if (!hasHighResM3u8 && embedOnly.isNotEmpty()) {
+            val callbackLock = Any()
+            val safeSubtitleCallback: (SubtitleFile) -> Unit = { sub ->
+                synchronized(callbackLock) { subtitleCallback(sub) }
+            }
+            val safeCallback: (ExtractorLink) -> Unit = { link ->
+                synchronized(callbackLock) { callback(link) }
+            }
+            val bareHeaders = mapOf("User-Agent" to CHROME_UA)
+
             val outcomes = embedOnly.amap { candidate ->
                 val embedUrl = candidate.embedUrl
                 if (embedUrl.contains("streamc", ignoreCase = true)) {
@@ -1296,46 +1346,85 @@ class XiaoPhimProvider : MainAPI() {
                         put("Referer", embedUrl)
                         if (!embedOrigin.isNullOrBlank()) put("Origin", embedOrigin)
                     }
+                    var activeHeaders = reqHeaders
+                    var activeReferer = embedUrl
                     var decUrl = withTimeoutOrNull(7_000L) {
-                        runCatching { StreamcDecryptor.resolve(http, embedUrl, cleanMainUrl) }.getOrNull()
+                        try {
+                            StreamcDecryptor.resolve(http, embedUrl, cleanMainUrl)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
                     }?.let { normalizeMediaUrl(it) }?.takeIf { it.isNotBlank() }
 
                     var probeRes: ProbeResult? = null
                     if (decUrl != null && inferLinkType(decUrl) == ExtractorLinkType.M3U8) {
-                        probeRes = probeM3u8(decUrl, reqHeaders, checkFirstSegment = false)
+                        probeRes = probeM3u8(decUrl, activeHeaders, checkFirstSegment = false)
+                        if (!probeRes.alive && (probeRes.httpCode == 401 || probeRes.httpCode == 403)) {
+                            val bareProbe = probeM3u8(decUrl, bareHeaders, checkFirstSegment = false)
+                            if (bareProbe.alive) {
+                                activeHeaders = bareHeaders
+                                activeReferer = ""
+                                probeRes = bareProbe
+                            }
+                        }
+                        val isAuthFail = probeRes.httpCode == 401 || probeRes.httpCode == 403
                         // Chỉ invalidate cache & retry khi lỗi cứng (401/403/404/410/non-M3U8), không hạ oan khi timeout
-                        if (!probeRes.alive && !probeRes.timedOut) {
+                        if (!probeRes.alive && (!probeRes.timedOut || isAuthFail)) {
                             StreamcDecryptor.invalidate(embedUrl)
                             val retried = withTimeoutOrNull(5_000L) {
-                                runCatching { StreamcDecryptor.resolve(http, embedUrl, cleanMainUrl) }.getOrNull()
+                                try {
+                                    StreamcDecryptor.resolve(http, embedUrl, cleanMainUrl)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    null
+                                }
                             }?.let { normalizeMediaUrl(it) }?.takeIf { it.isNotBlank() }
                             if (retried != null) {
                                 val changed = retried != decUrl
                                 decUrl = retried
-                                probeRes = if (changed && inferLinkType(retried) == ExtractorLinkType.M3U8) {
-                                    probeM3u8(retried, reqHeaders, checkFirstSegment = false)
+                                if (changed && inferLinkType(retried) == ExtractorLinkType.M3U8) {
+                                    var retryProbe = probeM3u8(retried, activeHeaders, checkFirstSegment = false)
+                                    if (!retryProbe.alive && activeReferer.isNotBlank() &&
+                                        (retryProbe.httpCode == 401 || retryProbe.httpCode == 403)
+                                    ) {
+                                        val bareRetry = probeM3u8(retried, bareHeaders, checkFirstSegment = false)
+                                        if (bareRetry.alive) {
+                                            activeHeaders = bareHeaders
+                                            activeReferer = ""
+                                            retryProbe = bareRetry
+                                        }
+                                    }
+                                    probeRes = retryProbe
                                 } else if (inferLinkType(retried) != ExtractorLinkType.M3U8) {
-                                    null
-                                } else {
-                                    probeRes
+                                    probeRes = null
                                 }
                             }
                         }
                     }
 
-                    if (decUrl != null && (probeRes == null || probeRes.alive || probeRes.timedOut)) {
+                    val hardAuthFail = probeRes != null && (probeRes.httpCode == 401 || probeRes.httpCode == 403)
+                    if (decUrl != null && (probeRes == null || probeRes.alive || (probeRes.timedOut && !hardAuthFail))) {
                         return@amap EmbedOutcome(
                             label = candidate.label.ifBlank { "StreamC" },
                             embedUrl = embedUrl,
+                            refererUrl = activeReferer,
                             streamUrl = decUrl,
-                            reqHeaders = reqHeaders,
+                            reqHeaders = activeHeaders,
                             prefetchedPlaylist = probeRes?.prefetchedPlaylist,
                             alive = true
                         )
                     }
                     val extOk = withTimeoutOrNull(6_000L) {
-                        runCatching { loadExtractor(embedUrl, "$cleanMainUrl/", subtitleCallback, callback) }
-                            .getOrDefault(false)
+                        try {
+                            loadExtractor(embedUrl, "$cleanMainUrl/", safeSubtitleCallback, safeCallback)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            false
+                        }
                     } ?: false
                     if (extOk) {
                         return@amap EmbedOutcome(extractorEmitted = true)
@@ -1344,16 +1433,22 @@ class XiaoPhimProvider : MainAPI() {
                         return@amap EmbedOutcome(
                             label = candidate.label.ifBlank { "StreamC" },
                             embedUrl = embedUrl,
+                            refererUrl = activeReferer,
                             streamUrl = decUrl,
-                            reqHeaders = reqHeaders,
+                            reqHeaders = activeHeaders,
                             alive = false
                         )
                     }
                     return@amap EmbedOutcome()
                 }
                 val extOk = withTimeoutOrNull(6_000L) {
-                    runCatching { loadExtractor(embedUrl, "$cleanMainUrl/", subtitleCallback, callback) }
-                        .getOrDefault(false)
+                    try {
+                        loadExtractor(embedUrl, "$cleanMainUrl/", safeSubtitleCallback, safeCallback)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
                 } ?: false
                 EmbedOutcome(extractorEmitted = extOk)
             }
@@ -1367,7 +1462,7 @@ class XiaoPhimProvider : MainAPI() {
                 if (emitDirectLink(
                         label = o.label,
                         streamUrl = o.streamUrl!!,
-                        refererUrl = o.embedUrl,
+                        refererUrl = o.refererUrl,
                         reqHeaders = o.reqHeaders,
                         isSecure4k = false,
                         isDeadStream = false,
@@ -1383,7 +1478,7 @@ class XiaoPhimProvider : MainAPI() {
                 val entry = DeferredLink(
                     label = o.label,
                     streamUrl = o.streamUrl!!,
-                    refererUrl = o.embedUrl,
+                    refererUrl = o.refererUrl,
                     reqHeaders = o.reqHeaders,
                     isSecure4k = false,
                     isDeadStream = true
