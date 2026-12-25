@@ -15,7 +15,11 @@ import com.lagradost.nicehttp.Requests
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -71,6 +75,26 @@ class YanHH3DProvider : MainAPI() {
         Requests(dohClient)
     }
 
+    private val yanhhDomainRegex = Regex(
+        """^https?://(?:www\.)?yanhh[^/?#]*\.[^/?#]+""",
+        RegexOption.IGNORE_CASE
+    )
+    private val bgUrlRegex = Regex("""url\(['"]?(.*?)['"]?\)""")
+    private val epPrefixNumRegex = Regex(
+        """(?:tập|tap|ep(?:isode)?)\s*\.?\s*(\d+(?:\.\d+)?)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val epDecimalNumRegex = Regex("""\b(\d+\.\d+)\b""")
+    private val epNumRegex = Regex("""\b(\d+)\b""")
+    private val specialLabelRegex = Regex(
+        """\b(?:ova|ona|oad|special|sp|bonus|extra|recap|ngoại\s*truyện|ngoai\s*truyen|phim\s*ngắn|movie)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val imageUrlRegex = Regex(
+        """\.(?:jpe?g|png|webp|gif|svg)(?:[?#].*)?$""",
+        RegexOption.IGNORE_CASE
+    )
+
     private fun normalizeDomainUrl(url: String): String {
         val cleanMain = mainUrl.trimEnd('/')
         val trimmed = url.trim()
@@ -79,10 +103,34 @@ class YanHH3DProvider : MainAPI() {
             trimmed.startsWith("/") -> "$cleanMain$trimmed"
             else -> trimmed
         }
-        return abs.replace(
-            Regex("""^https?://(?:www\.)?yanhh[^/?#]*\.[^/?#]+""", RegexOption.IGNORE_CASE),
-            cleanMain
-        )
+        return abs.replace(yanhhDomainRegex, cleanMain)
+    }
+
+    private fun updateMainUrlFromRedirect(finalUrl: String?) {
+        val candidate = finalUrl?.trim().orEmpty()
+        if (candidate.isEmpty()) return
+        val matched = yanhhDomainRegex.find(candidate)?.value?.trimEnd('/') ?: return
+        val current = mainUrl.trimEnd('/')
+        if (matched.isNotEmpty() && !matched.equals(current, ignoreCase = true)) {
+            mainUrl = matched
+        }
+    }
+
+    private suspend fun <T, R> List<T>.mapBounded(
+        maxConcurrency: Int,
+        transform: suspend (T) -> R
+    ): List<R> {
+        if (isEmpty()) return emptyList()
+        if (size == 1) return listOf(transform(first()))
+        val limit = maxConcurrency.coerceAtLeast(1)
+        val sem = Semaphore(limit)
+        return coroutineScope {
+            map { item ->
+                async {
+                    sem.withPermit { transform(item) }
+                }
+            }.awaitAll()
+        }
     }
 
     private suspend fun ensureDomain(force: Boolean = false) =
@@ -125,16 +173,28 @@ class YanHH3DProvider : MainAPI() {
         return fixUrlNull(t)
     }
 
+    private fun extractPosterUrl(img: Element?): String? {
+        if (img == null) return null
+        val attrs = arrayOf("data-src", "data-original", "data-lazy-src", "data-lazyload", "data-bg", "src")
+        for (attr in attrs) {
+            fixImageUrl(img.attr(attr))?.let { return it }
+        }
+        val srcsetFirst = img.attr("srcset").substringBefore(',').trim().substringBefore(' ')
+        return fixImageUrl(srcsetFirst)
+    }
+
     private fun toSearchResponse(el: Element): SearchResponse? {
-        val link = el.selectFirst("a.film-poster-ahref") ?: el.selectFirst("h3.film-name a")
+        val link = el.selectFirst("a.film-poster-ahref")
+            ?: el.selectFirst("h3.film-name a")
+            ?: el.selectFirst("a[href]")
         val rawHref = link?.attr("href")?.takeIf { isValidHref(it) } ?: return null
-        val href = fixUrlNull(rawHref) ?: return null
+        val href = fixUrlNull(normalizeDomainUrl(rawHref)) ?: return null
         val title = link.attr("title").trim().ifBlank { null }
             ?: el.selectFirst(".tick.ltr h4, .film-name")?.text()?.trim()?.ifBlank { null }
             ?: return null
 
-        val img = el.selectFirst("img.film-poster-img")
-        val poster = fixImageUrl(img?.attr("data-src")) ?: fixImageUrl(img?.attr("src"))
+        val img = el.selectFirst("img.film-poster-img") ?: el.selectFirst("img")
+        val poster = extractPosterUrl(img)
 
         val rate = el.selectFirst(".tick-rate")?.text()?.trim() ?: ""
         val epCount = EpisodeProgressHelper.parseEpCountFromBadge(rate)
@@ -157,53 +217,150 @@ class YanHH3DProvider : MainAPI() {
         }
     }
 
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val doc = try {
-            http.get("$mainUrl${request.data}?page=$page", headers = headers, timeout = 8L).document
+    private suspend fun getDocumentWithDomainRetry(url: String, timeoutSec: Long = 8L): Document {
+        val target = normalizeDomainUrl(url)
+        val resp = try {
+            http.get(target, headers = headers, timeout = timeoutSec)
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             ensureDomain(force = true)
-            http.get("$mainUrl${request.data}?page=$page", headers = headers, timeout = 8L).document
+            val refreshed = normalizeDomainUrl(url)
+            http.get(refreshed, headers = headers, timeout = timeoutSec)
         }
-        val rawItems = doc.select(".flw-item").mapNotNull { toSearchResponse(it) }
-        val hasMore = doc.selectFirst("ul.pagination a[rel=next], .pagination .page-item.active + .page-item a") != null ||
-            rawItems.size >= 20
+        updateMainUrlFromRedirect(resp.url)
+        return resp.document
+    }
+
+    private fun selectFilmCards(doc: Document) =
+        doc.select(".flw-item").ifEmpty { doc.select(".film_list-wrap .flw-item, .list-film .item") }
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val cleanMain = mainUrl.trimEnd('/')
+        val doc = getDocumentWithDomainRetry("$cleanMain${request.data}?page=$page", timeoutSec = 8L)
+        val rawItems = selectFilmCards(doc).mapNotNull { toSearchResponse(it) }
+        val hasMore = page < 500 && (
+            doc.selectFirst(
+                "ul.pagination a[rel=next], .pagination .page-item.active + .page-item a, " +
+                    ".pagination a.next, a[aria-label~=next]"
+            ) != null || rawItems.size >= 20
+            )
         val items = PageDeduplicator.dedupePage("yanhh3d|${request.data}", page, rawItems)
         return newHomePageResponse(request.name, items, hasMore && items.isNotEmpty())
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val encoded = URLEncoder.encode(query, "UTF-8")
-        val doc = try {
-            http.get("$mainUrl/search?keysearch=$encoded", headers = headers, timeout = 8L).document
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            ensureDomain(force = true)
-            http.get("$mainUrl/search?keysearch=$encoded", headers = headers, timeout = 8L).document
+        val trimmedQuery = query.trim()
+        if (trimmedQuery.isEmpty()) return emptyList()
+        val encoded = URLEncoder.encode(trimmedQuery, "UTF-8")
+        val cleanMain = mainUrl.trimEnd('/')
+        val doc = getDocumentWithDomainRetry("$cleanMain/search?keysearch=$encoded", timeoutSec = 8L)
+        return PageDeduplicator.dedupeList(selectFilmCards(doc).mapNotNull { toSearchResponse(it) })
+    }
+
+    private data class ParsedEpEntry(
+        val key: String,
+        val label: String,
+        val url: String,
+        val isSpecial: Boolean,
+        val baseNum: Int?,
+        val subFraction: Int,
+        val sourceOrder: Int
+    )
+
+    private fun parseEpisodeEntry(epOrderText: String, epUrl: String, sourceOrder: Int): ParsedEpEntry {
+        val isSpecial = specialLabelRegex.containsMatchIn(epOrderText)
+        if (isSpecial) {
+            val label = epOrderText.ifEmpty { "Special" }
+            val normKey = "sp:${label.lowercase()}"
+            return ParsedEpEntry(
+                key = normKey,
+                label = label,
+                url = epUrl,
+                isSpecial = true,
+                baseNum = null,
+                subFraction = 0,
+                sourceOrder = sourceOrder
+            )
         }
-        return PageDeduplicator.dedupeList(doc.select(".flw-item").mapNotNull { toSearchResponse(it) })
+        val numToken = epPrefixNumRegex.find(epOrderText)?.groupValues?.getOrNull(1)
+            ?: epDecimalNumRegex.find(epOrderText)?.groupValues?.getOrNull(1)
+            ?: epNumRegex.find(epOrderText)?.groupValues?.getOrNull(1)
+        val baseNum = numToken?.substringBefore('.')?.toIntOrNull()
+        val subFraction = if (numToken != null && numToken.contains('.')) {
+            numToken.substringAfter('.').toIntOrNull() ?: 0
+        } else {
+            0
+        }
+        val label = when {
+            epOrderText.isNotEmpty() && epOrderText.all { it.isDigit() } -> "Tập $epOrderText"
+            epOrderText.isNotEmpty() -> epOrderText
+            baseNum != null && subFraction > 0 -> "Tập $baseNum.$subFraction"
+            baseNum != null -> "Tập $baseNum"
+            else -> "Tập ${sourceOrder + 1}"
+        }
+        val key = when {
+            baseNum != null && subFraction > 0 -> "ep:$baseNum.$subFraction"
+            baseNum != null -> "ep:$baseNum"
+            else -> "lbl:${label.lowercase()}"
+        }
+        return ParsedEpEntry(
+            key = key,
+            label = label,
+            url = epUrl,
+            isSpecial = false,
+            baseNum = baseNum,
+            subFraction = subFraction,
+            sourceOrder = sourceOrder
+        )
+    }
+
+    private fun buildSortedEpisodes(entries: LinkedHashMap<String, ParsedEpEntry>): Pair<List<Episode>, Int> {
+        if (entries.isEmpty()) return emptyList<Episode>() to 0
+        val sorted = entries.values.sortedWith(
+            compareBy<ParsedEpEntry>(
+                { it.isSpecial },
+                { it.baseNum ?: Int.MAX_VALUE },
+                { it.subFraction },
+                { it.sourceOrder }
+            )
+        )
+        val maxRegularEp = sorted.filter { !it.isSpecial && it.baseNum != null }
+            .maxOfOrNull { it.baseNum ?: 0 } ?: 0
+        var nextSyntheticEp = maxRegularEp + 1
+        val episodes = sorted.map { entry ->
+            val assignedEp = if (!entry.isSpecial && entry.baseNum != null && entry.subFraction == 0) {
+                entry.baseNum
+            } else {
+                nextSyntheticEp++
+            }
+            newEpisode(entry.url) {
+                this.name = entry.label
+                this.episode = assignedEp
+                this.season = 1
+            }
+        }
+        return episodes to maxRegularEp
     }
 
     override suspend fun load(url: String): LoadResponse? {
         var targetUrl = normalizeDomainUrl(url)
-        val doc = try {
-            http.get(targetUrl, headers = headers, timeout = 8L).document
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            ensureDomain(force = true)
-            targetUrl = normalizeDomainUrl(url)
-            http.get(targetUrl, headers = headers, timeout = 8L).document
-        }
-        val title = doc.selectFirst("h1.film-name, .film-name")?.text()?.trim() ?: return null
+        val doc = getDocumentWithDomainRetry(targetUrl, timeoutSec = 8L)
+        targetUrl = normalizeDomainUrl(url)
+        val title = doc.selectFirst("h1.film-name, .film-name")?.text()?.trim()?.ifBlank { null }
+            ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()?.ifBlank { null }
+            ?: return null
         val img = doc.selectFirst(".anisc-poster img.film-poster-img")
-        val poster = fixImageUrl(img?.attr("data-src")) ?: fixImageUrl(img?.attr("src"))
-        val bgStyle = doc.selectFirst(".anis-cover")?.attr("style") ?: ""
-        val background = Regex("""url\(['"]?(.*?)['"]?\)""").find(bgStyle)?.groupValues?.getOrNull(1)
-            ?.let { fixImageUrl(it) } ?: poster
-        val plot = doc.selectFirst(".film-description .text")?.text()?.trim()
+            ?: doc.selectFirst(".anisc-poster img")
+        val poster = extractPosterUrl(img)
+            ?: fixImageUrl(doc.selectFirst("meta[property=og:image]")?.attr("content"))
+        val coverEl = doc.selectFirst(".anis-cover")
+        val bgStyle = coverEl?.attr("style").orEmpty()
+        val background = bgUrlRegex.find(bgStyle)?.groupValues?.getOrNull(1)?.let { fixImageUrl(it) }
+            ?: fixImageUrl(coverEl?.attr("data-bg"))
+            ?: poster
+        val plot = doc.selectFirst(".film-description .text, .film-description")?.text()?.trim()?.ifBlank { null }
+            ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()?.ifBlank { null }
 
         val tags = doc.select(".anisc-info .item-list a, .anisc-info .item a")
             .mapNotNull { it.text().trim().takeIf { t -> t.isNotEmpty() } }
@@ -221,17 +378,20 @@ class YanHH3DProvider : MainAPI() {
             }
         }
 
+        val targetKey = targetUrl.trimEnd('/')
         val playBtns = doc.select("a.btn-play")
         val watchUrls = playBtns.mapNotNull { el ->
-            el.attr("href").takeIf { isValidHref(it) }?.let { fixUrlNull(it) }
-        }.distinct().ifEmpty { listOf(targetUrl) }
+            el.attr("href").takeIf { isValidHref(it) }
+                ?.let { fixUrlNull(normalizeDomainUrl(it))?.trimEnd('/') }
+                ?.takeIf { it.isNotBlank() }
+        }.distinct().ifEmpty { listOf(targetKey) }
 
-        val dubMap = LinkedHashMap<Int, Episode>()
-        val subMap = LinkedHashMap<Int, Episode>()
+        val dubMap = LinkedHashMap<String, ParsedEpEntry>()
+        val subMap = LinkedHashMap<String, ParsedEpEntry>()
 
-        val watchDocs = watchUrls.amap { watchUrl ->
+        val watchDocs = watchUrls.mapBounded(4) { watchUrl ->
             try {
-                if (watchUrl == targetUrl) doc else http.get(watchUrl, headers = headers, timeout = 8L).document
+                if (watchUrl == targetKey) doc else getDocumentWithDomainRetry(watchUrl, timeoutSec = 8L)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -248,7 +408,7 @@ class YanHH3DProvider : MainAPI() {
                 trailerOnlyUrls.add(watchUrl.trimEnd('/'))
                 watchDoc.selectFirst("#episodes-content a.ep-item.active")?.attr("href")
                     ?.takeIf { isValidHref(it) }
-                    ?.let { fixUrlNull(it)?.trimEnd('/') }
+                    ?.let { fixUrlNull(normalizeDomainUrl(it))?.trimEnd('/') }
                     ?.takeIf { it.isNotBlank() }
                     ?.let { trailerOnlyUrls.add(it) }
             }
@@ -263,27 +423,16 @@ class YanHH3DProvider : MainAPI() {
 
                 for (epEl in watchDoc.select("#episodes-content a.ep-item")) {
                     val rawEpHref = epEl.attr("href").takeIf { isValidHref(it) } ?: continue
-                    val epUrl = fixUrlNull(rawEpHref) ?: continue
+                    val epUrl = fixUrlNull(normalizeDomainUrl(rawEpHref)) ?: continue
                     if (trailerOnlyUrls.contains(epUrl.trimEnd('/'))) continue
                     val epOrderText = epEl.selectFirst(".ssli-order")?.text()?.trim()?.ifBlank { null }
                         ?: epEl.attr("title").trim()
                     if (epOrderText.contains("trailer", true) || epUrl.contains("trailer", true)) continue
                     val isSub = epUrl.contains("/sever2/", ignoreCase = true) || isWatchUrlSub
                     val target = if (isSub) subMap else dubMap
-                    val epNum = Regex("""\b(\d+)\b""").find(epOrderText)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                        ?: (target.size + 1)
-                    val epLabel = if (epOrderText.isNotEmpty() && epOrderText.all { it.isDigit() }) {
-                        "Tập $epOrderText"
-                    } else {
-                        epOrderText.ifEmpty { "Tập $epNum" }
-                    }
-
-                    if (!target.containsKey(epNum)) {
-                        target[epNum] = newEpisode(epUrl) {
-                            this.name = epLabel
-                            this.episode = epNum
-                            this.season = 1
-                        }
+                    val entry = parseEpisodeEntry(epOrderText, epUrl, target.size)
+                    if (!target.containsKey(entry.key)) {
+                        target[entry.key] = entry
                     }
                 }
             } catch (_: Exception) {
@@ -292,31 +441,20 @@ class YanHH3DProvider : MainAPI() {
 
         // Cross-fill missing episodes between Sub and Dub
         // Giúp các phim dài tập có đủ tập 1..N dù người dùng chọn tab Dubbed hay Subbed
-        for ((num, ep) in subMap) {
-            if (!dubMap.containsKey(num)) {
-                dubMap[num] = newEpisode(ep.data) {
-                    this.name = "${ep.name} [Vietsub]"
-                    this.episode = num
-                    this.season = 1
-                }
+        for ((key, entry) in subMap) {
+            if (!dubMap.containsKey(key)) {
+                dubMap[key] = entry.copy(label = "${entry.label} [Vietsub]")
             }
         }
-        for ((num, ep) in dubMap) {
-            if (!subMap.containsKey(num)) {
-                subMap[num] = newEpisode(ep.data) {
-                    this.name = "${ep.name} [Thuyết Minh]"
-                    this.episode = num
-                    this.season = 1
-                }
+        for ((key, entry) in dubMap) {
+            if (!subMap.containsKey(key)) {
+                subMap[key] = entry.copy(label = "${entry.label} [Thuyết Minh]")
             }
         }
 
-        val dubEpisodes = dubMap.values.sortedBy { it.episode ?: Int.MAX_VALUE }
-        val subEpisodes = subMap.values.sortedBy { it.episode ?: Int.MAX_VALUE }
-        val actualMaxEp = maxOf(
-            dubEpisodes.maxOfOrNull { it.episode ?: 0 } ?: 0,
-            subEpisodes.maxOfOrNull { it.episode ?: 0 } ?: 0
-        )
+        val (dubEpisodes, dubMaxEp) = buildSortedEpisodes(dubMap)
+        val (subEpisodes, subMaxEp) = buildSortedEpisodes(subMap)
+        val actualMaxEp = maxOf(dubMaxEp, subMaxEp)
         val progress = EpisodeProgressHelper.resolve(
             rawStatus = infoStatus,
             rawCurrentText = infoDuration,
@@ -362,15 +500,44 @@ class YanHH3DProvider : MainAPI() {
         RegexOption.IGNORE_CASE
     )
 
+    private val hexUnicodeEscapeMap = arrayOf(
+        "\\/" to "/",
+        "\\u0026" to "&",
+        "\\u003d" to "=",
+        "\\u003D" to "=",
+        "\\u003f" to "?",
+        "\\u003F" to "?",
+        "\\u002f" to "/",
+        "\\u002F" to "/",
+        "\\u0025" to "%",
+        "\\u003a" to ":",
+        "\\u003A" to ":",
+        "\\x26" to "&",
+        "\\x3d" to "=",
+        "\\x3D" to "=",
+        "\\x2f" to "/",
+        "\\x2F" to "/",
+        "&amp;" to "&"
+    )
+
     private fun cleanStreamUrl(raw: String): String {
-        return raw.trim()
-            .replace("\\/", "/")
-            .replace("\\u0026", "&")
-            .replace("\\u003d", "=")
-            .replace("\\u003f", "?")
-            .replace("\\u002f", "/")
-            .replace("\\u0025", "%")
-            .replace("&amp;", "&")
+        val trimmed = raw.trim()
+        if (trimmed.indexOf('\\') < 0 && trimmed.indexOf('&') < 0) return trimmed
+        var out = trimmed
+        for ((from, to) in hexUnicodeEscapeMap) {
+            if (out.contains(from)) out = out.replace(from, to)
+        }
+        return out
+    }
+
+    private fun isTikTokHost(url: String): Boolean {
+        if (url.isBlank()) return false
+        return url.contains("tiktok", ignoreCase = true) ||
+            url.contains("ibytedtos", ignoreCase = true) ||
+            url.contains("byteoversea", ignoreCase = true) ||
+            url.contains("bytecdn", ignoreCase = true) ||
+            url.contains("ttwstatic", ignoreCase = true) ||
+            url.contains("muscdn", ignoreCase = true)
     }
 
     private fun normalizeExtractedUrl(baseUrl: String, raw: String?): String? {
@@ -423,7 +590,7 @@ class YanHH3DProvider : MainAPI() {
 
     private fun buildStreamHeaders(streamUrl: String, referer: String): Pair<String, Map<String, String>> {
         val isFb = streamUrl.contains("fbcdn.net", ignoreCase = true)
-        val isTikTok = streamUrl.contains("tiktok", ignoreCase = true)
+        val isTikTok = isTikTokHost(streamUrl)
         val effectiveReferer = if (isFb) "" else referer.trim()
         val reqHeaders = mutableMapOf("User-Agent" to CHROME_UA)
         if (effectiveReferer.isNotBlank()) {
@@ -465,24 +632,12 @@ class YanHH3DProvider : MainAPI() {
             360 -> 0
             else -> if (trimmed.contains("hd", ignoreCase = true)) 240 else 200
         }
-        val isFb = streamUrl.contains("fbcdn", true) || srcUrl.contains("play-fb", true) || srcUrl.contains("fbcdn", true)
-        val isStreamc = !isFb && srcUrl.contains("streamc", true)
-        val isTikTok = if (streamUrl.isNotBlank()) {
-            !isFb && !isStreamc && (streamUrl.contains("tiktok", true) || srcUrl.contains("tiktok", true))
-        } else {
-            !isFb && !isStreamc && (trimmed.endsWith("-") || srcUrl.contains("tiktok", true))
-        }
-        val isDefifa = !isFb && !isStreamc && !isTikTok && (
-            srcUrl.contains("streamrpt", true) || streamUrl.contains("streamrpt", true)
-            )
-        val isDrive = !isFb && !isStreamc && !isTikTok && !isDefifa && (
-            trimmed.endsWith("+") || srcUrl.contains("/embed/", true) || streamUrl.contains("storage=drive", true)
-            )
+        val flags = classifyFlags(label, srcUrl, streamUrl)
         val cdnScore = when {
-            isFb -> 50
-            isTikTok -> 45
-            isDrive -> 40
-            isStreamc -> 25
+            flags.isFb -> 50
+            flags.isTikTok -> 45
+            flags.isDrive -> 40
+            flags.isStreamc -> 25
             else -> 10 // Defifa / mirror dự phòng
         }
         // Khoảng cách 100 giữa các mức chất lượng đảm bảo CDN score (10..50) không bao giờ đảo thứ tự 4K > 2K > 1080/FHD > 720 > HD > 480 > 360
@@ -526,8 +681,8 @@ class YanHH3DProvider : MainAPI() {
             srcUrl.contains("fbcdn.net", ignoreCase = true)
         val isStreamc = !isFb && srcUrl.contains("streamc", ignoreCase = true)
         val isTikTok = !isFb && !isStreamc && (
-            streamUrl.contains("tiktok", ignoreCase = true) ||
-                srcUrl.contains("tiktok", ignoreCase = true) ||
+            isTikTokHost(streamUrl) ||
+                isTikTokHost(srcUrl) ||
                 (streamUrl.isBlank() && trimmed.endsWith("-"))
             )
         val isDefifa = !isFb && !isStreamc && !isTikTok && (
@@ -585,12 +740,35 @@ class YanHH3DProvider : MainAPI() {
         return Pair(serverLabel, rawQuality)
     }
 
-    private fun pickBestStreamMatch(srcUrl: String, candidates: Sequence<String>): String? {
+    private val htmlDataStreamRegex = Regex("""data-(?:stream-url|stream|url)=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val htmlDataObfRegex = Regex("""data-obf=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val htmlCcccVarRegex = Regex("""\b(?:var|let|const)?\s*cccc\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val htmlM3u8UrlTemplateRegex = Regex("""\bm3u8Url\s*=\s*[`"']([^`"']+)[`"']""", RegexOption.IGNORE_CASE)
+    private val htmlStoragePlaceholderRegex = Regex("""\$\{\s*storage\s*\}""", RegexOption.IGNORE_CASE)
+    private val urlStorageParamRegex = Regex("""[?&]storage=([^&#]+)""")
+    private val htmlStorageDefaultRegex = Regex("""urlParams\.get\(['"]storage['"]\)\s*\|\|\s*['"]([^'"]+)['"]""")
+    private val htmlStreamUrlVarRegex = Regex("""\b(?:window\.)?(?:streamURL|videoUrl|playUrl|hlsUrl)\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val htmlSourceVideoSrcRegex = Regex("""<(?:source|video)[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val htmlSourcesArrayRegex = Regex("""sources\s*:\s*\[([^\]]*)\]""", RegexOption.IGNORE_CASE)
+    private val htmlSourceObjRegex = Regex("""\{([^}]*)\}""")
+    private val htmlSourceObjUrlRegex = Regex("""["']?(?:file|src|url)["']?\s*:\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val htmlSourceObjLabelRegex = Regex("""["']?(?:label|quality|res|name)["']?\s*:\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val htmlJsonMediaUrlRegex = Regex(
+        """["']?(?:file|src|url|stream_url|hls|videoUrl|playUrl|link_m3u8|link_embed)["']?\s*:\s*["']([^"']+\.(?:m3u8|mpd|mp4|mkv|webm)[^"']*)["']""",
+        RegexOption.IGNORE_CASE
+    )
+    private val htmlRawMediaUrlRegex = Regex(
+        """["']((?:https?:)?\\?/\\?/[a-z0-9.-]+(?::\d+)?\\?/[^"'\s]+\.(?:m3u8|mpd|mp4)(?:\?[^"'\s]*)?)["']""",
+        RegexOption.IGNORE_CASE
+    )
+    private val obfUrlKeys = arrayOf("pU", "sU", "primaryUrl", "secondaryUrl", "m3u8", "stream", "url", "file", "src", "link")
+
+    private fun pickBestStreamMatch(srcUrl: String, candidates: Sequence<Pair<String?, String>>): String? {
         var bestUrl: String? = null
         var bestRes = -1
-        for (raw in candidates) {
+        for ((hint, raw) in candidates) {
             val normalized = normalizeExtractedUrl(srcUrl, raw) ?: continue
-            val res = resolutionFromHint(null, normalized)
+            val res = resolutionFromHint(hint, normalized)
             if (bestUrl == null || res > bestRes) {
                 bestUrl = normalized
                 bestRes = res
@@ -602,66 +780,66 @@ class YanHH3DProvider : MainAPI() {
     private fun extractStreamUrlFromHtml(srcUrl: String, html: String): String? {
         if (html.isBlank()) return null
 
-        Regex("""data-(?:stream-url|stream|url)=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-            .find(html)?.groupValues?.getOrNull(1)?.let { raw ->
-                normalizeExtractedUrl(srcUrl, raw)?.let { return it }
-            }
+        htmlDataStreamRegex.find(html)?.groupValues?.getOrNull(1)?.let { raw ->
+            normalizeExtractedUrl(srcUrl, raw)?.let { return it }
+        }
 
-        Regex("""data-obf=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-            .find(html)?.groupValues?.getOrNull(1)?.let { b64 ->
-                try {
-                    val json = JSONObject(decodeBase64(b64))
-                    normalizeExtractedUrl(srcUrl, json.str("pU"))?.let { return it }
-                    normalizeExtractedUrl(srcUrl, json.str("sU"))?.let { return it }
-                } catch (_: Exception) {
+        htmlDataObfRegex.find(html)?.groupValues?.getOrNull(1)?.let { b64 ->
+            try {
+                val json = JSONObject(decodeBase64(b64))
+                for (key in obfUrlKeys) {
+                    normalizeExtractedUrl(srcUrl, json.str(key))?.let { return it }
                 }
+            } catch (_: Exception) {
             }
+        }
 
-        Regex("""\b(?:var|let|const)?\s*cccc\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-            .find(html)?.groupValues?.getOrNull(1)?.let { raw ->
-                normalizeExtractedUrl(srcUrl, raw)?.let { return it }
-            }
+        htmlCcccVarRegex.find(html)?.groupValues?.getOrNull(1)?.let { raw ->
+            normalizeExtractedUrl(srcUrl, raw)?.let { return it }
+        }
 
-        Regex("""\bm3u8Url\s*=\s*[`"']([^`"']+)[`"']""", RegexOption.IGNORE_CASE)
-            .find(html)?.groupValues?.getOrNull(1)?.let { template ->
-                val storage = Regex("""[?&]storage=([^&#]+)""").find(srcUrl)?.groupValues?.getOrNull(1)
-                    ?: Regex("""urlParams\.get\(['"]storage['"]\)\s*\|\|\s*['"]([^'"]+)['"]""")
-                        .find(html)?.groupValues?.getOrNull(1)
-                    ?: "drive"
-                normalizeExtractedUrl(srcUrl, template.replace("\$" + "{storage}", storage))?.let { return it }
-            }
+        htmlM3u8UrlTemplateRegex.find(html)?.groupValues?.getOrNull(1)?.let { template ->
+            val storage = urlStorageParamRegex.find(srcUrl)?.groupValues?.getOrNull(1)
+                ?: htmlStorageDefaultRegex.find(html)?.groupValues?.getOrNull(1)
+                ?: "drive"
+            val expanded = htmlStoragePlaceholderRegex.replace(template, storage)
+            normalizeExtractedUrl(srcUrl, expanded)?.let { return it }
+        }
 
-        Regex("""\b(?:window\.)?streamURL\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-            .find(html)?.groupValues?.getOrNull(1)?.let { raw ->
-                normalizeExtractedUrl(srcUrl, raw)?.let { return it }
-            }
+        htmlStreamUrlVarRegex.find(html)?.groupValues?.getOrNull(1)?.let { raw ->
+            normalizeExtractedUrl(srcUrl, raw)?.let { return it }
+        }
 
         pickBestStreamMatch(
             srcUrl,
-            Regex("""<(?:source|video)[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                .findAll(html).mapNotNull { it.groupValues.getOrNull(1) }
+            htmlSourceVideoSrcRegex.findAll(html).mapNotNull { m ->
+                m.groupValues.getOrNull(1)?.let { null to it }
+            }
+        )?.let { return it }
+
+        val sourcesPairs = htmlSourcesArrayRegex.findAll(html).flatMap { arrMatch ->
+            val body = arrMatch.groupValues.getOrNull(1).orEmpty()
+            htmlSourceObjRegex.findAll(body).mapNotNull { objMatch ->
+                val objText = objMatch.groupValues.getOrNull(1).orEmpty()
+                val url = htmlSourceObjUrlRegex.find(objText)?.groupValues?.getOrNull(1) ?: return@mapNotNull null
+                val lbl = htmlSourceObjLabelRegex.find(objText)?.groupValues?.getOrNull(1)
+                lbl to url
+            }
+        }
+        pickBestStreamMatch(srcUrl, sourcesPairs)?.let { return it }
+
+        pickBestStreamMatch(
+            srcUrl,
+            htmlJsonMediaUrlRegex.findAll(html).mapNotNull { m ->
+                m.groupValues.getOrNull(1)?.let { null to it }
+            }
         )?.let { return it }
 
         pickBestStreamMatch(
             srcUrl,
-            Regex("""sources\s*:\s*\[\s*\{[^}]*["']?(?:file|src)["']?\s*:\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                .findAll(html).mapNotNull { it.groupValues.getOrNull(1) }
-        )?.let { return it }
-
-        pickBestStreamMatch(
-            srcUrl,
-            Regex(
-                """["']?(?:file|src|url)["']?\s*:\s*["']([^"']+\.(?:m3u8|mpd|mp4|mkv|webm)[^"']*)["']""",
-                RegexOption.IGNORE_CASE
-            ).findAll(html).mapNotNull { it.groupValues.getOrNull(1) }
-        )?.let { return it }
-
-        pickBestStreamMatch(
-            srcUrl,
-            Regex(
-                """["']((?:https?:)?\\?/\\?/[a-z0-9.-]+(?::\d+)?\\?/[^"'\s]+\.(?:m3u8|mpd|mp4)(?:\?[^"'\s]*)?)["']""",
-                RegexOption.IGNORE_CASE
-            ).findAll(html).mapNotNull { it.groupValues.getOrNull(1) }
+            htmlRawMediaUrlRegex.findAll(html).mapNotNull { m ->
+                m.groupValues.getOrNull(1)?.let { null to it }
+            }
         )?.let { return it }
 
         return null
@@ -830,7 +1008,6 @@ class YanHH3DProvider : MainAPI() {
         } else {
             doc.select("a[data-src], button[data-src]")
         }
-        val imageUrlRegex = Regex("""\.(?:jpe?g|png|webp|gif|svg)(?:\?.*)?$""", RegexOption.IGNORE_CASE)
         val parsed = serverElements.mapNotNull { el ->
             val rawSrc = el.attr("data-src").ifBlank { el.attr("data-url") }.ifBlank { el.attr("data-href") }.trim()
             if (!isValidHref(rawSrc) ||
@@ -860,7 +1037,7 @@ class YanHH3DProvider : MainAPI() {
         watchServersCache[watchUrl.trimEnd('/')] = entry
         doc.selectFirst("#episodes-content a.ep-item.active")?.attr("href")
             ?.takeIf { isValidHref(it) }
-            ?.let { fixUrlNull(it)?.trimEnd('/') }
+            ?.let { fixUrlNull(normalizeDomainUrl(it))?.trimEnd('/') }
             ?.takeIf { it.isNotBlank() }
             ?.let { watchServersCache[it] = entry }
         return parsed
@@ -873,7 +1050,7 @@ class YanHH3DProvider : MainAPI() {
             srcUrl.contains("/embed/", true) ||
             srcUrl.contains("play-fb", true) ||
             srcUrl.contains("fbcdn", true) ||
-            srcUrl.contains("tiktok", true) ||
+            isTikTokHost(srcUrl) ||
             srcUrl.contains("streamc", true)
     }
 
@@ -943,6 +1120,7 @@ class YanHH3DProvider : MainAPI() {
     }
 
     private suspend fun resolveSingleServerUrl(srcUrl: String): SingleResolveResult? {
+        val cleanMainRef = "${mainUrl.trimEnd('/')}/"
         val srcPath = srcUrl.substringBefore('?').substringBefore('#').lowercase()
         return when {
             srcUrl.contains("streamc", ignoreCase = true) -> {
@@ -956,7 +1134,7 @@ class YanHH3DProvider : MainAPI() {
                     srcPath.endsWith(".mov") ||
                     srcPath.endsWith(".flv")
                 ) -> {
-                SingleResolveResult(srcUrl, "$mainUrl/")
+                SingleResolveResult(srcUrl, cleanMainRef)
             }
             else -> {
                 val isDefifaHint = srcUrl.contains("streamrpt", ignoreCase = true)
@@ -970,7 +1148,7 @@ class YanHH3DProvider : MainAPI() {
                             val req = Request.Builder()
                                 .url(srcUrl)
                                 .header("User-Agent", CHROME_UA)
-                                .header("Referer", "$mainUrl/")
+                                .header("Referer", cleanMainRef)
                                 .build()
                             resolveClient.newCall(req).execute().use { resp ->
                                 val code = resp.code
@@ -1000,21 +1178,105 @@ class YanHH3DProvider : MainAPI() {
                     statusCode = outcome.first
                     resText = outcome.second
                     finalUrl = outcome.third
-                    if (statusCode == -2) return SingleResolveResult(finalUrl, "$mainUrl/")
+                    if (statusCode == -2) return SingleResolveResult(finalUrl, cleanMainRef)
                     if (resText.isNotBlank()) break
-                    if (statusCode in 400..499) return null
+                    if (statusCode in 400..499 && statusCode != 408 && statusCode != 429) return null
                     val elapsedMs = System.currentTimeMillis() - startMs
                     if (isDefifaHint && statusCode == 0 && elapsedMs >= 1500L) return null
-                    if (attempt == 0) kotlinx.coroutines.delay(120L)
+                    if (attempt == 0) delay(if (statusCode == 429) 350L else 140L)
                 }
                 if (resText.isBlank()) return null
                 if (resText.removePrefix("\uFEFF").trimStart().startsWith("#EXTM3U")) {
-                    SingleResolveResult(srcUrl, "$mainUrl/", safePrefetchedPlaylist(srcUrl, finalUrl, resText))
+                    SingleResolveResult(srcUrl, cleanMainRef, safePrefetchedPlaylist(srcUrl, finalUrl, resText))
                 } else {
-                    extractStreamUrlFromHtml(finalUrl, resText)?.let { SingleResolveResult(it, srcUrl) }
+                    val effectiveRef = if (originOf(finalUrl) != null && originOf(finalUrl) != originOf(srcUrl)) {
+                        finalUrl
+                    } else {
+                        srcUrl
+                    }
+                    extractStreamUrlFromHtml(finalUrl, resText)?.let { SingleResolveResult(it, effectiveRef) }
                 }
             }
         }
+    }
+
+    private data class RawResolved(
+        val rawLabel: String,
+        val srcUrl: String,
+        val streamUrl: String,
+        val referer: String,
+        val isTikTok: Boolean,
+        val isDefifa: Boolean,
+        val tierKey: String,
+        val normTierKey: String,
+        val prio: Int,
+        val prefetchedPlaylist: String? = null
+    )
+
+    private suspend fun resolveServerBatch(
+        servers: List<Pair<String, String>>,
+        allowGenericExtractor: Boolean,
+        resolvedDataUrl: String,
+        anyExternal: AtomicBoolean,
+        safeSubtitleCallback: (SubtitleFile) -> Unit,
+        safeCallback: (ExtractorLink) -> Unit
+    ): List<RawResolved> {
+        val cleanMainRef = "${mainUrl.trimEnd('/')}/"
+        return servers.mapBounded(5) { (rawLabel, srcUrl) ->
+            try {
+                if (isExternalExtractorUrl(srcUrl)) {
+                    val extOk = try {
+                        loadExtractor(srcUrl, cleanMainRef, safeSubtitleCallback, safeCallback)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (extOk) {
+                        anyExternal.set(true)
+                    }
+                    return@mapBounded null
+                }
+                val res = resolveSingleServerUrl(srcUrl)
+                if (res != null) {
+                    val flags = classifyFlags(rawLabel, srcUrl, res.streamUrl)
+                    val resolvedPrio = getServerPriority(rawLabel, srcUrl, res.streamUrl)
+                    RawResolved(
+                        rawLabel = rawLabel,
+                        srcUrl = srcUrl,
+                        streamUrl = res.streamUrl,
+                        referer = res.referer,
+                        isTikTok = flags.isTikTok,
+                        isDefifa = flags.isDefifa,
+                        tierKey = baseTierKey(rawLabel),
+                        normTierKey = normalizedTierKey(rawLabel, res.streamUrl),
+                        prio = resolvedPrio,
+                        prefetchedPlaylist = res.prefetchedPlaylist
+                    )
+                } else {
+                    if (allowGenericExtractor &&
+                        !srcUrl.contains("streamc", ignoreCase = true) &&
+                        !srcUrl.contains("streamrpt", ignoreCase = true)
+                    ) {
+                        val extOk = try {
+                            loadExtractor(srcUrl, resolvedDataUrl, safeSubtitleCallback, safeCallback)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (extOk) {
+                            anyExternal.set(true)
+                        }
+                    }
+                    null
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }.filterNotNull()
     }
 
     override suspend fun loadLinks(
@@ -1047,23 +1309,23 @@ class YanHH3DProvider : MainAPI() {
                     )
                 }
                 return true
+            } else {
+                linkCache.remove(targetKey)
             }
         }
 
         var resolvedDataUrl = targetData
         val cachedServers = watchServersCache[targetKey]?.let { (ts, list) ->
-            if (now - ts < WATCH_SERVERS_CACHE_TTL_MS && list.isNotEmpty()) list else null
+            if (now - ts < WATCH_SERVERS_CACHE_TTL_MS && list.isNotEmpty()) {
+                list
+            } else {
+                watchServersCache.remove(targetKey)
+                null
+            }
         }
         val allServers = cachedServers ?: run {
-            val doc = try {
-                http.get(targetData, headers = headers, timeout = 8L).document
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                ensureDomain(force = true)
-                resolvedDataUrl = normalizeDomainUrl(data)
-                http.get(resolvedDataUrl, headers = headers, timeout = 8L).document
-            }
+            val doc = getDocumentWithDomainRetry(targetData, timeoutSec = 8L)
+            resolvedDataUrl = normalizeDomainUrl(data)
             parseServerPairs(doc).also { parsed ->
                 if (parsed.isNotEmpty()) {
                     val ts = System.currentTimeMillis()
@@ -1082,10 +1344,7 @@ class YanHH3DProvider : MainAPI() {
         val tikTokNormTiers = HashSet<String>()
         for ((rawLabel, srcUrl) in workingServers) {
             val trimmed = rawLabel.trim()
-            val isTikTokCandidate = !srcUrl.contains("streamc", ignoreCase = true) &&
-                !srcUrl.contains("play-fb", ignoreCase = true) &&
-                (trimmed.endsWith("-") || srcUrl.contains("tiktok", ignoreCase = true))
-            if (isTikTokCandidate) {
+            if (classifyFlags(trimmed, srcUrl, "").isTikTok) {
                 baseTierKey(trimmed).takeIf { it.isNotEmpty() }?.let { tikTokExactTiers.add(it) }
                 normalizedTierKey(trimmed, srcUrl).takeIf { it.isNotEmpty() }?.let { tikTokNormTiers.add(it) }
             }
@@ -1105,78 +1364,15 @@ class YanHH3DProvider : MainAPI() {
         val safeCallback: (ExtractorLink) -> Unit = { link ->
             synchronized(emitLock) { callback(link) }
         }
-        data class RawResolved(
-            val rawLabel: String,
-            val srcUrl: String,
-            val streamUrl: String,
-            val referer: String,
-            val isTikTok: Boolean,
-            val isDefifa: Boolean,
-            val tierKey: String,
-            val normTierKey: String,
-            val prio: Int,
-            val prefetchedPlaylist: String? = null
+
+        val resolvedRaw = resolveServerBatch(
+            servers = fastAndPairedServers,
+            allowGenericExtractor = true,
+            resolvedDataUrl = resolvedDataUrl,
+            anyExternal = anyExternal,
+            safeSubtitleCallback = safeSubtitleCallback,
+            safeCallback = safeCallback
         )
-
-        suspend fun resolveBatch(servers: List<Pair<String, String>>, allowGenericExtractor: Boolean): List<RawResolved> {
-            return servers.amap { (rawLabel, srcUrl) ->
-                try {
-                    if (isExternalExtractorUrl(srcUrl)) {
-                        val extOk = try {
-                            loadExtractor(srcUrl, "${mainUrl.trimEnd('/')}/", safeSubtitleCallback, safeCallback)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            false
-                        }
-                        if (extOk) {
-                            anyExternal.set(true)
-                        }
-                        return@amap null
-                    }
-                    val res = resolveSingleServerUrl(srcUrl)
-                    if (res != null) {
-                        val flags = classifyFlags(rawLabel, srcUrl, res.streamUrl)
-                        val resolvedPrio = getServerPriority(rawLabel, srcUrl, res.streamUrl)
-                        RawResolved(
-                            rawLabel = rawLabel,
-                            srcUrl = srcUrl,
-                            streamUrl = res.streamUrl,
-                            referer = res.referer,
-                            isTikTok = flags.isTikTok,
-                            isDefifa = flags.isDefifa,
-                            tierKey = baseTierKey(rawLabel),
-                            normTierKey = normalizedTierKey(rawLabel, res.streamUrl),
-                            prio = resolvedPrio,
-                            prefetchedPlaylist = res.prefetchedPlaylist
-                        )
-                    } else {
-                        if (allowGenericExtractor &&
-                            !srcUrl.contains("streamc", ignoreCase = true) &&
-                            !srcUrl.contains("streamrpt", ignoreCase = true)
-                        ) {
-                            val extOk = try {
-                                loadExtractor(srcUrl, resolvedDataUrl, safeSubtitleCallback, safeCallback)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Exception) {
-                                false
-                            }
-                            if (extOk) {
-                                anyExternal.set(true)
-                            }
-                        }
-                        null
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    null
-                }
-            }.filterNotNull()
-        }
-
-        val resolvedRaw = resolveBatch(fastAndPairedServers, allowGenericExtractor = true)
         val attemptedSrcUrls = fastAndPairedServers.mapTo(HashSet()) { it.second }
 
         // Nếu chưa có link >= 1080p nào (hoặc chỉ mới có Defifa) và còn server chưa thử, thử nốt để tránh tụt xuống 720p/HD
@@ -1187,7 +1383,16 @@ class YanHH3DProvider : MainAPI() {
             val remaining = workingServers.filterNot { it.second in attemptedSrcUrls }
             if (remaining.isNotEmpty()) {
                 remaining.forEach { attemptedSrcUrls.add(it.second) }
-                allRaw.addAll(resolveBatch(remaining, allowGenericExtractor = !anyExternal.get()))
+                allRaw.addAll(
+                    resolveServerBatch(
+                        servers = remaining,
+                        allowGenericExtractor = !anyExternal.get(),
+                        resolvedDataUrl = resolvedDataUrl,
+                        anyExternal = anyExternal,
+                        safeSubtitleCallback = safeSubtitleCallback,
+                        safeCallback = safeCallback
+                    )
+                )
                 attemptedAllWorking = attemptedSrcUrls.size >= workingServers.size
             }
         }
@@ -1231,7 +1436,7 @@ class YanHH3DProvider : MainAPI() {
             }
         }
 
-        val tikTokProbeMap = tikTokItems.amap { item ->
+        val tikTokProbeMap = tikTokItems.mapBounded(4) { item ->
             val mirror = assignedMirrors[item.srcUrl]
             val probe = if (detectStreamType(item.streamUrl) == ExtractorLinkType.M3U8) {
                 probeTikTokStream(item.streamUrl, item.referer)
@@ -1338,7 +1543,14 @@ class YanHH3DProvider : MainAPI() {
             val remaining = workingServers.filterNot { it.second in attemptedSrcUrls }
             if (remaining.isNotEmpty()) {
                 remaining.forEach { attemptedSrcUrls.add(it.second) }
-                val extra = resolveBatch(remaining, allowGenericExtractor = true)
+                val extra = resolveServerBatch(
+                    servers = remaining,
+                    allowGenericExtractor = true,
+                    resolvedDataUrl = resolvedDataUrl,
+                    anyExternal = anyExternal,
+                    safeSubtitleCallback = safeSubtitleCallback,
+                    safeCallback = safeCallback
+                )
                 attemptedAllWorking = attemptedSrcUrls.size >= workingServers.size
                 for (item in extra) {
                     val (label, quality) = classifyServer(item.rawLabel, item.srcUrl, item.streamUrl, hasHybridMirror = false)
@@ -1417,10 +1629,8 @@ class YanHH3DProvider : MainAPI() {
             head.startsWith("{\"message")
     }
 
-    /** Kiểm tra nhanh playlist TikTok CDN trên tối đa 3 phân đoạn phân bố (0, 1, 3) để phát hiện link chết, rỗng, timeout hoặc 120B PNG. */
-    private suspend fun probeTikTokStream(streamUrl: String, referer: String): TikTokProbeResult {
-        var effectiveReferer = referer.trim()
-        suspend fun fetchPlaylist(ref: String): Triple<Int, String?, String> = withContext(Dispatchers.IO) {
+    private suspend fun fetchPlaylistRaw(streamUrl: String, ref: String): Triple<Int, String?, String> =
+        withContext(Dispatchers.IO) {
             try {
                 val reqBuilder = Request.Builder()
                     .url(streamUrl)
@@ -1442,9 +1652,12 @@ class YanHH3DProvider : MainAPI() {
             }
         }
 
-        var (code, plText, finalUrl) = fetchPlaylist(effectiveReferer)
+    /** Kiểm tra nhanh playlist TikTok CDN trên tối đa 3 phân đoạn phân bố (0, 1, 3) để phát hiện link chết, rỗng, timeout hoặc 120B PNG. */
+    private suspend fun probeTikTokStream(streamUrl: String, referer: String): TikTokProbeResult {
+        var effectiveReferer = referer.trim()
+        var (code, plText, finalUrl) = fetchPlaylistRaw(streamUrl, effectiveReferer)
         if ((code == 401 || code == 403) && effectiveReferer.isNotBlank()) {
-            val retry = fetchPlaylist("")
+            val retry = fetchPlaylistRaw(streamUrl, "")
             if (retry.first in 200..299 && !retry.second.isNullOrBlank()) {
                 code = retry.first
                 plText = retry.second
@@ -1520,7 +1733,8 @@ class YanHH3DProvider : MainAPI() {
                 if (ref.isNotBlank()) reqBuilder.header("Referer", ref)
                 probeClient.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) {
-                        val transient = resp.code == 408 || resp.code == 429
+                        val transient = resp.code == 408 || resp.code == 429 ||
+                            resp.code == 502 || resp.code == 503 || resp.code == 504
                         return resp.code to SegProbe(ok = false, timedOut = transient)
                     }
                     val ct = resp.header("Content-Type")?.lowercase().orEmpty()
@@ -1566,7 +1780,7 @@ class YanHH3DProvider : MainAPI() {
                         firstProbe
                     }
                 }
-            }.map { it.await() }
+            }.awaitAll()
         }
         val working = results.count { it.ok }
         val anyTimedOut = results.any { it.timedOut }

@@ -1,19 +1,27 @@
 package com.khophim.common
 
 import com.lagradost.cloudstream3.ShowStatus
+import java.util.Locale
 
 /**
  * Chuẩn hóa số tập trên thẻ phim, tính tiến độ (ví dụ: 21/40) và xác định trạng thái
  * Hoàn thành / Đang tiến hành cho trang chi tiết Cloudstream.
  */
 object EpisodeProgressHelper {
-    private val trailerKeywords = listOf("trailer", "sắp chiếu", "sap chieu", "teaser", "preview")
-    private val pairRegex = Regex("""(\d+)\s*/\s*(\d+)""")
-    private val rangeRegex = Regex("""\b\d+\s*[~-]\s*(\d+)\b""")
-    private val labeledEpRegex = Regex("""(?:tập|tap|ep|episode)\s*(\d+)""", RegexOption.IGNORE_CASE)
+    private val trailerKeywords = listOf(
+        "trailer", "sắp chiếu", "sap chieu", "chưa chiếu", "chua chieu",
+        "teaser", "preview", "coming soon", "upcoming", "not yet aired"
+    )
+    private val pairRegex = Regex("""(?<![\d/])(\d+)\s*/\s*(\d+)(?![\d/])""")
+    private val rangeRegex = Regex("""\b\d+\s*[~–—-]\s*(\d+)\b""")
+    private val labeledEpRegex = Regex(
+        """(?:^|[^\p{L}\p{N}])(?:tập|tap|ep|episode)[\s.:#-]*(\d+)""",
+        RegexOption.IGNORE_CASE
+    )
     private val firstNumRegex = Regex("""\b(\d+)\b""")
+    private val endWordRegex = Regex("""\bend\b""", RegexOption.IGNORE_CASE)
     private val nonEpUnitRegex = Regex(
-        """^\s*(?:phút|phut|min|mins|minute|minutes|p|h|giờ|gio|hr|hrs|k|gb|mb|fps|hz|bit)(?=$|[^\p{L}\p{N}])""",
+        """^\s*(?:phút|phut|min|mins|minute|minutes|giây|giay|sec|secs|p|h|giờ|gio|hr|hrs|k|tb|gb|mb|kb|kbps|mbps|fps|hz|bit)(?=$|[^\p{L}\p{N}])""",
         RegexOption.IGNORE_CASE
     )
 
@@ -25,7 +33,7 @@ object EpisodeProgressHelper {
 
     fun parseEpCountFromBadge(raw: String?, isMovie: Boolean = false): Int? {
         val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val lower = clean.lowercase()
+        val lower = clean.lowercase(Locale.ROOT)
         if (trailerKeywords.any { lower.contains(it) }) return null
         if (lower == "full" || lower == "tập full" || lower == "tap full") {
             return if (isMovie) 1 else null
@@ -40,8 +48,10 @@ object EpisodeProgressHelper {
                 m.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let { return it }
             }
         }
-        labeledEpRegex.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
-            return it.takeIf { n -> n > 0 }
+        for (m in labeledEpRegex.findAll(clean)) {
+            val tail = clean.substring(m.range.last + 1)
+            if (nonEpUnitRegex.containsMatchIn(tail)) continue
+            m.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let { return it }
         }
         for (m in firstNumRegex.findAll(clean)) {
             val tail = clean.substring(m.range.last + 1)
@@ -84,8 +94,8 @@ object EpisodeProgressHelper {
         }
 
         val currClean = rawCurrentText?.trim().orEmpty()
-        val currLower = currClean.lowercase()
-        val statusLower = rawStatus?.trim()?.lowercase().orEmpty()
+        val currLower = currClean.lowercase(Locale.ROOT)
+        val statusLower = rawStatus?.trim()?.lowercase(Locale.ROOT).orEmpty()
         val isTrailer = trailerKeywords.any { currLower.contains(it) || statusLower.contains(it) }
 
         val pair = if (!isTrailer) pairRegex.find(currClean) else null
@@ -98,10 +108,13 @@ object EpisodeProgressHelper {
         val totalEp = if (parsedTotal > 0) maxOf(parsedTotal, currentEp) else 0
 
         val explicitCompleted = statusLower.contains("complet") ||
+            statusLower.contains("finish") ||
+            statusLower.contains("ended") ||
             statusLower.contains("hoàn thành") ||
             statusLower.contains("hoan thanh") ||
             statusLower.contains("hoàn tất") ||
             statusLower.contains("hoan tat") ||
+            endWordRegex.containsMatchIn(statusLower) ||
             currLower.contains("hoàn tất") ||
             currLower.contains("hoàn thành") ||
             currLower.contains("hoan tat") ||
@@ -113,7 +126,7 @@ object EpisodeProgressHelper {
             currLower.contains("full bo") ||
             currLower.contains("trọn bộ") ||
             currLower.contains("tron bo") ||
-            Regex("""\bend\b""").containsMatchIn(currLower)
+            endWordRegex.containsMatchIn(currLower)
 
         val explicitOngoing = statusLower.contains("ongoing") ||
             statusLower.contains("đang") ||
