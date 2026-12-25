@@ -60,7 +60,7 @@ object TmdbCreditsHelper {
             if (now - entry.timestamp < ttl) {
                 return if (entry.actors.isNotEmpty()) entry.actors else fallback
             }
-            cache.remove(cacheKey)
+            cache.remove(cacheKey, entry)
         }
 
         return inFlightKeys.withLock(cacheKey) {
@@ -70,7 +70,7 @@ object TmdbCreditsHelper {
                 if (checkNow - entry.timestamp < ttl) {
                     return@withLock if (entry.actors.isNotEmpty()) entry.actors else fallback
                 }
-                cache.remove(cacheKey)
+                cache.remove(cacheKey, entry)
             }
 
             var cacheableEmpty = false

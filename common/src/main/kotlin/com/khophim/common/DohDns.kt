@@ -12,11 +12,13 @@ import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ProtocolException
 import java.net.Proxy
+import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.Locale
@@ -27,7 +29,9 @@ import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.SSLPeerUnverifiedException
 
 /**
  * DNS ưu tiên IPv4 (tránh nghẽn/treo trên tuyến IPv6 lỗi), đua DoH 1.1.1.1 & 8.8.8.8 song song
@@ -125,6 +129,17 @@ object DohDns : Dns {
         ThreadPoolExecutor.AbortPolicy()
     )
 
+    // Pool riêng cho làm mới nền (chạy tuần tự) để không bao giờ tự làm cạn dohPool của foreground race
+    private val dohRefreshPool = ThreadPoolExecutor(
+        0,
+        2,
+        30L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+        ThreadFactory { r -> Thread(r, "doh-refresh-dns").apply { isDaemon = true } },
+        ThreadPoolExecutor.AbortPolicy()
+    )
+
     @Volatile
     private var upstreamFallbackDns: Dns? = null
 
@@ -154,10 +169,10 @@ object DohDns : Dns {
         negativeCache.remove(hostKey)
         if (cache.size >= CACHE_MAX_ENTRIES && !cache.containsKey(hostKey)) {
             for ((k, entry) in cache.entries.toList()) {
-                if (now - entry.first >= CACHE_TTL_MS) cache.remove(k)
+                if (now - entry.first >= CACHE_TTL_MS) cache.remove(k, entry)
             }
             if (cache.size >= CACHE_MAX_ENTRIES) {
-                cache.entries.sortedBy { it.value.first }.take(64).forEach { cache.remove(it.key) }
+                cache.entries.sortedBy { it.value.first }.take(64).forEach { cache.remove(it.key, it.value) }
             }
         }
         cache[hostKey] = now to addrs
@@ -166,10 +181,10 @@ object DohDns : Dns {
     private fun putNegativeCache(hostKey: String, now: Long) {
         if (negativeCache.size >= NEGATIVE_CACHE_MAX_ENTRIES && !negativeCache.containsKey(hostKey)) {
             for ((k, exp) in negativeCache.entries.toList()) {
-                if (exp <= now) negativeCache.remove(k)
+                if (exp <= now) negativeCache.remove(k, exp)
             }
             if (negativeCache.size >= NEGATIVE_CACHE_MAX_ENTRIES) {
-                negativeCache.entries.sortedBy { it.value }.take(64).forEach { negativeCache.remove(it.key) }
+                negativeCache.entries.sortedBy { it.value }.take(64).forEach { negativeCache.remove(it.key, it.value) }
             }
         }
         negativeCache[hostKey] = now + NEGATIVE_CACHE_TTL_MS
@@ -223,7 +238,7 @@ object DohDns : Dns {
         demotedIps[key] = now + IP_DEMOTE_MS
         if (demotedIps.size > 512) {
             for ((k, exp) in demotedIps.entries.toList()) {
-                if (exp <= now) demotedIps.remove(k)
+                if (exp <= now) demotedIps.remove(k, exp)
             }
         }
     }
@@ -304,9 +319,14 @@ object DohDns : Dns {
         val myInFlight = InFlightLookup()
         val existing = inFlightLookups.putIfAbsent(hostKey, myInFlight)
         if (existing != null) {
-            val completed = runCatching {
+            val completed = try {
                 existing.latch.await(IN_FLIGHT_WAIT_MS, TimeUnit.MILLISECONDS)
-            }.getOrDefault(false)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            } catch (_: Exception) {
+                false
+            }
             if (completed) {
                 val res = existing.result
                 if (!res.isNullOrEmpty()) {
@@ -341,9 +361,9 @@ object DohDns : Dns {
     ) {
         if (!refreshingHosts.add(hostKey)) return
         runCatching {
-            dohPool.execute {
+            dohRefreshPool.execute {
                 try {
-                    val (extra, _) = resolveViaDoh(hostname)
+                    val extra = resolveViaDohSequential(hostname)
                     if (extra.isNotEmpty()) {
                         val merged = if (baseIpv4.isNotEmpty()) mergeIpv4First(baseIpv4, extra) else extra
                         putCache(hostKey, System.currentTimeMillis(), merged)
@@ -421,8 +441,8 @@ object DohDns : Dns {
             return prioritizeHealthy(hostKey, cachedEntry.second, now)
         }
 
-        // Chỉ negative-cache khi cả system DNS hoàn tất rỗng và ít nhất một DoH trả HTTP 200 hợp lệ
-        if (dohCleanEmpty && (sysFut == null || sysFut.isDone)) {
+        // Chỉ negative-cache khi cả system DNS thực sự hoàn tất rỗng và ít nhất một DoH trả NXDOMAIN (status 3)
+        if (dohCleanEmpty && sysFut != null && sysFut.isDone) {
             putNegativeCache(hostKey, System.currentTimeMillis())
         }
 
@@ -450,6 +470,9 @@ object DohDns : Dns {
         if (fut == null) return emptyList()
         return try {
             fut.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            emptyList()
         } catch (_: Exception) {
             emptyList()
         }
@@ -481,9 +504,15 @@ object DohDns : Dns {
         return if (nextProbe != null) listOf(nextProbe) else dohEndpoints
     }
 
-    private fun fetchDohEndpoint(endpoint: DohEndpoint, encodedHost: String): DohFetchOutcome {
+    private fun shouldIgnoreDohFailure(raceDone: AtomicBoolean): Boolean =
+        raceDone.get() || Thread.currentThread().isInterrupted
+
+    private fun fetchDohEndpoint(
+        endpoint: DohEndpoint,
+        encodedHost: String,
+        raceDone: AtomicBoolean
+    ): DohFetchOutcome {
         val url = "${endpoint.urlPrefix}$encodedHost&type=A"
-        val now = System.currentTimeMillis()
         return try {
             val req = Request.Builder()
                 .url(url)
@@ -491,24 +520,30 @@ object DohDns : Dns {
                 .build()
             dohQueryClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    endpoint.health.recordFailure(now)
+                    if (!shouldIgnoreDohFailure(raceDone)) {
+                        endpoint.health.recordFailure(System.currentTimeMillis())
+                    }
                     return DohFetchOutcome(emptyList(), cleanAnswer = false)
                 }
                 val rawBody = readBodyBounded(resp, DOH_MAX_RESPONSE_BYTES)
                 val body = rawBody?.removePrefix("\uFEFF")?.trimStart()
                 if (body.isNullOrBlank() || !body.startsWith("{")) {
-                    endpoint.health.recordFailure(now)
+                    if (!shouldIgnoreDohFailure(raceDone)) {
+                        endpoint.health.recordFailure(System.currentTimeMillis())
+                    }
                     return DohFetchOutcome(emptyList(), cleanAnswer = false)
                 }
                 val json = JSONObject(body)
                 val status = json.optInt("Status", 0)
                 if (status == 2) { // SERVFAIL
-                    endpoint.health.recordFailure(now)
+                    if (!shouldIgnoreDohFailure(raceDone)) {
+                        endpoint.health.recordFailure(System.currentTimeMillis())
+                    }
                     return DohFetchOutcome(emptyList(), cleanAnswer = false)
                 }
                 endpoint.health.recordSuccess()
                 val answers = json.optJSONArray("Answer")
-                    ?: return DohFetchOutcome(emptyList(), cleanAnswer = (status == 0 || status == 3))
+                    ?: return DohFetchOutcome(emptyList(), cleanAnswer = (status == 3))
                 val addrs = ArrayList<InetAddress>(answers.length())
                 for (i in 0 until answers.length()) {
                     val ans = answers.optJSONObject(i) ?: continue
@@ -521,10 +556,13 @@ object DohDns : Dns {
                         }
                     }
                 }
-                DohFetchOutcome(addrs, cleanAnswer = (status == 0 || status == 3))
+                DohFetchOutcome(addrs, cleanAnswer = (status == 3))
             }
         } catch (_: Exception) {
-            endpoint.health.recordFailure(now)
+            // Không mở circuit breaker cho endpoint thua cuộc bị race cancel/interrupt
+            if (!shouldIgnoreDohFailure(raceDone)) {
+                endpoint.health.recordFailure(System.currentTimeMillis())
+            }
             DohFetchOutcome(emptyList(), cleanAnswer = false)
         }
     }
@@ -536,13 +574,14 @@ object DohDns : Dns {
         val encoded = URLEncoder.encode(hostname, "UTF-8")
         val endpoints = selectDohEndpoints(System.currentTimeMillis())
         val futs = ArrayList<java.util.concurrent.Future<DohFetchOutcome>>(endpoints.size)
+        val raceDone = AtomicBoolean(false)
         var sawCleanAnswer = false
         var sysChecked = (sysFut == null)
         return try {
             val ecs = ExecutorCompletionService<DohFetchOutcome>(dohPool)
             for (ep in endpoints) {
                 runCatching {
-                    futs.add(ecs.submit(java.util.concurrent.Callable { fetchDohEndpoint(ep, encoded) }))
+                    futs.add(ecs.submit(java.util.concurrent.Callable { fetchDohEndpoint(ep, encoded, raceDone) }))
                 }
             }
             val deadline = System.currentTimeMillis() + DOH_RACE_DEADLINE_MS
@@ -579,47 +618,30 @@ object DohDns : Dns {
                 }
             }
             fallbackV6 to sawCleanAnswer
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            emptyList<InetAddress>() to sawCleanAnswer
         } catch (_: Exception) {
             emptyList<InetAddress>() to sawCleanAnswer
         } finally {
+            raceDone.set(true)
             for (f in futs) {
                 if (!f.isDone) f.cancel(true)
             }
         }
     }
 
-    private fun resolveViaDoh(hostname: String): Pair<List<InetAddress>, Boolean> {
+    private fun resolveViaDohSequential(hostname: String): List<InetAddress> {
         val encoded = URLEncoder.encode(hostname, "UTF-8")
         val endpoints = selectDohEndpoints(System.currentTimeMillis())
-        val futs = ArrayList<java.util.concurrent.Future<DohFetchOutcome>>(endpoints.size)
-        var sawCleanAnswer = false
-        return try {
-            val ecs = ExecutorCompletionService<DohFetchOutcome>(dohPool)
-            for (ep in endpoints) {
-                runCatching {
-                    futs.add(ecs.submit(java.util.concurrent.Callable { fetchDohEndpoint(ep, encoded) }))
-                }
-            }
-            if (futs.isEmpty()) return emptyList<InetAddress>() to false
-            val deadline = System.currentTimeMillis() + DOH_RACE_DEADLINE_MS
-            for (i in futs.indices) {
-                val remain = deadline - System.currentTimeMillis()
-                if (remain <= 0L) break
-                val fut = ecs.poll(remain, TimeUnit.MILLISECONDS) ?: break
-                val outcome = runCatching { fut.get() }.getOrNull() ?: continue
-                if (outcome.cleanAnswer) sawCleanAnswer = true
-                if (outcome.addrs.isNotEmpty()) {
-                    return outcome.addrs to true
-                }
-            }
-            emptyList<InetAddress>() to sawCleanAnswer
-        } catch (_: Exception) {
-            emptyList<InetAddress>() to sawCleanAnswer
-        } finally {
-            for (f in futs) {
-                if (!f.isDone) f.cancel(true)
+        val unusedCancel = AtomicBoolean(false)
+        for (ep in endpoints) {
+            val outcome = fetchDohEndpoint(ep, encoded, unusedCancel)
+            if (outcome.addrs.isNotEmpty()) {
+                return outcome.addrs
             }
         }
+        return emptyList()
     }
 
     private val ipHealthEventListenerFactory = EventListener.Factory {
@@ -692,11 +714,16 @@ object DohDns : Dns {
             }
 
             override fun callFailed(call: Call, ioe: IOException) {
+                val msg = ioe.message
                 if (
                     !call.isCanceled() &&
-                    ioe.message != "Canceled" &&
+                    !msg.equals("Canceled", ignoreCase = true) &&
+                    !msg.equals("Socket closed", ignoreCase = true) &&
                     ioe !is UnknownHostException &&
-                    ioe !is ProtocolException
+                    ioe !is ProtocolException &&
+                    ioe !is SSLPeerUnverifiedException &&
+                    ioe.javaClass.simpleName != "StreamResetException" &&
+                    (ioe !is InterruptedIOException || ioe is SocketTimeoutException)
                 ) {
                     val host = activeHost
                     val addr = activeAddr

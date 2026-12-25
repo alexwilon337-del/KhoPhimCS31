@@ -83,6 +83,7 @@ object HlsStreamProxy {
     )
     private val keyOrMapUriRegex = Regex("(?<![A-Z0-9-])URI=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
     private val keyFormatAttrRegex = Regex("""(?:^|[,:\s])KEYFORMAT="([^"]+)"""", RegexOption.IGNORE_CASE)
+    private val keyIvAttrRegex = Regex("""(?:^|[,:\s])IV=""", RegexOption.IGNORE_CASE)
     private val byteRangeAttrRegex = Regex("(?:^|[,:\\s])BYTERANGE=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
     private val stripByteRangeAttrRegex = Regex(",\\s*BYTERANGE=\"[^\"]*\"|BYTERANGE=\"[^\"]*\"\\s*,\\s*", RegexOption.IGNORE_CASE)
     private val resolutionAttrRegex = Regex("""RESOLUTION=(\d+)x(\d+)""", RegexOption.IGNORE_CASE)
@@ -534,7 +535,9 @@ object HlsStreamProxy {
             try {
                 if (!awaitHeader(headerTimeoutMs)) return false
                 synchronized(lock) {
-                    if (streamFailed || cancelled.get() || releasedUpTo > 0) return false
+                    if (streamFailed || cancelled.get() || releasedUpTo > 0 ||
+                        (completed && chunks.isEmpty() && cachedResult == null && totalPayloadLength != 0L)
+                    ) return false
                     readerId = ++nextReaderId
                     readerCursors[readerId] = 0
                 }
@@ -1110,10 +1113,30 @@ object HlsStreamProxy {
             session.probeCache.clear()
         }
         val bytes = rewritten.toByteArray(Charsets.UTF_8)
-        if (session.isMaster || (session.isVod && session.segUrls.isNotEmpty())) {
+        if (isRewrittenPlaylistUsable(session, rewritten) &&
+            (session.isMaster || (session.isVod && session.segUrls.isNotEmpty()))
+        ) {
             session.rewrittenPlaylist = bytes
         }
         return bytes
+    }
+
+    private fun isRewrittenPlaylistUsable(session: PlaylistSession, rewritten: String): Boolean {
+        val segMarker = "/s/${session.id}/"
+        if (rewritten.contains(segMarker)) return true
+        if (!session.isMaster) return false
+        var prevWasStreamInf = false
+        for (rawLine in rewritten.lineSequence()) {
+            val t = rawLine.trim()
+            if (t.isEmpty()) continue
+            if (t.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                prevWasStreamInf = true
+            } else if (prevWasStreamInf && !t.startsWith("#")) {
+                if (t.startsWith("http://127.0.0.1:") && t.contains("/p/")) return true
+                prevWasStreamInf = false
+            }
+        }
+        return false
     }
 
     private fun isUsableM3u8(rawText: String?): Boolean {
@@ -1161,6 +1184,7 @@ object HlsStreamProxy {
             if (existingCached != null && !fallbackExpired && (session.isVod || session.isMaster)) {
                 return@synchronized existingCached
             }
+            val prevRewritten = session.rewrittenPlaylist
             val prevIsVod = session.isVod
             val prevIsMaster = session.isMaster
             val prevIsFmp4 = session.isFmp4
@@ -1174,8 +1198,10 @@ object HlsStreamProxy {
             val prevHeaders = session.activePrimaryHeaders
             val prevUsingFallback = session.usingFallbackPlaylist
             val prevFallbackCachedAt = session.fallbackCachedAt
+            val isChildVariantSession = !session.masterFallbackUrl.isNullOrBlank() || session.variantFallbackUrls.isNotEmpty()
 
             fun restoreSnapshot() {
+                session.rewrittenPlaylist = prevRewritten
                 session.isVod = prevIsVod
                 session.isMaster = prevIsMaster
                 session.isFmp4 = prevIsFmp4
@@ -1195,8 +1221,12 @@ object HlsStreamProxy {
                 res: FetchResult,
                 raw: String,
                 hdrs: Map<String, String>,
-                isFallback: Boolean
+                isFallback: Boolean,
+                rejectMaster: Boolean = false
             ): ByteArray? {
+                if (rejectMaster && raw.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                    return null
+                }
                 val seededBytes = seedPlaylistLocked(
                     session = session,
                     finalUrl = res.finalUrl,
@@ -1205,7 +1235,10 @@ object HlsStreamProxy {
                     overrideHeaders = hdrs,
                     overrideUsingFallback = isFallback
                 )
-                if (session.isMaster || session.segUrls.isNotEmpty()) {
+                val usable = isRewrittenPlaylistUsable(session, seededBytes.toString(Charsets.UTF_8))
+                if (usable && (!rejectMaster || !session.isMaster) &&
+                    (session.isMaster || session.segUrls.isNotEmpty())
+                ) {
                     session.activePrimaryHeaders = hdrs
                     session.usingFallbackPlaylist = isFallback
                     session.fallbackCachedAt = if (isFallback) nowLocked else 0L
@@ -1232,7 +1265,7 @@ object HlsStreamProxy {
             val finalResult = fetchPlaylistWithRetry(session.upstreamUrl, session.headers)
             val rawText = finalResult?.bytes?.toString(Charsets.UTF_8)
             if (finalResult != null && !rawText.isNullOrBlank() && isUsableM3u8(rawText)) {
-                tryCommitCandidate(finalResult, rawText, session.headers, isFallback = false)?.let {
+                tryCommitCandidate(finalResult, rawText, session.headers, isFallback = false, rejectMaster = isChildVariantSession)?.let {
                     return@synchronized it
                 }
             }
@@ -1241,7 +1274,7 @@ object HlsStreamProxy {
                 val fbRes = fetchPlaylistWithRetry(fbUpstream, session.fallbackHeaders)
                 val fbText = fbRes?.bytes?.toString(Charsets.UTF_8)
                 if (fbRes != null && !fbText.isNullOrBlank() && isUsableM3u8(fbText)) {
-                    tryCommitCandidate(fbRes, fbText, session.fallbackHeaders, isFallback = true)?.let {
+                    tryCommitCandidate(fbRes, fbText, session.fallbackHeaders, isFallback = true, rejectMaster = isChildVariantSession)?.let {
                         return@synchronized it
                     }
                 }
@@ -1253,8 +1286,26 @@ object HlsStreamProxy {
                 val fbRes = fetchPlaylistWithRetry(masterFb, fbHeaders)
                 val fbText = fbRes?.bytes?.toString(Charsets.UTF_8)
                 if (fbRes != null && !fbText.isNullOrBlank() && isUsableM3u8(fbText)) {
-                    tryCommitCandidate(fbRes, fbText, fbHeaders, isFallback = true)?.let {
-                        return@synchronized it
+                    if (isChildVariantSession && fbText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                        // ExoPlayer expects a media playlist from a variant URI; resolve master fallback to its best media variant
+                        val cleanFbText = fbText.removePrefix("\uFEFF")
+                        val fbVariants = rankMasterVariants(cleanFbText.lines(), fbRes.finalUrl.toHttpUrlOrNull())
+                        val fbDeadline = System.currentTimeMillis() + PLAYLIST_FALLBACK_BUDGET_MS
+                        for (mv in fbVariants) {
+                            if (!triedUrls.add(mv.absUrl)) continue
+                            if (System.currentTimeMillis() >= fbDeadline) break
+                            val mvRes = fetchRawBytes(mv.absUrl, fbHeaders)
+                            val mvText = mvRes.bytes?.toString(Charsets.UTF_8)
+                            if (!mvText.isNullOrBlank() && isUsableM3u8(mvText)) {
+                                tryCommitCandidate(mvRes, mvText, fbHeaders, isFallback = true, rejectMaster = true)?.let {
+                                    return@synchronized it
+                                }
+                            }
+                        }
+                    } else {
+                        tryCommitCandidate(fbRes, fbText, fbHeaders, isFallback = true, rejectMaster = isChildVariantSession)?.let {
+                            return@synchronized it
+                        }
                     }
                 }
             }
@@ -1266,7 +1317,7 @@ object HlsStreamProxy {
                     val vfRes = fetchRawBytes(vfUrl, session.headers)
                     val vfText = vfRes.bytes?.toString(Charsets.UTF_8)
                     if (!vfText.isNullOrBlank() && isUsableM3u8(vfText)) {
-                        tryCommitCandidate(vfRes, vfText, session.headers, isFallback = true)?.let {
+                        tryCommitCandidate(vfRes, vfText, session.headers, isFallback = true, rejectMaster = true)?.let {
                             return@synchronized it
                         }
                     }
@@ -1353,6 +1404,8 @@ object HlsStreamProxy {
                     } catch (_: RejectedExecutionException) {
                         session.inFlight.remove(idx, created)
                         created.finishFailure()
+                        streamRangeOrHeadSegment(socket, session, idx, rangeHeader ?: "bytes=0-", isHead, contentType)
+                        return
                     }
                 }
             }
@@ -1423,13 +1476,15 @@ object HlsStreamProxy {
         headers: Map<String, String>,
         skipEncodingAndRange: Boolean = true
     ) {
-        for ((k, v) in headers) {
-            if (k.isBlank() || v.isEmpty()) continue
+        for ((rawKey, rawVal) in headers) {
+            val k = rawKey.trim()
+            val v = rawVal.trim()
+            if (k.isEmpty() || v.isEmpty()) continue
             if (v.indexOf('\r') >= 0 || v.indexOf('\n') >= 0) continue
             if (k.equals("Host", ignoreCase = true) || k.equals("Content-Length", ignoreCase = true)) continue
             if (k.equals("Accept-Encoding", ignoreCase = true)) continue
             if (skipEncodingAndRange && k.equals("Range", ignoreCase = true)) continue
-            reqBuilder.header(k, v)
+            runCatching { reqBuilder.header(k, v) }
         }
     }
 
@@ -1585,6 +1640,83 @@ object HlsStreamProxy {
         writeBytes(socket, body, 0, contentType, rangeHeader, isHead)
     }
 
+    private data class MasterVariant(
+        val infLine: String,
+        val absUrl: String,
+        val isAudioOnly: Boolean,
+        val effectiveHeight: Int,
+        val rankHeight: Int,
+        val effectivePixels: Long,
+        val effectiveBandwidth: Long,
+        val frameRate: Double
+    )
+
+    private fun rankMasterVariants(lines: List<String>, baseUrl: HttpUrl?): List<MasterVariant> {
+        val variants = ArrayList<MasterVariant>()
+        var pendingInfLine: String? = null
+        for (rawLine in lines) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                pendingInfLine = line
+                continue
+            }
+            if (pendingInfLine != null && !line.startsWith("#")) {
+                val inf = pendingInfLine
+                pendingInfLine = null
+                val abs = resolveUri(baseUrl, line)
+                if (!abs.startsWith("http://", ignoreCase = true) &&
+                    !abs.startsWith("https://", ignoreCase = true)
+                ) {
+                    continue
+                }
+                val resMatch = resolutionAttrRegex.find(inf)
+                val w = resMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                val h = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+                val hintH = resolutionFromHint(null, abs)
+                val effH = if (h > 0) h else hintH
+                val codecs = codecsAttrRegex.find(inf)?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
+                val hasVideoCodec = codecs.isEmpty() || codecs.split(',').any { c ->
+                    val t = c.trim()
+                    t.startsWith("avc") || t.startsWith("hvc") || t.startsWith("hev") ||
+                        t.startsWith("dvh") || t.startsWith("dva") || t.startsWith("av01") ||
+                        t.startsWith("vp09") || t.startsWith("vp9") || t.startsWith("vp8") ||
+                        t.startsWith("mp4v")
+                }
+                val isAudioOnly = w == 0 && h == 0 && hintH == 0 && codecs.isNotEmpty() && !hasVideoCodec
+                val bw = bandwidthAttrRegex.find(inf)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                val avgBw = avgBandwidthAttrRegex.find(inf)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                val effBw = if (avgBw > 0L) avgBw else bw
+                val fps = frameRateAttrRegex.find(inf)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 0.0
+                val rankH = when {
+                    effH > 0 -> effH
+                    isAudioOnly -> 0
+                    effBw >= 8_000_000L -> 2160
+                    effBw >= 2_500_000L -> 1080
+                    effBw >= 1_000_000L -> 720
+                    else -> 0
+                }
+                val effPixels = if (w > 0 && h > 0) {
+                    w.toLong() * h.toLong()
+                } else if (rankH > 0) {
+                    (rankH.toLong() * 16L / 9L) * rankH.toLong()
+                } else {
+                    0L
+                }
+                variants.add(MasterVariant(inf, abs, isAudioOnly, effH, rankH, effPixels, effBw, fps))
+            }
+        }
+        if (variants.isEmpty()) return emptyList()
+        val videoVariants = variants.filterNot { it.isAudioOnly }.ifEmpty { variants }
+        return videoVariants.sortedWith(
+            compareByDescending<MasterVariant> { it.rankHeight }
+                .thenByDescending { it.effectivePixels }
+                .thenByDescending { it.effectiveBandwidth }
+                .thenByDescending { it.effectiveHeight > 0 }
+                .thenByDescending { it.frameRate }
+        )
+    }
+
     private fun rewritePlaylist(
         session: PlaylistSession,
         rawText: String,
@@ -1603,18 +1735,7 @@ object HlsStreamProxy {
         // 1. Master playlist (#EXT-X-STREAM-INF)
         if (cleanText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
             session.isVod = false
-            data class MasterVariant(
-                val infLine: String,
-                val absUrl: String,
-                val isAudioOnly: Boolean,
-                val effectiveHeight: Int,
-                val rankHeight: Int,
-                val effectivePixels: Long,
-                val effectiveBandwidth: Long,
-                val frameRate: Double
-            )
             val headerLines = ArrayList<String>(lines.size)
-            val variants = ArrayList<MasterVariant>()
             var pendingInfLine: String? = null
             for (rawLine in lines) {
                 val line = rawLine.trim()
@@ -1645,67 +1766,19 @@ object HlsStreamProxy {
                     continue
                 }
                 if (pendingInfLine != null && !line.startsWith("#")) {
-                    val inf = pendingInfLine
                     pendingInfLine = null
-                    val abs = resolveUri(baseUrl, line)
-                    if (!abs.startsWith("http://", ignoreCase = true) &&
-                        !abs.startsWith("https://", ignoreCase = true)
-                    ) {
-                        continue
-                    }
-                    val resMatch = resolutionAttrRegex.find(inf)
-                    val w = resMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-                    val h = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
-                    val hintH = resolutionFromHint(null, abs)
-                    val effH = if (h > 0) h else hintH
-                    val codecs = codecsAttrRegex.find(inf)?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
-                    val hasVideoCodec = codecs.isEmpty() || codecs.split(',').any { c ->
-                        val t = c.trim()
-                        t.startsWith("avc") || t.startsWith("hvc") || t.startsWith("hev") ||
-                            t.startsWith("dvh") || t.startsWith("dva") || t.startsWith("av01") ||
-                            t.startsWith("vp09") || t.startsWith("vp9") || t.startsWith("vp8") ||
-                            t.startsWith("mp4v")
-                    }
-                    val isAudioOnly = w == 0 && h == 0 && hintH == 0 && codecs.isNotEmpty() && !hasVideoCodec
-                    val bw = bandwidthAttrRegex.find(inf)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
-                    val avgBw = avgBandwidthAttrRegex.find(inf)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
-                    val effBw = if (avgBw > 0L) avgBw else bw
-                    val fps = frameRateAttrRegex.find(inf)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 0.0
-                    val rankH = when {
-                        effH > 0 -> effH
-                        isAudioOnly -> 0
-                        effBw >= 8_000_000L -> 2160
-                        effBw >= 2_500_000L -> 1080
-                        effBw >= 1_000_000L -> 720
-                        else -> 0
-                    }
-                    val effPixels = if (w > 0 && h > 0) {
-                        w.toLong() * h.toLong()
-                    } else if (rankH > 0) {
-                        (rankH.toLong() * 16L / 9L) * rankH.toLong()
-                    } else {
-                        0L
-                    }
-                    variants.add(MasterVariant(inf, abs, isAudioOnly, effH, rankH, effPixels, effBw, fps))
                     continue
                 }
                 headerLines.add(line)
             }
-            if (variants.isEmpty()) {
+            // Ưu tiên độ phân giải thực tế (tránh bản 480p gắn nhãn đè lên bản thiếu nhãn 8Mbps), dùng AVERAGE-BANDWIDTH và FRAME-RATE khi bằng nhau
+            val ranked = rankMasterVariants(lines, baseUrl)
+            if (ranked.isEmpty()) {
                 session.isMaster = false
                 return headerLines.joinToString("\n")
             }
 
             session.isMaster = true
-            val videoVariants = variants.filterNot { it.isAudioOnly }.ifEmpty { variants }
-            // Ưu tiên độ phân giải thực tế (tránh bản 480p gắn nhãn đè lên bản thiếu nhãn 8Mbps), dùng AVERAGE-BANDWIDTH và FRAME-RATE khi bằng nhau
-            val ranked = videoVariants.sortedWith(
-                compareByDescending<MasterVariant> { it.rankHeight }
-                    .thenByDescending { it.effectivePixels }
-                    .thenByDescending { it.effectiveBandwidth }
-                    .thenByDescending { it.effectiveHeight > 0 }
-                    .thenByDescending { it.frameRate }
-            )
             val best = ranked.firstOrNull {
                 !it.absUrl.equals(finalUrl, ignoreCase = true) &&
                     !it.absUrl.equals(session.upstreamUrl, ignoreCase = true)
@@ -1849,9 +1922,9 @@ object HlsStreamProxy {
     private fun auxContentType(url: String, isMap: Boolean): String {
         val path = url.substringBefore('?').substringBefore('#').lowercase()
         return when {
+            path.endsWith(".m4a") || path.endsWith(".cmfa") -> "audio/mp4"
             isMap || path.endsWith(".mp4") || path.endsWith(".m4s") ||
                 path.endsWith(".m4v") || path.endsWith(".cmfv") -> "video/mp4"
-            path.endsWith(".m4a") || path.endsWith(".cmfa") -> "audio/mp4"
             path.endsWith(".vtt") -> "text/vtt; charset=utf-8"
             else -> "application/octet-stream"
         }
@@ -1899,7 +1972,7 @@ object HlsStreamProxy {
             }
             if (!startedBody &&
                 !line.startsWith("#EXTINF", ignoreCase = true) &&
-                !line.startsWith("#EXT-X-DISCONTINUITY", ignoreCase = true) &&
+                !line.equals("#EXT-X-DISCONTINUITY", ignoreCase = true) &&
                 !line.startsWith("#EXT-X-KEY", ignoreCase = true) &&
                 !line.startsWith("#EXT-X-MAP", ignoreCase = true) &&
                 !line.startsWith("#EXT-X-BYTERANGE", ignoreCase = true)
@@ -1909,7 +1982,7 @@ object HlsStreamProxy {
             }
             startedBody = true
 
-            if (line.startsWith("#EXT-X-DISCONTINUITY", ignoreCase = true)) {
+            if (line.equals("#EXT-X-DISCONTINUITY", ignoreCase = true)) {
                 if (currentSection.segments.isNotEmpty()) {
                     currentSection.postTags.addAll(pendingTags)
                     pendingTags.clear()
@@ -2090,17 +2163,45 @@ object HlsStreamProxy {
         }
     }
 
+    private fun isImplicitIvIdentityKey(keyTag: String): Boolean {
+        if (keyFormatOf(keyTag) != "identity") return false
+        if (keyTag.contains("METHOD=NONE", ignoreCase = true)) return false
+        return !keyIvAttrRegex.containsMatchIn(keyTag)
+    }
+
     private fun filterAdSections(sections: List<MediaSection>): List<MediaSection> {
         val nonEmpty = sections.filter { it.segments.isNotEmpty() }
         if (nonEmpty.size < 2) return nonEmpty
+
+        val isAdSection = BooleanArray(nonEmpty.size) { i ->
+            nonEmpty[i].segments.all { adUrlRegex.containsMatchIn(it.resolvedUri) }
+        }
+        // RFC 8216: dropping a section before a kept segment encrypted without an explicit IV shifts its implicit media-sequence IV
+        var maxKeptImplicitIvIdx = -1
+        var scanIdentityKey: String? = null
+        for ((idx, sec) in nonEmpty.withIndex()) {
+            for (seg in sec.segments) {
+                for (t in seg.tags) {
+                    if (t.startsWith("#EXT-X-KEY:", ignoreCase = true) && keyFormatOf(t) == "identity") {
+                        scanIdentityKey = t
+                    }
+                }
+                if (!isAdSection[idx]) {
+                    val key = scanIdentityKey
+                    if (key != null && isImplicitIvIdentityKey(key)) {
+                        maxKeptImplicitIvIdx = idx
+                    }
+                }
+            }
+        }
 
         // Chỉ cắt các cụm khớp rõ ràng đường dẫn quảng cáo để tránh xóa nhầm đoạn phim thật
         val kept = ArrayList<MediaSection>(nonEmpty.size)
         val activeKeys = LinkedHashMap<String, String>()
         var activeMap: String? = null
         var droppedSinceLastKept = false
-        for (sec in nonEmpty) {
-            if (sec.segments.all { adUrlRegex.containsMatchIn(it.resolvedUri) }) {
+        for ((idx, sec) in nonEmpty.withIndex()) {
+            if (isAdSection[idx] && idx > maxKeptImplicitIvIdx) {
                 droppedSinceLastKept = true
                 continue
             }
@@ -2379,7 +2480,10 @@ object HlsStreamProxy {
         if (size > (length - off - 8).toLong()) return false
         val nextOff = off + size.toInt()
         val nextSize = readBoxSize(bytes, length, nextOff)
-        return nextSize >= 8L && isKnownFmp4TypeAt(bytes, nextOff)
+        if (nextSize < 8L) return false
+        val nextIsMdat = bytes[nextOff + 4] == 'm'.code.toByte() && bytes[nextOff + 5] == 'd'.code.toByte() &&
+            bytes[nextOff + 6] == 'a'.code.toByte() && bytes[nextOff + 7] == 't'.code.toByte()
+        return nextIsMdat || isKnownFmp4TypeAt(bytes, nextOff)
     }
 
     private fun isWebVttHeader(bytes: ByteArray, length: Int): Boolean {
@@ -2483,11 +2587,12 @@ object HlsStreamProxy {
         isPartial: Boolean,
         contentType: String = "video/mp2t"
     ) {
-        val hdr = if (isPartial && actualLen > 0L && payloadLen > 0L) {
+        val hdr = if (isPartial && actualLen > 0L) {
+            val totalStr = if (payloadLen > 0L) payloadLen.toString() else "*"
             "HTTP/1.1 206 Partial Content\r\n" +
                 "Content-Type: $contentType\r\n" +
                 "Content-Length: $actualLen\r\n" +
-                "Content-Range: bytes $start-${start + actualLen - 1L}/$payloadLen\r\n" +
+                "Content-Range: bytes $start-${start + actualLen - 1L}/$totalStr\r\n" +
                 "Accept-Ranges: bytes\r\n" +
                 "Cache-Control: no-store\r\n" +
                 "Connection: close\r\n\r\n"
@@ -2924,7 +3029,7 @@ object HlsStreamProxy {
                 } else {
                     -1L
                 }
-                val isPartial = actualLen > 0L && payloadLen > 0L
+                val isPartial = actualLen > 0L && (payloadLen > 0L || start > 0L)
                 val useChunked = actualLen < 0L
                 val out = BufferedOutputStream(socket.getOutputStream(), STREAM_READ_BUF_BYTES)
                 writeRangeOrOkHeader(out, payloadLen, start, actualLen, useChunked = useChunked, isPartial = isPartial, contentType = contentType)
@@ -2972,7 +3077,7 @@ object HlsStreamProxy {
             if (session.fallbackLookupAttempted) return session.fallbackSegUrls
             val res = fetchRawBytes(fbUrl, session.fallbackHeaders)
             val txt = res.bytes?.toString(Charsets.UTF_8)
-            if (txt != null && txt.contains("#EXTM3U")) {
+            if (txt != null && txt.contains("#EXTM3U", ignoreCase = true)) {
                 session.fallbackLookupAttempted = true
                 val parsed = parseMediaFallback(txt, res.finalUrl.toHttpUrlOrNull())
                 if (isFallbackCompatible(session, parsed)) {
@@ -3367,10 +3472,22 @@ object HlsStreamProxy {
                 bytes[9].toInt() and 0xFF == 0x45 &&
                 bytes[10].toInt() and 0xFF == 0x42 &&
                 bytes[11].toInt() and 0xFF == 0x50))
+        val isBmp = length >= 14 &&
+            b0 == 0x42 && b1 == 0x4D &&
+            bytes[6] == 0.toByte() && bytes[7] == 0.toByte() &&
+            bytes[8] == 0.toByte() && bytes[9] == 0.toByte() &&
+            run {
+                val offBits = (bytes[10].toLong() and 0xFFL) or
+                    ((bytes[11].toLong() and 0xFFL) shl 8) or
+                    ((bytes[12].toLong() and 0xFFL) shl 16) or
+                    ((bytes[13].toLong() and 0xFFL) shl 24)
+                offBits in 14L..MAX_IMAGE_PREFIX_SCAN_BYTES.toLong()
+            }
         return (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) || // PNG
             (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) || // JPEG
             (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) || // GIF
-            isRiffWebp
+            isRiffWebp ||
+            isBmp
     }
 
     private fun isTsSyncAt(bytes: ByteArray, length: Int, off: Int, requireThree: Boolean = false): Boolean {
@@ -3389,7 +3506,7 @@ object HlsStreamProxy {
     }
 
     /**
-     * Tìm vị trí bắt đầu luồng MPEG-TS hoặc fMP4 thật sau header ảnh giả (PNG/GIF/JPG/WebP) mà không copy mảng byte.
+     * Tìm vị trí bắt đầu luồng MPEG-TS hoặc fMP4 thật sau header ảnh giả (PNG/GIF/JPG/WebP/BMP) mà không copy mảng byte.
      */
     private fun findMediaOffset(
         bytes: ByteArray,
@@ -3399,11 +3516,12 @@ object HlsStreamProxy {
     ): Int {
         if (length < 384 || !hasImageHeader(bytes, length)) return 0
 
-        val tsLimit = if (atEof) minOf(MAX_IMAGE_PREFIX_SCAN_BYTES, length - 188 - 1) else minOf(MAX_IMAGE_PREFIX_SCAN_BYTES, length - 564 - 1)
+        val requireThree = !atEof || length >= 800
+        val tsLimit = if (requireThree) minOf(MAX_IMAGE_PREFIX_SCAN_BYTES, length - 564 - 1) else minOf(MAX_IMAGE_PREFIX_SCAN_BYTES, length - 188 - 1)
         val fmp4Limit = minOf(MAX_IMAGE_PREFIX_SCAN_BYTES, length - 16)
         val maxLimit = maxOf(tsLimit, if (isFmp4Hint) fmp4Limit else 0)
         for (off in 8..maxLimit) {
-            if (off <= tsLimit && isTsSyncAt(bytes, length, off, requireThree = !atEof)) {
+            if (off <= tsLimit && isTsSyncAt(bytes, length, off, requireThree = requireThree)) {
                 return off
             }
             if (isFmp4Hint && off <= fmp4Limit && isFmp4BoxAt(bytes, length, off, strict = true)) {

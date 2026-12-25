@@ -56,13 +56,13 @@ internal fun <K, V> evictCacheEntries(
     if (cache.size < maxSize) return
     val now = System.currentTimeMillis()
     for ((k, v) in cache.entries.toList()) {
-        if (isExpired(now, v)) cache.remove(k)
+        if (isExpired(now, v)) cache.remove(k, v)
     }
     if (cache.size >= maxSize) {
         cache.entries
             .sortedBy { timestampOf(it.value) }
             .take(dropCount)
-            .forEach { cache.remove(it.key) }
+            .forEach { cache.remove(it.key, it.value) }
     }
 }
 
@@ -86,7 +86,7 @@ internal class KeyedMutex<K : Any> {
         } finally {
             synchronized(lock) {
                 entry.waiters--
-                if (entry.waiters <= 0) {
+                if (entry.waiters <= 0 && entries[key] === entry) {
                     entries.remove(key)
                 }
             }
@@ -236,12 +236,16 @@ class DomainUpdater(
 
             if (candidate == null) {
                 candidate = try {
-                    val text = http.get("$domainConfigUrl?t=$now", timeout = 4L)
-                        .text
-                        .removePrefix("\uFEFF")
-                        .trimStart()
-                    if (text.startsWith("{")) {
-                        extractOrigin(JSONObject(text).str(configKey))
+                    val resp = http.get("$domainConfigUrl?t=$now", timeout = 4L)
+                    if (resp.code in 200..299) {
+                        val text = resp.text
+                            .removePrefix("\uFEFF")
+                            .trimStart()
+                        if (text.startsWith("{")) {
+                            extractOrigin(JSONObject(text).str(configKey))
+                        } else {
+                            null
+                        }
                     } else {
                         null
                     }
@@ -290,9 +294,17 @@ object StreamcDecryptor {
         var outLen = 0
         var acc = 0
         var bits = 0
+        var sawPadding = false
         for (i in 0 until len) {
             val c = input[i]
-            if (c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '=') continue
+            if (c.isWhitespace()) continue
+            if (c == '=') {
+                sawPadding = true
+                continue
+            }
+            if (sawPadding) {
+                throw IllegalArgumentException("Invalid base64 padding")
+            }
             val v = when (c) {
                 in 'A'..'Z' -> c - 'A'
                 in 'a'..'z' -> c - 'a' + 26
@@ -307,6 +319,9 @@ object StreamcDecryptor {
                 bits -= 8
                 out[outLen++] = ((acc shr bits) and 0xFF).toByte()
             }
+        }
+        if (bits == 6) {
+            throw IllegalArgumentException("Invalid base64 length")
         }
         return if (outLen == out.size) out else out.copyOf(outLen)
     }
@@ -367,29 +382,34 @@ object StreamcDecryptor {
         if (!cleanEmbed.startsWith("http", ignoreCase = true)) return null
         val cleanMain = mainUrl.trim().trimEnd('/')
         val now = System.currentTimeMillis()
-        embedCache[cleanEmbed]?.let { (ts, cached) ->
-            if (now - ts < CACHE_TTL_MS) return cached
-            embedCache.remove(cleanEmbed)
+        embedCache[cleanEmbed]?.let { entry ->
+            if (now - entry.first < CACHE_TTL_MS) return entry.second
+            embedCache.remove(cleanEmbed, entry)
         }
         if (isNegativeCached(cleanEmbed, now)) return null
 
         // Gộp các coroutine cùng giải mã 1 embed URL để không lặp POST hoặc mở nhiều WebView cùng lúc
         return inFlightKeys.withLock(cleanEmbed) {
             val checkNow = System.currentTimeMillis()
-            embedCache[cleanEmbed]?.let { (ts, cached) ->
-                if (checkNow - ts < CACHE_TTL_MS) return@withLock cached
-                embedCache.remove(cleanEmbed)
+            embedCache[cleanEmbed]?.let { entry ->
+                if (checkNow - entry.first < CACHE_TTL_MS) return@withLock entry.second
+                embedCache.remove(cleanEmbed, entry)
             }
             if (isNegativeCached(cleanEmbed, checkNow)) return@withLock null
 
             val originHost = httpOriginRegex
                 .find(cleanEmbed)?.groupValues?.getOrNull(1)?.trimEnd('/') ?: cleanEmbed
+            val hasValidMain = cleanMain.startsWith("http://", ignoreCase = true) ||
+                cleanMain.startsWith("https://", ignoreCase = true)
+            val safeReferer = if (hasValidMain) "$cleanMain/" else cleanEmbed
+            val safeFrameOrigin = if (hasValidMain) cleanMain else originHost
 
+            var definitiveFailure = false
             val decrypted = try {
                 val postBody = JSONObject().apply {
                     put("action", "bootstrap")
-                    put("referrer", "$cleanMain/")
-                    put("frame_origins", JSONArray().put(cleanMain))
+                    put("referrer", safeReferer)
+                    put("frame_origins", JSONArray().put(safeFrameOrigin))
                     put("request_grant", true)
                     put("playlist_format", "hls")
                     put("pretty_url", true)
@@ -398,6 +418,7 @@ object StreamcDecryptor {
                 }.toString().toRequestBody("application/json".toMediaTypeOrNull())
 
                 var res = ""
+                var lastCode = 0
                 for (attempt in 0 until 2) {
                     try {
                         val resp = http.post(
@@ -411,9 +432,15 @@ object StreamcDecryptor {
                             requestBody = postBody,
                             timeout = 5L
                         )
+                        lastCode = resp.code
                         res = resp.text.removePrefix("\uFEFF")
-                        if (res.isNotBlank() && res.trimStart().startsWith("{")) break
-                        if (resp.code in 400..499 && resp.code != 408 && resp.code != 429) break
+                        if (resp.code in 200..299 && res.isNotBlank() && res.trimStart().startsWith("{")) break
+                        if (resp.code in 400..499 && resp.code != 408 && resp.code != 429) {
+                            if (resp.code == 404 || resp.code == 410) {
+                                definitiveFailure = true
+                            }
+                            break
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
@@ -422,7 +449,7 @@ object StreamcDecryptor {
                 }
 
                 val trimmedRes = res.trimStart()
-                if (!trimmedRes.startsWith("{")) {
+                if (lastCode !in 200..299 || !trimmedRes.startsWith("{")) {
                     null
                 } else {
                     val envelope = JSONObject(trimmedRes)
@@ -442,7 +469,7 @@ object StreamcDecryptor {
                             val decryptedJson = JSONObject(
                                 String(cipher.doFinal(decodeBase64Bytes(dataB64)), Charsets.UTF_8)
                             )
-                            decryptedJson.optJSONObject("preissued")
+                            val playlist = decryptedJson.optJSONObject("preissued")
                                 ?.str("playlist")
                                 ?.let { raw ->
                                     when {
@@ -453,8 +480,18 @@ object StreamcDecryptor {
                                         else -> "$originHost/$raw"
                                     }
                                 }
-                        } else null
-                    } else null
+                            if (playlist == null) {
+                                definitiveFailure = true
+                            }
+                            playlist
+                        } else {
+                            definitiveFailure = true
+                            null
+                        }
+                    } else {
+                        definitiveFailure = true
+                        null
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -462,6 +499,7 @@ object StreamcDecryptor {
                 null
             }
 
+            var webViewCompletedCleanly = false
             // Tuần tự hóa fallback WebView (tối đa 1 instance) và bọc timeout cứng tránh rò rỉ bộ nhớ Android TV
             val resolved = decrypted ?: webViewMutex.withLock {
                 try {
@@ -471,7 +509,8 @@ object StreamcDecryptor {
                             useOkhttp = false,
                             timeout = 4_000L
                         )
-                        val intercepted = http.get(cleanEmbed, referer = "$cleanMain/", interceptor = resolver).url
+                        val intercepted = http.get(cleanEmbed, referer = safeReferer, interceptor = resolver).url
+                        webViewCompletedCleanly = true
                         intercepted.takeIf {
                             it.startsWith("http", ignoreCase = true) &&
                                 it != cleanEmbed &&
@@ -496,7 +535,8 @@ object StreamcDecryptor {
                     isExpired = { cur, entry -> cur - entry.first >= CACHE_TTL_MS }
                 )
                 embedCache[cleanEmbed] = storeNow to resolved
-            } else {
+            } else if (definitiveFailure && webViewCompletedCleanly) {
+                // Chỉ negative-cache khi lỗi vĩnh viễn (404/410 hoặc payload không hợp lệ) và WebView hoàn tất sạch
                 putNegativeCache(cleanEmbed, storeNow)
             }
             resolved
@@ -594,7 +634,7 @@ object AnimeMappingHelper {
         cache[tmdbId]?.let { entry ->
             val ttl = if (entry.isEmpty) EMPTY_CACHE_TTL_MS else CACHE_TTL_MS
             if (now - entry.timestamp < ttl) return entry.ids
-            cache.remove(tmdbId)
+            cache.remove(tmdbId, entry)
         }
 
         return inFlightKeys.withLock(tmdbId) {
@@ -602,7 +642,7 @@ object AnimeMappingHelper {
             cache[tmdbId]?.let { entry ->
                 val ttl = if (entry.isEmpty) EMPTY_CACHE_TTL_MS else CACHE_TTL_MS
                 if (checkNow - entry.timestamp < ttl) return@withLock entry.ids
-                cache.remove(tmdbId)
+                cache.remove(tmdbId, entry)
             }
 
             var cacheableEmpty = false
