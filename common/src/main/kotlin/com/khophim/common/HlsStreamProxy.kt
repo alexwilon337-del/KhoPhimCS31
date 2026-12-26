@@ -693,6 +693,25 @@ object HlsStreamProxy {
         val isMap: Boolean = false
     )
 
+    private data class MediaSnapshot(
+        val isVod: Boolean = false,
+        val isMaster: Boolean = false,
+        val isFmp4: Boolean = false,
+        val hasEncryption: Boolean = false,
+        val hasMapTag: Boolean = false,
+        val segUrls: List<String> = emptyList(),
+        val segByteRanges: List<Pair<Long, Long>?> = emptyList(),
+        val segContentTypes: List<String> = emptyList(),
+        val segIsFmp4: List<Boolean> = emptyList(),
+        val auxEntries: List<AuxEntry> = emptyList()
+    )
+
+    private data class RewriteResult(
+        val text: String,
+        val media: MediaSnapshot?,
+        val prewarmChildSid: Int? = null
+    )
+
     private class PlaylistSession(
         val id: Int,
         val upstreamUrl: String,
@@ -705,28 +724,7 @@ object HlsStreamProxy {
         var rewrittenPlaylist: ByteArray? = null
 
         @Volatile
-        var isVod: Boolean = false
-
-        @Volatile
-        var isMaster: Boolean = false
-
-        @Volatile
-        var isFmp4: Boolean = false
-
-        @Volatile
-        var hasEncryption: Boolean = false
-
-        @Volatile
-        var segUrls: List<String> = emptyList()
-
-        @Volatile
-        var segByteRanges: List<Pair<Long, Long>?> = emptyList()
-
-        @Volatile
-        var segContentTypes: List<String> = emptyList()
-
-        @Volatile
-        var segIsFmp4: List<Boolean> = emptyList()
+        var media: MediaSnapshot = MediaSnapshot()
 
         @Volatile
         var activePrimaryHeaders: Map<String, String> = headers
@@ -747,9 +745,6 @@ object HlsStreamProxy {
         var usingFallbackPlaylist: Boolean = false
 
         @Volatile
-        var hasMapTag: Boolean = false
-
-        @Volatile
         var fallbackCachedAt: Long = 0L
 
         val lastPrimaryRetryAt = AtomicLong(0L)
@@ -762,9 +757,6 @@ object HlsStreamProxy {
 
         @Volatile
         var masterFallbackHeaders: Map<String, String> = emptyMap()
-
-        @Volatile
-        var auxEntries: List<AuxEntry> = emptyList()
 
         @Volatile
         var lastAccessAt: Long = System.currentTimeMillis()
@@ -871,15 +863,17 @@ object HlsStreamProxy {
                 }
             }
 
+            val curMedia = session?.media
             if (session != null &&
+                curMedia != null &&
                 !prefetchedFallbackPlaylist.isNullOrBlank() &&
                 isUsableM3u8(prefetchedFallbackPlaylist) &&
                 session.fallbackSegUrls.isEmpty() &&
-                session.segUrls.isNotEmpty()
+                curMedia.segUrls.isNotEmpty()
             ) {
                 val fbUrl = fallbackUrl ?: upstreamUrl
                 val fbParsed = parseMediaFallback(prefetchedFallbackPlaylist, fbUrl.toHttpUrlOrNull())
-                if (isFallbackCompatible(session, fbParsed)) {
+                if (isFallbackCompatible(curMedia, fbParsed)) {
                     session.fallbackSegUrls = fbParsed.segUrls
                     session.fallbackSegByteRanges = fbParsed.segByteRanges
                     session.fallbackAuxEntries = fbParsed.auxEntries
@@ -892,7 +886,7 @@ object HlsStreamProxy {
                     if (session.cleared) return@execute
                     if (session.rewrittenPlaylist == null) {
                         loadAndRewritePlaylist(session, prefetchLimit = Int.MAX_VALUE)
-                    } else if (session.segUrls.isNotEmpty()) {
+                    } else if (session.media.segUrls.isNotEmpty()) {
                         val initLimit = if (session.avgSegBytes.get() <= 0L) 1 else 2
                         triggerPrefetch(session, -1, maxToSchedule = initLimit)
                     }
@@ -1098,33 +1092,52 @@ object HlsStreamProxy {
         }
     }
 
+    private fun scheduleMasterChildPrewarm(session: PlaylistSession, childSid: Int?) {
+        if (childSid == null) return
+        playlistPool.execute {
+            if (session.cleared) return@execute
+            sessions[childSid]?.let {
+                if (!it.cleared) loadAndRewritePlaylist(it, prefetchLimit = 1)
+            }
+        }
+    }
+
     private fun seedPlaylistLocked(
         session: PlaylistSession,
         finalUrl: String,
         rawText: String,
         allowPrefetch: Boolean = true,
         overrideHeaders: Map<String, String>? = null,
-        overrideUsingFallback: Boolean? = null
-    ): ByteArray {
-        val prevUrls = session.segUrls
-        val rewritten = rewritePlaylist(session, rawText, finalUrl, allowPrefetch, overrideHeaders, overrideUsingFallback)
-        if (!session.isVod && !session.isMaster && prevUrls.isNotEmpty() && session.segUrls.isNotEmpty() && prevUrls != session.segUrls) {
+        overrideUsingFallback: Boolean? = null,
+        rejectMaster: Boolean = false
+    ): ByteArray? {
+        val prevMedia = session.media
+        val prevUrls = prevMedia.segUrls
+        val result = rewritePlaylist(session, rawText, finalUrl, overrideHeaders, overrideUsingFallback)
+        val nextMedia = result.media ?: return null
+        if (rejectMaster && nextMedia.isMaster) return null
+        if (!isRewrittenPlaylistUsable(session, result.text, nextMedia.isMaster)) return null
+        if (!nextMedia.isMaster && nextMedia.segUrls.isEmpty()) return null
+
+        session.media = nextMedia
+        if (!nextMedia.isVod && !nextMedia.isMaster && prevUrls.isNotEmpty() && nextMedia.segUrls.isNotEmpty() && prevUrls != nextMedia.segUrls) {
             session.clearIdle()
             session.probeCache.clear()
         }
-        val bytes = rewritten.toByteArray(Charsets.UTF_8)
-        if (isRewrittenPlaylistUsable(session, rewritten) &&
-            (session.isMaster || (session.isVod && session.segUrls.isNotEmpty()))
-        ) {
+        val bytes = result.text.toByteArray(Charsets.UTF_8)
+        if (nextMedia.isMaster || (nextMedia.isVod && nextMedia.segUrls.isNotEmpty())) {
             session.rewrittenPlaylist = bytes
+        }
+        if (allowPrefetch) {
+            scheduleMasterChildPrewarm(session, result.prewarmChildSid)
         }
         return bytes
     }
 
-    private fun isRewrittenPlaylistUsable(session: PlaylistSession, rewritten: String): Boolean {
+    private fun isRewrittenPlaylistUsable(session: PlaylistSession, rewritten: String, isMaster: Boolean): Boolean {
         val segMarker = "/s/${session.id}/"
         if (rewritten.contains(segMarker)) return true
-        if (!session.isMaster) return false
+        if (!isMaster) return false
         var prevWasStreamInf = false
         for (rawLine in rewritten.lineSequence()) {
             val t = rawLine.trim()
@@ -1168,9 +1181,10 @@ object HlsStreamProxy {
         val allowPrefetch = prefetchLimit > 0
         val now = System.currentTimeMillis()
         session.rewrittenPlaylist?.let { cached ->
+            val snap = session.media
             val fallbackExpired = session.usingFallbackPlaylist && (now - session.fallbackCachedAt >= FALLBACK_PLAYLIST_TTL_MS)
-            if (!fallbackExpired && (session.isVod || session.isMaster)) {
-                if (session.segUrls.isNotEmpty() && allowPrefetch && session.highestServedIdx < 0) {
+            if (!fallbackExpired && (snap.isVod || snap.isMaster)) {
+                if (snap.segUrls.isNotEmpty() && allowPrefetch && session.highestServedIdx < 0) {
                     val initLimit = if (session.avgSegBytes.get() <= 0L) 1 else minOf(prefetchLimit, 2)
                     triggerPrefetch(session, -1, initLimit)
                 }
@@ -1180,42 +1194,13 @@ object HlsStreamProxy {
         val outBytes = synchronized(session.playlistLock) {
             val nowLocked = System.currentTimeMillis()
             val existingCached = session.rewrittenPlaylist
+            val prevMedia = session.media
             val fallbackExpired = session.usingFallbackPlaylist && (nowLocked - session.fallbackCachedAt >= FALLBACK_PLAYLIST_TTL_MS)
-            if (existingCached != null && !fallbackExpired && (session.isVod || session.isMaster)) {
+            if (existingCached != null && !fallbackExpired && (prevMedia.isVod || prevMedia.isMaster)) {
                 return@synchronized existingCached
             }
-            val prevRewritten = session.rewrittenPlaylist
-            val prevIsVod = session.isVod
-            val prevIsMaster = session.isMaster
-            val prevIsFmp4 = session.isFmp4
-            val prevHasEncryption = session.hasEncryption
-            val prevHasMapTag = session.hasMapTag
-            val prevSegUrls = session.segUrls
-            val prevSegByteRanges = session.segByteRanges
-            val prevSegContentTypes = session.segContentTypes
-            val prevSegIsFmp4 = session.segIsFmp4
-            val prevAuxEntries = session.auxEntries
-            val prevHeaders = session.activePrimaryHeaders
-            val prevUsingFallback = session.usingFallbackPlaylist
-            val prevFallbackCachedAt = session.fallbackCachedAt
+            val prevSegUrls = prevMedia.segUrls
             val isChildVariantSession = !session.masterFallbackUrl.isNullOrBlank() || session.variantFallbackUrls.isNotEmpty()
-
-            fun restoreSnapshot() {
-                session.rewrittenPlaylist = prevRewritten
-                session.isVod = prevIsVod
-                session.isMaster = prevIsMaster
-                session.isFmp4 = prevIsFmp4
-                session.hasEncryption = prevHasEncryption
-                session.hasMapTag = prevHasMapTag
-                session.segUrls = prevSegUrls
-                session.segByteRanges = prevSegByteRanges
-                session.segContentTypes = prevSegContentTypes
-                session.segIsFmp4 = prevSegIsFmp4
-                session.auxEntries = prevAuxEntries
-                session.activePrimaryHeaders = prevHeaders
-                session.usingFallbackPlaylist = prevUsingFallback
-                session.fallbackCachedAt = prevFallbackCachedAt
-            }
 
             fun tryCommitCandidate(
                 res: FetchResult,
@@ -1233,31 +1218,26 @@ object HlsStreamProxy {
                     rawText = raw,
                     allowPrefetch = allowPrefetch,
                     overrideHeaders = hdrs,
-                    overrideUsingFallback = isFallback
-                )
-                val usable = isRewrittenPlaylistUsable(session, seededBytes.toString(Charsets.UTF_8))
-                if (usable && (!rejectMaster || !session.isMaster) &&
-                    (session.isMaster || session.segUrls.isNotEmpty())
-                ) {
-                    session.activePrimaryHeaders = hdrs
-                    session.usingFallbackPlaylist = isFallback
-                    session.fallbackCachedAt = if (isFallback) nowLocked else 0L
-                    if (!isFallback || prevSegUrls != session.segUrls) {
-                        session.preferFallback.set(false)
-                        session.consecutivePrimaryFailures.set(0)
-                    }
-                    if (prevSegUrls.isNotEmpty() && prevSegUrls != session.segUrls) {
-                        session.clearIdle()
-                        session.probeCache.clear()
-                        session.fallbackSegUrls = emptyList()
-                        session.fallbackSegByteRanges = emptyList()
-                        session.fallbackAuxEntries = emptyList()
-                        session.fallbackLookupAttempted = false
-                    }
-                    return seededBytes
+                    overrideUsingFallback = isFallback,
+                    rejectMaster = rejectMaster
+                ) ?: return null
+                val nextMedia = session.media
+                session.activePrimaryHeaders = hdrs
+                session.usingFallbackPlaylist = isFallback
+                session.fallbackCachedAt = if (isFallback) nowLocked else 0L
+                if (!isFallback || prevSegUrls != nextMedia.segUrls) {
+                    session.preferFallback.set(false)
+                    session.consecutivePrimaryFailures.set(0)
                 }
-                restoreSnapshot()
-                return null
+                if (prevSegUrls.isNotEmpty() && prevSegUrls != nextMedia.segUrls) {
+                    session.clearIdle()
+                    session.probeCache.clear()
+                    session.fallbackSegUrls = emptyList()
+                    session.fallbackSegByteRanges = emptyList()
+                    session.fallbackAuxEntries = emptyList()
+                    session.fallbackLookupAttempted = false
+                }
+                return seededBytes
             }
 
             val triedUrls = HashSet<String>()
@@ -1324,13 +1304,13 @@ object HlsStreamProxy {
                 }
             }
             // Nếu playlist fallback cũ chỉ hết TTL mà mọi nguồn mới đều lỗi tạm thời, giữ lại bản cũ
-            if (existingCached != null && (prevIsMaster || prevSegUrls.isNotEmpty())) {
+            if (existingCached != null && (prevMedia.isMaster || prevMedia.segUrls.isNotEmpty())) {
                 session.fallbackCachedAt = nowLocked
                 return@synchronized existingCached
             }
             null
         }
-        if (session.segUrls.isNotEmpty() && allowPrefetch && session.highestServedIdx < 0) {
+        if (session.media.segUrls.isNotEmpty() && allowPrefetch && session.highestServedIdx < 0) {
             val initLimit = if (session.avgSegBytes.get() <= 0L) 1 else minOf(prefetchLimit, 2)
             triggerPrefetch(session, -1, initLimit)
         }
@@ -1359,13 +1339,14 @@ object HlsStreamProxy {
         val sid = rest.substringBefore('/').toIntOrNull()
         val idx = rest.substringAfter('/').substringBefore('.').toIntOrNull()
         val session = sid?.let { sessions[it] }
-        if (session == null || idx == null || idx !in session.segUrls.indices) {
+        val snap = session?.media
+        if (session == null || snap == null || idx == null || idx !in snap.segUrls.indices) {
             writeError(socket, 404, "Segment Not Found")
             return
         }
         session.lastAccessAt = System.currentTimeMillis()
         if (idx > session.highestServedIdx) session.highestServedIdx = idx
-        val contentType = session.segContentTypes.getOrNull(idx) ?: "video/mp2t"
+        val contentType = snap.segContentTypes.getOrNull(idx) ?: "video/mp2t"
         session.segCache[idx]?.let { cached ->
             triggerPrefetch(session, idx)
             writeBytes(socket, cached.data, cached.offset, contentType, rangeHeader, isHead)
@@ -1404,7 +1385,10 @@ object HlsStreamProxy {
                     } catch (_: RejectedExecutionException) {
                         session.inFlight.remove(idx, created)
                         created.finishFailure()
-                        streamRangeOrHeadSegment(socket, session, idx, rangeHeader ?: "bytes=0-", isHead, contentType)
+                        streamRangeOrHeadSegment(
+                            socket, session, idx, rangeHeader ?: "bytes=0-", isHead, contentType,
+                            allowPartial = (rangeHeader != null)
+                        )
                         return
                     }
                 }
@@ -1588,8 +1572,9 @@ object HlsStreamProxy {
         val sid = rest.substringBefore('/').toIntOrNull()
         val idx = rest.substringAfter('/').substringBefore('.').toIntOrNull()
         val session = sid?.let { sessions[it] }
-        val entry = if (session != null && idx != null) session.auxEntries.getOrNull(idx) else null
-        if (session == null || idx == null || entry == null) {
+        val snap = session?.media
+        val entry = if (snap != null && idx != null) snap.auxEntries.getOrNull(idx) else null
+        if (session == null || snap == null || idx == null || entry == null) {
             writeError(socket, 404, "Aux Not Found")
             return
         }
@@ -1605,8 +1590,8 @@ object HlsStreamProxy {
                 !session.fallbackUpstreamUrl.isNullOrBlank()
             ) {
                 if (!session.fallbackLookupAttempted) ensureFallbackSegUrls(session)
-                if (session.fallbackSegUrls.size == session.segUrls.size &&
-                    session.fallbackAuxEntries.size == session.auxEntries.size
+                if (session.fallbackSegUrls.size == snap.segUrls.size &&
+                    session.fallbackAuxEntries.size == snap.auxEntries.size
                 ) {
                     val fbEntry = session.fallbackAuxEntries.getOrNull(idx)
                     if (fbEntry != null && fbEntry.isMap == entry.isMap) {
@@ -1721,10 +1706,9 @@ object HlsStreamProxy {
         session: PlaylistSession,
         rawText: String,
         finalUrl: String,
-        allowPrefetch: Boolean = true,
         overrideHeaders: Map<String, String>? = null,
         overrideUsingFallback: Boolean? = null
-    ): String {
+    ): RewriteResult {
         val cleanText = rawText.removePrefix("\uFEFF")
         val effHeaders = overrideHeaders ?: session.activePrimaryHeaders
         val effUsingFallback = overrideUsingFallback ?: session.usingFallbackPlaylist
@@ -1734,7 +1718,6 @@ object HlsStreamProxy {
 
         // 1. Master playlist (#EXT-X-STREAM-INF)
         if (cleanText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
-            session.isVod = false
             val headerLines = ArrayList<String>(lines.size)
             var pendingInfLine: String? = null
             for (rawLine in lines) {
@@ -1754,8 +1737,12 @@ object HlsStreamProxy {
                             m.value
                         } else {
                             val childSid = registerSession(abs, effHeaders)
-                            session.childSessionIds.add(childSid)
-                            "URI=\"http://127.0.0.1:$port/p/$childSid/index.m3u8\""
+                            if (childSid == session.id || sessions[childSid]?.childSessionIds?.contains(session.id) == true) {
+                                m.value
+                            } else {
+                                session.childSessionIds.add(childSid)
+                                "URI=\"http://127.0.0.1:$port/p/$childSid/index.m3u8\""
+                            }
                         }
                     }
                     headerLines.add(replaced)
@@ -1774,22 +1761,17 @@ object HlsStreamProxy {
             // Ưu tiên độ phân giải thực tế (tránh bản 480p gắn nhãn đè lên bản thiếu nhãn 8Mbps), dùng AVERAGE-BANDWIDTH và FRAME-RATE khi bằng nhau
             val ranked = rankMasterVariants(lines, baseUrl)
             if (ranked.isEmpty()) {
-                session.isMaster = false
-                return headerLines.joinToString("\n")
+                return RewriteResult(headerLines.joinToString("\n"), media = null)
             }
 
-            session.isMaster = true
             val best = ranked.firstOrNull {
                 !it.absUrl.equals(finalUrl, ignoreCase = true) &&
                     !it.absUrl.equals(session.upstreamUrl, ignoreCase = true)
-            } ?: run {
-                session.isMaster = false
-                return headerLines.joinToString("\n")
-            }
+            } ?: return RewriteResult(headerLines.joinToString("\n"), media = null)
+
             val bestSid = registerSession(best.absUrl, effHeaders)
             if (bestSid == session.id || sessions[bestSid]?.childSessionIds?.contains(session.id) == true) {
-                session.isMaster = false
-                return headerLines.joinToString("\n")
+                return RewriteResult(headerLines.joinToString("\n"), media = null)
             }
             session.childSessionIds.add(bestSid)
             val fallbacks = ranked.map { it.absUrl }
@@ -1820,16 +1802,11 @@ object HlsStreamProxy {
             out.add(best.infLine)
             out.add("http://127.0.0.1:$port/p/$bestSid/index.m3u8")
 
-            // Chỉ làm ấm track cao nhất (4K/2K/1080p) khi phiên đang prewarm
-            if (allowPrefetch) {
-                playlistPool.execute {
-                    if (session.cleared) return@execute
-                    sessions[bestSid]?.let {
-                        if (!it.cleared) loadAndRewritePlaylist(it, prefetchLimit = 1)
-                    }
-                }
-            }
-            return out.joinToString("\n")
+            return RewriteResult(
+                text = out.joinToString("\n"),
+                media = MediaSnapshot(isVod = false, isMaster = true),
+                prewarmChildSid = bestSid
+            )
         }
 
         // 2. Media playlist (#EXTINF:)
@@ -1865,13 +1842,13 @@ object HlsStreamProxy {
         val isFmp4: Boolean = false
     )
 
-    private fun isFallbackCompatible(session: PlaylistSession, fb: ParsedFallbackPlaylist): Boolean =
-        fb.segUrls.size == session.segUrls.size &&
-            fb.hasEncryption == session.hasEncryption &&
-            fb.hasMapTag == session.hasMapTag &&
-            fb.isFmp4 == session.isFmp4 &&
-            fb.auxEntries.size == session.auxEntries.size &&
-            fb.auxEntries.indices.all { i -> fb.auxEntries[i].isMap == session.auxEntries[i].isMap }
+    private fun isFallbackCompatible(media: MediaSnapshot, fb: ParsedFallbackPlaylist): Boolean =
+        fb.segUrls.size == media.segUrls.size &&
+            fb.hasEncryption == media.hasEncryption &&
+            fb.hasMapTag == media.hasMapTag &&
+            fb.isFmp4 == media.isFmp4 &&
+            fb.auxEntries.size == media.auxEntries.size &&
+            fb.auxEntries.indices.all { i -> fb.auxEntries[i].isMap == media.auxEntries[i].isMap }
 
     private fun parseByteRangeSpec(spec: String, defaultStart: Long?): Pair<Long, Long>? {
         val clean = spec.trim().trim('"')
@@ -2101,7 +2078,7 @@ object HlsStreamProxy {
         session: PlaylistSession,
         lines: List<String>,
         baseUrl: HttpUrl?
-    ): String {
+    ): RewriteResult {
         val parsed = parseAndFilterMediaPlaylist(lines, baseUrl)
         val survivingSections = parsed.survivingSections
         val segList = ArrayList<String>()
@@ -2137,19 +2114,23 @@ object HlsStreamProxy {
             out.add("#EXT-X-ENDLIST")
         }
 
-        if (segList.isNotEmpty()) {
-            session.isVod = parsed.hasEndList
-            session.isMaster = false
-            session.hasMapTag = parsed.hasMapTag
-            session.isFmp4 = parsed.hasMapTag || fmp4List.any { it }
-            session.hasEncryption = rawTextHasKey(survivingSections)
-            session.auxEntries = auxList
-            session.segUrls = segList
-            session.segByteRanges = brList
-            session.segContentTypes = ctList
-            session.segIsFmp4 = fmp4List
+        val media = if (segList.isNotEmpty()) {
+            MediaSnapshot(
+                isVod = parsed.hasEndList,
+                isMaster = false,
+                hasMapTag = parsed.hasMapTag,
+                isFmp4 = parsed.hasMapTag || fmp4List.any { it },
+                hasEncryption = rawTextHasKey(survivingSections),
+                auxEntries = auxList,
+                segUrls = segList,
+                segByteRanges = brList,
+                segContentTypes = ctList,
+                segIsFmp4 = fmp4List
+            )
+        } else {
+            null
         }
-        return out.joinToString("\n")
+        return RewriteResult(out.joinToString("\n"), media)
     }
 
     private fun rawTextHasKey(sections: List<MediaSection>): Boolean {
@@ -2329,7 +2310,7 @@ object HlsStreamProxy {
         currentIdx: Int,
         maxToSchedule: Int = Int.MAX_VALUE
     ) {
-        val total = session.segUrls.size
+        val total = session.media.segUrls.size
         if (total == 0 || maxToSchedule <= 0) return
         val lookahead = lookaheadFor(session)
         trimSessionState(session, currentIdx, lookahead)
@@ -2440,6 +2421,14 @@ object HlsStreamProxy {
         return rangePart.substringBefore('-').trim().toLongOrNull()?.takeIf { it >= 0L }
     }
 
+    private fun parseContentRangeEnd(resp: okhttp3.Response): Long? {
+        val cr = resp.header("Content-Range")?.trim() ?: return null
+        if (!cr.startsWith("bytes ", ignoreCase = true)) return null
+        val rangePart = cr.substring(6).trim().substringBefore('/').trim()
+        if (rangePart.startsWith("*") || !rangePart.contains('-')) return null
+        return rangePart.substringAfter('-').trim().toLongOrNull()?.takeIf { it >= 0L }
+    }
+
     private fun readBoxSize(bytes: ByteArray, length: Int, off: Int): Long {
         if (off < 0 || off + 8 > length) return -1L
         val s = ((bytes[off].toLong() and 0xFFL) shl 24) or
@@ -2515,8 +2504,9 @@ object HlsStreamProxy {
             return PrefixScan(firstBuf, 0, 0, dummyImage = false, textError = false)
         }
 
-        if (!allowImageStrip || session.hasEncryption) {
-            val isImgEnc = session.hasEncryption && hasImageHeader(firstBuf, prefixLen)
+        val isEncrypted = session.media.hasEncryption
+        if (!allowImageStrip || isEncrypted) {
+            val isImgEnc = isEncrypted && hasImageHeader(firstBuf, prefixLen)
             // firstBuf tối đa 4KB nên chỉ coi là ảnh rỗng nếu tổng length nhỏ hoặc EOF < 512B khi chưa rõ length
             val dummyEnc = isImgEnc && ((upstreamLen in 1L..32768L) || (upstreamLen <= 0L && prefixLen < 512))
             val textErr = prefixLen >= 7 && isTextErrorPayload(firstBuf, prefixLen, 0)
@@ -2526,8 +2516,11 @@ object HlsStreamProxy {
         val prefixBytes: ByteArray
         var offset = 0
         var hitEof = false
-        val rawMediaAtZeroEarly = isTsSyncAt(firstBuf, prefixLen, 0) || isFmp4BoxAt(firstBuf, prefixLen, 0) || isWebVttHeader(firstBuf, prefixLen)
-        if (!rawMediaAtZeroEarly && hasImageHeader(firstBuf, prefixLen)) {
+        val firstIsImg = hasImageHeader(firstBuf, prefixLen)
+        val rawMediaAtZeroEarly = (!firstIsImg && isTsSyncAt(firstBuf, prefixLen, 0)) ||
+            isFmp4BoxAt(firstBuf, prefixLen, 0) ||
+            isWebVttHeader(firstBuf, prefixLen)
+        if (!rawMediaAtZeroEarly && firstIsImg) {
             offset = findMediaOffset(firstBuf, prefixLen, isFmp4Hint, atEof = false)
             if (offset > 0) {
                 prefixBytes = firstBuf
@@ -2562,8 +2555,13 @@ object HlsStreamProxy {
             prefixBytes = firstBuf
         }
 
-        val rawMediaAtZero = offset == 0 && (isTsSyncAt(prefixBytes, prefixLen, 0) || isFmp4BoxAt(prefixBytes, prefixLen, 0) || isWebVttHeader(prefixBytes, prefixLen))
-        val isImg = !rawMediaAtZero && hasImageHeader(prefixBytes, prefixLen)
+        val prefixIsImg = hasImageHeader(prefixBytes, prefixLen)
+        val rawMediaAtZero = offset == 0 && (
+            (!prefixIsImg && isTsSyncAt(prefixBytes, prefixLen, 0)) ||
+                isFmp4BoxAt(prefixBytes, prefixLen, 0) ||
+                isWebVttHeader(prefixBytes, prefixLen)
+            )
+        val isImg = !rawMediaAtZero && prefixIsImg
         val dummyImage = offset == 0 && isImg
         val textError = isTextErrorPayload(prefixBytes, prefixLen, offset)
         return PrefixScan(prefixBytes, prefixLen, offset, dummyImage, textError)
@@ -2702,14 +2700,16 @@ object HlsStreamProxy {
         idx: Int,
         rangeHeader: String?,
         isHead: Boolean,
-        contentType: String
+        contentType: String,
+        allowPartial: Boolean = true
     ) {
-        val primaryUrl = session.segUrls.getOrNull(idx) ?: run {
+        val snap = session.media
+        val primaryUrl = snap.segUrls.getOrNull(idx) ?: run {
             writeError(socket, 404, "Segment Not Found")
             return
         }
-        val primaryByteRange = session.segByteRanges.getOrNull(idx)
-        val isFmp4 = session.segIsFmp4.getOrNull(idx) ?: session.isFmp4
+        val primaryByteRange = snap.segByteRanges.getOrNull(idx)
+        val isFmp4 = snap.segIsFmp4.getOrNull(idx) ?: snap.isFmp4
         val reqRange = parseRangeRequest(rangeHeader)
         if (!isHead && reqRange == null) {
             writeError(socket, 400, "Invalid Range")
@@ -2737,7 +2737,7 @@ object HlsStreamProxy {
         }
 
         val firstOutcome = attemptRangeOrHeadUrl(
-            socket, session, firstUrl, firstHeaders, firstBr, isFmp4, contentType, reqRange, isHead
+            socket, session, firstUrl, firstHeaders, firstBr, isFmp4, contentType, reqRange, isHead, allowPartial
         )
         if (firstOutcome == AttemptOutcome.SUCCESS) {
             if (firstIsPrimary) session.consecutivePrimaryFailures.set(0)
@@ -2760,7 +2760,7 @@ object HlsStreamProxy {
                     secondHeaders = session.fallbackHeaders
                     secondBr = fbBr
                     val fbOutcome = attemptRangeOrHeadUrl(
-                        socket, session, fbUrl, session.fallbackHeaders, fbBr, isFmp4, contentType, reqRange, isHead
+                        socket, session, fbUrl, session.fallbackHeaders, fbBr, isFmp4, contentType, reqRange, isHead, allowPartial
                     )
                     if (fbOutcome == AttemptOutcome.SUCCESS) {
                         if (firstOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER ||
@@ -2779,7 +2779,7 @@ object HlsStreamProxy {
                 secondHeaders = session.activePrimaryHeaders
                 secondBr = primaryByteRange
                 val primaryOutcome = attemptRangeOrHeadUrl(
-                    socket, session, primaryUrl, session.activePrimaryHeaders, primaryByteRange, isFmp4, contentType, reqRange, isHead
+                    socket, session, primaryUrl, session.activePrimaryHeaders, primaryByteRange, isFmp4, contentType, reqRange, isHead, allowPartial
                 )
                 if (primaryOutcome == AttemptOutcome.SUCCESS) {
                     session.consecutivePrimaryFailures.set(0)
@@ -2798,7 +2798,7 @@ object HlsStreamProxy {
             val retryBr = if (firstTransient) firstBr else secondBr
             if (retryUrl != null) {
                 val retryOutcome = attemptRangeOrHeadUrl(
-                    socket, session, retryUrl, retryHeaders, retryBr, isFmp4, contentType, reqRange, isHead
+                    socket, session, retryUrl, retryHeaders, retryBr, isFmp4, contentType, reqRange, isHead, allowPartial
                 )
                 if (retryOutcome == AttemptOutcome.SUCCESS || retryOutcome == AttemptOutcome.FAILED_AFTER_HEADER) {
                     if (retryOutcome == AttemptOutcome.SUCCESS) {
@@ -2827,7 +2827,8 @@ object HlsStreamProxy {
         isFmp4: Boolean,
         contentType: String,
         reqRange: ParsedRange?,
-        isHead: Boolean
+        isHead: Boolean,
+        allowPartial: Boolean = true
     ): AttemptOutcome {
         val client = streamClient ?: return AttemptOutcome.TRANSIENT_BEFORE_HEADER
         val health = hostHealthFor(url)
@@ -2855,7 +2856,7 @@ object HlsStreamProxy {
                 }
                 val payloadLen = if (upstreamTotal >= offset.toLong()) upstreamTotal - offset.toLong() else -1L
                 val out = BufferedOutputStream(socket.getOutputStream(), 4096)
-                if (reqRange != null && payloadLen >= 0L) {
+                if (allowPartial && reqRange != null && payloadLen >= 0L) {
                     val bounds = resolveRangeBounds(reqRange, payloadLen) ?: return AttemptOutcome.TRANSIENT_BEFORE_HEADER
                     if (bounds.first == -1L) {
                         write416(socket, payloadLen)
@@ -2893,6 +2894,10 @@ object HlsStreamProxy {
                 }
                 applyUpstreamHeaders(reqBuilder, headers, skipEncodingAndRange = true)
                 client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 416) {
+                        write416(socket, 0L)
+                        return AttemptOutcome.SUCCESS
+                    }
                     if (!resp.isSuccessful) {
                         val code = resp.code
                         if (code == 429 || code == 503 || code == 502 || code == 504) {
@@ -2904,7 +2909,8 @@ object HlsStreamProxy {
                     }
                     val body = resp.body ?: return AttemptOutcome.TRANSIENT_BEFORE_HEADER
                     val bodyStream = body.byteStream()
-                    val upstreamTotal = parseUpstreamTotalLength(resp, body.contentLength())
+                    val bodyContentLen = body.contentLength()
+                    val upstreamTotal = parseUpstreamTotalLength(resp, bodyContentLen)
                     val scan = readPrefixScan(session, bodyStream, upstreamTotal, isFmp4Hint = isFmp4)
                     if (scan.length <= 0) return AttemptOutcome.TRANSIENT_BEFORE_HEADER
                     if (scan.dummyImage || scan.textError) {
@@ -2920,8 +2926,12 @@ object HlsStreamProxy {
                         write416(socket, payloadLen)
                         return AttemptOutcome.SUCCESS
                     }
-                    val wantLen = if (bounds.second >= 0L) bounds.second + 1L else -1L
-                    val isPartial = payloadLen > 0L && wantLen > 0L
+                    var wantLen = if (bounds.second >= 0L) bounds.second + 1L else -1L
+                    if (payloadLen < 0L && wantLen > 0L && resp.code == 206 && bodyContentLen >= 0L) {
+                        val capped = (bodyContentLen - scan.offset.toLong()).coerceAtLeast(0L)
+                        if (capped < wantLen) wantLen = capped
+                    }
+                    val isPartial = allowPartial && payloadLen > 0L && wantLen > 0L
                     val useChunked = wantLen < 0L
                     val out = BufferedOutputStream(socket.getOutputStream(), STREAM_READ_BUF_BYTES)
                     writeRangeOrOkHeader(out, payloadLen, 0L, wantLen, useChunked = useChunked, isPartial = isPartial, contentType = contentType)
@@ -3008,6 +3018,7 @@ object HlsStreamProxy {
                 }
                 val body = resp.body ?: return AttemptOutcome.TRANSIENT_BEFORE_HEADER
                 val bodyStream = body.byteStream()
+                val bodyContentLen = body.contentLength()
                 var skipBytes = if (resp.code == 206) {
                     val respStart = parseContentRangeStart(resp)
                     if (respStart != null && respStart > upstreamStart) {
@@ -3017,22 +3028,62 @@ object HlsStreamProxy {
                 } else {
                     upstreamStart
                 }
+                var effectivePayloadLen = payloadLen
+                var actualLen = if (end >= start && end >= 0L) {
+                    end - start + 1L
+                } else if (effectivePayloadLen > start) {
+                    effectivePayloadLen - start
+                } else {
+                    -1L
+                }
+                var sendFromZero = false
+                if (actualLen < 0L) {
+                    if (resp.code == 200 && bodyContentLen >= 0L) {
+                        if (segByteRange == null && bodyContentLen >= offset.toLong()) {
+                            effectivePayloadLen = bodyContentLen - offset.toLong()
+                        }
+                        val remain = bodyContentLen - skipBytes
+                        if (remain <= 0L) {
+                            write416(socket, maxOf(effectivePayloadLen, 0L))
+                            return AttemptOutcome.SUCCESS
+                        }
+                        actualLen = remain
+                    } else if (resp.code == 206) {
+                        val remain = if (bodyContentLen >= 0L) {
+                            bodyContentLen - skipBytes
+                        } else {
+                            parseContentRangeEnd(resp)?.let { crEnd ->
+                                if (crEnd >= upstreamStart) crEnd - upstreamStart + 1L else 0L
+                            } ?: -1L
+                        }
+                        if (remain == 0L) {
+                            write416(socket, maxOf(effectivePayloadLen, 0L))
+                            return AttemptOutcome.SUCCESS
+                        }
+                        if (remain > 0L) {
+                            actualLen = remain
+                        }
+                    }
+                }
+                if (actualLen < 0L && start > 0L) {
+                    if (resp.code == 200) {
+                        // Upstream returned chunked 200 OK with unknown length: skip only baseStart + offset so ExoPlayer skips `start` itself without double-skipping
+                        skipBytes = baseStart + offset.toLong()
+                        sendFromZero = true
+                    } else {
+                        // Cannot emit a valid RFC 7233 206 Content-Range or a byte-0 200 OK for a mid-segment chunked 206 with unknown end/length
+                        return AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                    }
+                }
                 while (skipBytes > 0L) {
                     val n = bodyStream.read(readBuf, 0, minOf(readBuf.size.toLong(), skipBytes).toInt())
                     if (n < 0) return AttemptOutcome.TRANSIENT_BEFORE_HEADER
                     skipBytes -= n.toLong()
                 }
-                val actualLen = if (end >= start && end >= 0L) {
-                    end - start + 1L
-                } else if (payloadLen > start) {
-                    payloadLen - start
-                } else {
-                    -1L
-                }
-                val isPartial = actualLen > 0L && (payloadLen > 0L || start > 0L)
+                val isPartial = !sendFromZero && allowPartial && actualLen > 0L && (effectivePayloadLen > 0L || start > 0L)
                 val useChunked = actualLen < 0L
                 val out = BufferedOutputStream(socket.getOutputStream(), STREAM_READ_BUF_BYTES)
-                writeRangeOrOkHeader(out, payloadLen, start, actualLen, useChunked = useChunked, isPartial = isPartial, contentType = contentType)
+                writeRangeOrOkHeader(out, effectivePayloadLen, if (sendFromZero) 0L else start, actualLen, useChunked = useChunked, isPartial = isPartial, contentType = contentType)
                 headerSent = true
 
                 var remaining = actualLen
@@ -3070,17 +3121,19 @@ object HlsStreamProxy {
 
     private fun ensureFallbackSegUrls(session: PlaylistSession): List<String> {
         val fbUrl = session.fallbackUpstreamUrl ?: return emptyList()
-        if (fbUrl == session.upstreamUrl || session.segUrls.isEmpty()) return emptyList()
+        val snap = session.media
+        if (fbUrl == session.upstreamUrl || snap.segUrls.isEmpty()) return emptyList()
         if (session.fallbackLookupAttempted) return session.fallbackSegUrls
 
         synchronized(session.fallbackLock) {
             if (session.fallbackLookupAttempted) return session.fallbackSegUrls
+            val currentMedia = session.media
             val res = fetchRawBytes(fbUrl, session.fallbackHeaders)
             val txt = res.bytes?.toString(Charsets.UTF_8)
             if (txt != null && txt.contains("#EXTM3U", ignoreCase = true)) {
                 session.fallbackLookupAttempted = true
                 val parsed = parseMediaFallback(txt, res.finalUrl.toHttpUrlOrNull())
-                if (isFallbackCompatible(session, parsed)) {
+                if (isFallbackCompatible(currentMedia, parsed)) {
                     session.fallbackSegUrls = parsed.segUrls
                     session.fallbackSegByteRanges = parsed.segByteRanges
                     session.fallbackAuxEntries = parsed.auxEntries
@@ -3103,12 +3156,13 @@ object HlsStreamProxy {
             return
         }
 
-        val primaryUrl = session.segUrls.getOrNull(idx) ?: run {
+        val snap = session.media
+        val primaryUrl = snap.segUrls.getOrNull(idx) ?: run {
             pending.finishFailure(permanent = true)
             return
         }
-        val primaryBr = session.segByteRanges.getOrNull(idx)
-        val isFmp4 = session.segIsFmp4.getOrNull(idx) ?: session.isFmp4
+        val primaryBr = snap.segByteRanges.getOrNull(idx)
+        val isFmp4 = snap.segIsFmp4.getOrNull(idx) ?: snap.isFmp4
         val canUseMirror = !session.usingFallbackPlaylist && !session.fallbackUpstreamUrl.isNullOrBlank()
         val nowMs = System.currentTimeMillis()
         val prevRetryAt = session.lastPrimaryRetryAt.get()

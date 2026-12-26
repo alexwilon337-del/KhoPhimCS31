@@ -61,9 +61,31 @@ class NguonCProvider : MainAPI() {
         private val END_WORD_REGEX = Regex("""\bend\b""")
         private val FULL_EP_REGEX = Regex("""\bfull\b(?!\s*hd\b)""", RegexOption.IGNORE_CASE)
         private val EP_PAIR_REGEX = Regex("""(\d+)\s*/\s*(\d+)""")
-        private val EP_PREFIX_REGEX = Regex("""^(?:tập|tap|ep|episode)\s*""", RegexOption.IGNORE_CASE)
-        private val EP_LABELED_REGEX = Regex("""(?:tập|tap|ep|episode)[\s.:#-]*(\d+)""", RegexOption.IGNORE_CASE)
-        private val EP_LEADING_REGEX = Regex("""^(\d+)\b(?!\s*(?:k|p|fps|hz|bit|mb|gb|phút|phut|min)\b)""", RegexOption.IGNORE_CASE)
+        private val EP_PREFIX_REGEX = Regex("""^(?:tập|tap|ep|episode)\s*\.?\s*""", RegexOption.IGNORE_CASE)
+        private val EP_LABELED_REGEX = Regex("""(?:tập|tap|ep|episode)[\s.:#-]*(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+        private val EP_LEADING_REGEX = Regex("""^(\d+(?:\.\d+)?)(?![\p{L}\d.])(?!\s*(?:k|p|fps|hz|bit|mb|gb|phút|phut|min)\b)""", RegexOption.IGNORE_CASE)
+        private val SPECIAL_LABEL_REGEX = Regex(
+            """(?<![\p{L}])(ngoại\s*truyện|ngoai\s*truyen|phim\s*ngắn|phim\s*ngan|special|bonus|extra|recap|movie|ova|ona|oad|sp|pv)(?![\p{L}])""",
+            RegexOption.IGNORE_CASE
+        )
+        private val SPECIAL_AFTER_NUM_REGEX = Regex("""^[\s.:#_\-/]*(\d+(?:\.\d+)?)(?![\p{L}\d.])""")
+        private val SPECIAL_BEFORE_NUM_REGEX = Regex("""(?<![\p{L}\d.])(\d+(?:\.\d+)?)[\s.:#_\-/]*$""")
+        private val SPECIAL_ANY_NUM_REGEX = Regex("""(?<![\p{L}\d.])(\d+(?:\.\d+)?)(?![\p{L}\d.])""")
+        private val MULTI_SPACE_REGEX = Regex("""\s+""")
+        private val MAP_URI_REGEX = Regex("URI=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
+        private val SPECIAL_KIND_RANK = mapOf(
+            "ova" to 1,
+            "ona" to 2,
+            "oad" to 3,
+            "sp" to 4,
+            "ngoai_truyen" to 5,
+            "extra" to 6,
+            "bonus" to 7,
+            "recap" to 8,
+            "pv" to 9,
+            "movie" to 10,
+            "phim_ngan" to 11
+        )
         private val STREAM_INF_RES_REGEX = Regex("""RESOLUTION=(\d+)x(\d+)""", RegexOption.IGNORE_CASE)
         private val ASIAN_COUNTRY_KEYWORDS = listOf("Hàn", "Trung", "Nhật", "Thái", "Đài", "Hồng Kông", "Việt")
         private val EMBED_DIRECT_PARAMS = listOf("url", "file", "src", "link", "m3u8")
@@ -676,15 +698,86 @@ class NguonCProvider : MainAPI() {
 
     // ---------- Trang chi tiết phim ----------
 
+    private data class SpecialMeta(
+        val kind: String,
+        val kindRank: Int,
+        val num: Int?,
+        val subFraction: Int,
+        val mergeKey: String,
+        val displayLabel: String
+    )
+
+    private fun parseSpecialMeta(rawName: String): SpecialMeta? {
+        val trimmed = rawName.trim()
+        if (trimmed.isEmpty()) return null
+        val cleaned = EP_PREFIX_REGEX.replace(trimmed, "").trim().ifEmpty { trimmed }
+        val match = SPECIAL_LABEL_REGEX.find(cleaned) ?: return null
+        val rawTag = match.groupValues[1].lowercase(Locale.ROOT).replace(MULTI_SPACE_REGEX, " ")
+        val (kind, displayPrefix) = when {
+            rawTag == "ova" -> "ova" to "OVA"
+            rawTag == "ona" -> "ona" to "ONA"
+            rawTag == "oad" -> "oad" to "OAD"
+            rawTag == "special" -> "sp" to "Special"
+            rawTag == "sp" -> "sp" to "SP"
+            rawTag == "ngoại truyện" || rawTag == "ngoai truyen" -> "ngoai_truyen" to "Ngoại truyện"
+            rawTag == "extra" -> "extra" to "Extra"
+            rawTag == "bonus" -> "bonus" to "Bonus"
+            rawTag == "recap" -> "recap" to "Recap"
+            rawTag == "pv" -> "pv" to "PV"
+            rawTag == "movie" -> "movie" to "Movie"
+            rawTag == "phim ngắn" || rawTag == "phim ngan" -> "phim_ngan" to "Phim ngắn"
+            else -> rawTag to match.groupValues[1].replaceFirstChar { it.uppercase(Locale.ROOT) }
+        }
+        val after = cleaned.substring(match.range.last + 1)
+        val before = cleaned.substring(0, match.range.first)
+        val numToken = SPECIAL_AFTER_NUM_REGEX.find(after)?.groupValues?.getOrNull(1)
+            ?: SPECIAL_BEFORE_NUM_REGEX.find(before)?.groupValues?.getOrNull(1)
+            ?: SPECIAL_ANY_NUM_REGEX.find(cleaned)?.groupValues?.getOrNull(1)
+        val num = numToken?.substringBefore('.')?.toIntOrNull()
+        val subFraction = if (numToken != null && numToken.contains('.')) {
+            numToken.substringAfter('.').toIntOrNull() ?: 0
+        } else {
+            0
+        }
+        val rank = SPECIAL_KIND_RANK[kind] ?: 99
+        val mergeKey = if (num != null) {
+            if (subFraction > 0) "$kind:$num.$subFraction" else "$kind:$num"
+        } else {
+            "$kind:${cleaned.lowercase(Locale.ROOT).replace(MULTI_SPACE_REGEX, " ")}"
+        }
+        val displayLabel = if (num != null) {
+            if (subFraction > 0) "$displayPrefix $num.$subFraction" else "$displayPrefix $num"
+        } else {
+            cleaned.replace(MULTI_SPACE_REGEX, " ")
+        }
+        return SpecialMeta(
+            kind = kind,
+            kindRank = rank,
+            num = num,
+            subFraction = subFraction,
+            mergeKey = mergeKey,
+            displayLabel = displayLabel
+        )
+    }
+
     private fun normalizeEpKey(rawName: String): String {
         val trimmed = rawName.trim()
         if (trimmed.equals("Full", ignoreCase = true)) return "full"
+        parseSpecialMeta(trimmed)?.let { return it.mergeKey }
         val stripped = EP_PREFIX_REGEX.replace(trimmed, "").trim()
         if (stripped.equals("Full", ignoreCase = true)) return "full"
         if (stripped.isNotEmpty() && stripped.all { it.isDigit() }) {
             return (stripped.toIntOrNull() ?: stripped).toString()
         }
-        return (stripped.ifEmpty { trimmed }).lowercase()
+        val decParts = stripped.split('.')
+        if (decParts.size == 2 && decParts[0].isNotEmpty() && decParts[1].isNotEmpty() &&
+            decParts[0].all { it.isDigit() } && decParts[1].all { it.isDigit() }
+        ) {
+            val whole = decParts[0].toIntOrNull() ?: decParts[0]
+            val frac = decParts[1].toIntOrNull() ?: decParts[1]
+            return if (frac == 0) "$whole" else "$whole.$frac"
+        }
+        return (stripped.ifEmpty { trimmed }).lowercase(Locale.ROOT)
     }
 
     override suspend fun load(url: String): LoadResponse? {
@@ -849,9 +942,10 @@ class NguonCProvider : MainAPI() {
             isAsianCountry -> TvType.AsianDrama
             else -> TvType.TvSeries
         }
-        val dubEpisodes = buildEpisodes(dubMap, episodeSeason)
-        val subEpisodes = buildEpisodes(subMap, episodeSeason)
-        val actualMaxEp = maxOf(
+        val (dubEpisodes, dubMaxRegular) = buildEpisodes(dubMap, episodeSeason)
+        val (subEpisodes, subMaxRegular) = buildEpisodes(subMap, episodeSeason)
+        val rawMaxRegular = maxOf(dubMaxRegular, subMaxRegular)
+        val actualMaxEp = if (rawMaxRegular > 0) rawMaxRegular else maxOf(
             dubEpisodes.maxOfOrNull { it.episode ?: 0 } ?: 0,
             subEpisodes.maxOfOrNull { it.episode ?: 0 } ?: 0
         )
@@ -894,43 +988,95 @@ class NguonCProvider : MainAPI() {
         }
     }
 
-    private fun parseEpisodeNumber(rawName: String): Int? {
-        val clean = rawName.trim()
-        if (clean.isEmpty()) return null
-        if (clean.all { it.isDigit() }) return clean.toIntOrNull()?.takeIf { it > 0 }
-        val labeled = EP_LABELED_REGEX.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        if (labeled != null && labeled > 0) return labeled
-        val leading = EP_LEADING_REGEX.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        return leading?.takeIf { it > 0 }
+    private data class ParsedEpEntry(
+        val label: String,
+        val isSpecial: Boolean,
+        val specialKindRank: Int,
+        val baseNum: Int?,
+        val subFraction: Int,
+        val sourceOrder: Int,
+        val links: JSONArray
+    )
+
+    private fun parseEpisodeParts(rawName: String, links: JSONArray, sourceOrder: Int): ParsedEpEntry {
+        val epName = rawName.trim()
+        val special = parseSpecialMeta(epName)
+        if (special != null) {
+            return ParsedEpEntry(
+                label = special.displayLabel.ifEmpty { "Special" },
+                isSpecial = true,
+                specialKindRank = special.kindRank,
+                baseNum = special.num,
+                subFraction = special.subFraction,
+                sourceOrder = sourceOrder,
+                links = links
+            )
+        }
+        val numToken = when {
+            epName.isEmpty() -> null
+            epName.all { it.isDigit() } -> epName
+            else -> EP_LABELED_REGEX.find(epName)?.groupValues?.getOrNull(1)
+                ?: EP_LEADING_REGEX.find(epName)?.groupValues?.getOrNull(1)
+        }
+        val baseNum = numToken?.substringBefore('.')?.toIntOrNull()?.takeIf { it > 0 }
+        val subFraction = if (numToken != null && numToken.contains('.')) {
+            numToken.substringAfter('.').toIntOrNull() ?: 0
+        } else {
+            0
+        }
+        val label = when {
+            epName.isEmpty() -> "Tập ${sourceOrder + 1}"
+            epName.equals("Full", ignoreCase = true) -> "Full"
+            epName.all { it.isDigit() } -> "Tập $epName"
+            else -> epName
+        }
+        return ParsedEpEntry(
+            label = label,
+            isSpecial = false,
+            specialKindRank = 0,
+            baseNum = baseNum,
+            subFraction = subFraction,
+            sourceOrder = sourceOrder,
+            links = links
+        )
     }
 
-    private fun buildEpisodes(map: Map<String, Pair<String, JSONArray>>, season: Int?): List<Episode> {
-        val parsed = ArrayList<Triple<String, Int?, JSONArray>>(map.size)
-        val usedNums = HashSet<Int>()
+    private fun buildEpisodes(map: Map<String, Pair<String, JSONArray>>, season: Int?): Pair<List<Episode>, Int> {
+        if (map.isEmpty()) return emptyList<Episode>() to 0
+        val parsed = ArrayList<ParsedEpEntry>(map.size)
+        var order = 0
         for ((_, entry) in map) {
             val (rawName, links) = entry
-            val epName = rawName.trim()
-            val number = parseEpisodeNumber(epName)
-            if (number != null) usedNums.add(number)
-            parsed.add(Triple(epName, number, links))
+            parsed.add(parseEpisodeParts(rawName, links, order++))
         }
-        var nextFallback = (usedNums.maxOrNull() ?: 0) + 1
-        val list = ArrayList<Episode>(parsed.size)
-        for ((idx, triple) in parsed.withIndex()) {
-            val (epName, explicitNum, links) = triple
-            val label = when {
-                epName.isEmpty() -> "Tập ${idx + 1}"
-                epName.all { it.isDigit() } -> "Tập $epName"
-                else -> epName
+        val sorted = parsed.sortedWith(
+            compareBy<ParsedEpEntry>(
+                { it.isSpecial },
+                { it.specialKindRank },
+                { it.baseNum ?: Int.MAX_VALUE },
+                { it.subFraction },
+                { it.sourceOrder },
+                { it.label }
+            )
+        )
+        val usedRegularNums = HashSet<Int>()
+        for (item in sorted) {
+            if (!item.isSpecial && item.baseNum != null && item.subFraction == 0) {
+                usedRegularNums.add(item.baseNum)
             }
+        }
+        val maxRegular = usedRegularNums.maxOrNull() ?: 0
+        var nextFallback = maxRegular + 1
+        val list = ArrayList<Episode>(sorted.size)
+        for (item in sorted) {
             val assignedNum = when {
-                explicitNum != null -> explicitNum
-                epName.equals("Full", ignoreCase = true) && usedNums.add(1) -> 1
+                !item.isSpecial && item.baseNum != null && item.subFraction == 0 -> item.baseNum
+                !item.isSpecial && item.label.equals("Full", ignoreCase = true) && usedRegularNums.add(1) -> 1
                 else -> nextFallback++
             }
             list.add(
-                newEpisode(links.toString()) {
-                    this.name = label
+                newEpisode(item.links.toString()) {
+                    this.name = item.label
                     this.episode = assignedNum
                     if (season != null && season > 0) {
                         this.season = season
@@ -938,8 +1084,7 @@ class NguonCProvider : MainAPI() {
                 }
             )
         }
-        list.sortBy { it.episode ?: Int.MAX_VALUE }
-        return list
+        return list to maxRegular
     }
 
     // ---------- Lấy link phát ----------
@@ -1128,6 +1273,84 @@ class NguonCProvider : MainAPI() {
         data class Transient(val resolution: StreamcResolution) : MediaProbeOutcome()
     }
 
+    private fun extractFirstMediaSegmentUrl(playlistText: String, baseUrlStr: String): String? {
+        if (playlistText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) return null
+        val baseUrl = baseUrlStr.toHttpUrlOrNull() ?: return null
+        var mapFallback: String? = null
+        var expectSeg = false
+        for (rawLine in playlistText.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#")) {
+                if (line.startsWith("#EXT-X-MAP", ignoreCase = true) && mapFallback == null) {
+                    val uri = MAP_URI_REGEX.find(line)?.groupValues?.getOrNull(1)
+                    if (!uri.isNullOrBlank()) {
+                        mapFallback = baseUrl.resolve(uri)?.toString()
+                    }
+                } else if (line.startsWith("#EXTINF", ignoreCase = true)) {
+                    expectSeg = true
+                }
+                continue
+            }
+            if (expectSeg) {
+                return baseUrl.resolve(line)?.toString() ?: mapFallback
+            }
+        }
+        return mapFallback
+    }
+
+    private suspend fun probeFirstSegment(segUrl: String, headers: Map<String, String>): Int =
+        withContext(Dispatchers.IO) {
+            val reqBuilder = Request.Builder()
+                .url(segUrl)
+                .header("Range", "bytes=0-511")
+            for ((k, v) in headers) {
+                if (v.isNotEmpty()) reqBuilder.header(k, v)
+            }
+            val call = streamcProbeClient.newCall(reqBuilder.build())
+            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            try {
+                call.execute().use { resp ->
+                    when (resp.code) {
+                        401, 403, 404, 410 -> resp.code
+                        400, 405, 416 -> 0
+                        in 200..299 -> {
+                            val contentType = resp.header("Content-Type")?.lowercase(Locale.ROOT).orEmpty()
+                            val stream = resp.body?.byteStream() ?: return@use 404
+                            val buf = ByteArray(64)
+                            var read = 0
+                            while (read < buf.size) {
+                                val n = stream.read(buf, read, buf.size - read)
+                                if (n <= 0) break
+                                read += n
+                            }
+                            if (read <= 0) return@use 404
+                            val isTextLike = contentType.contains("text/html") ||
+                                contentType.contains("application/json") ||
+                                contentType.contains("text/plain")
+                            if (isTextLike) {
+                                val head = String(buf, 0, read, Charsets.UTF_8).trimStart()
+                                if (contentType.contains("text/html") || head.startsWith("<") || head.startsWith("{")) {
+                                    return@use 403
+                                }
+                            }
+                            0
+                        }
+                        else -> 0
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                coroutineContext.ensureActive()
+                0 // Do not falsely demote slow CDNs on segment read timeout
+            } finally {
+                cancelHandle?.dispose()
+            }
+        }
+
     private suspend fun probeMediaCandidate(
         candidateUrl: String,
         primaryReferer: String,
@@ -1185,6 +1408,24 @@ class NguonCProvider : MainAPI() {
                 val safeFinal = normalizeStreamUrl(resp.finalUrl, fallbackOrigin) ?: candidateUrl
                 if (read != null && read.detectedType != null) {
                     val playlist = if (read.detectedType == ExtractorLinkType.M3U8) read.playlistText else null
+                    if (playlist != null) {
+                        val firstSeg = extractFirstMediaSegmentUrl(playlist, safeFinal)
+                        if (firstSeg != null) {
+                            val segCode = probeFirstSegment(firstSeg, reqHdr)
+                            if (segCode == 401 || segCode == 403) {
+                                sawAuthFail = true
+                                lastCode = segCode
+                                continue
+                            }
+                            if (segCode == 404 || segCode == 410) {
+                                lastCode = segCode
+                                if (!sawAuthFail) {
+                                    return MediaProbeOutcome.Dead(candidateUrl)
+                                }
+                                continue
+                            }
+                        }
+                    }
                     return MediaProbeOutcome.Valid(
                         StreamcResolution(
                             url = safeFinal,
@@ -1196,6 +1437,9 @@ class NguonCProvider : MainAPI() {
                         )
                     )
                 }
+                if (sawAuthFail) {
+                    continue
+                }
                 return MediaProbeOutcome.Dead(candidateUrl)
             }
             if (resp.code == 401 || resp.code == 403) {
@@ -1206,10 +1450,10 @@ class NguonCProvider : MainAPI() {
         }
 
         return when {
-            lastCode == 404 || lastCode == 410 || lastRead?.isInvalidBody == true ->
-                MediaProbeOutcome.Dead(candidateUrl)
             sawAuthFail || lastCode == 401 || lastCode == 403 ->
                 MediaProbeOutcome.AuthDenied(candidateUrl)
+            lastCode == 404 || lastCode == 410 || lastRead?.isInvalidBody == true ->
+                MediaProbeOutcome.Dead(candidateUrl)
             else ->
                 MediaProbeOutcome.Transient(
                     StreamcResolution(candidateUrl, null, primaryHeaders, primaryReferer, type = initialType, verifiedAlive = false)
@@ -1232,7 +1476,7 @@ class NguonCProvider : MainAPI() {
             null
         }
         val first = normalizeStreamUrl(rawFirst, embedOrigin) ?: return null
-        when (val firstProbe = probeMediaCandidate(first, embed, embedHeaders, embedOrigin, tryOwnOriginOnAuthFail = false)) {
+        when (val firstProbe = probeMediaCandidate(first, embed, embedHeaders, embedOrigin, tryOwnOriginOnAuthFail = true)) {
             is MediaProbeOutcome.Valid -> return firstProbe.resolution
             is MediaProbeOutcome.Transient -> return firstProbe.resolution
             is MediaProbeOutcome.AuthDenied, is MediaProbeOutcome.Dead -> {
@@ -1246,7 +1490,7 @@ class NguonCProvider : MainAPI() {
                 }
                 val refreshed = normalizeStreamUrl(rawRefreshed, embedOrigin) ?: return null
                 if (refreshed == first) return null
-                return when (val secondProbe = probeMediaCandidate(refreshed, embed, embedHeaders, embedOrigin, tryOwnOriginOnAuthFail = false)) {
+                return when (val secondProbe = probeMediaCandidate(refreshed, embed, embedHeaders, embedOrigin, tryOwnOriginOnAuthFail = true)) {
                     is MediaProbeOutcome.Valid -> secondProbe.resolution
                     is MediaProbeOutcome.Transient -> secondProbe.resolution
                     is MediaProbeOutcome.AuthDenied, is MediaProbeOutcome.Dead -> null

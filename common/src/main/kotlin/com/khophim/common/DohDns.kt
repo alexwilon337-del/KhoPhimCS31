@@ -44,6 +44,8 @@ object DohDns : Dns {
     private const val NEGATIVE_CACHE_TTL_MS = 15 * 1000L
     private const val NEGATIVE_CACHE_MAX_ENTRIES = 256
     private const val IP_DEMOTE_MS = 3 * 60 * 1000L
+    private const val IP_SOFT_FAILURE_WINDOW_MS = 60 * 1000L
+    private const val IP_SOFT_FAILURE_THRESHOLD = 2
     private const val SYSTEM_DNS_FAST_WAIT_MS = 150L
     private const val DOH_RACE_DEADLINE_MS = 1800L
     private const val IN_FLIGHT_WAIT_MS = 2500L
@@ -60,6 +62,9 @@ object DohDns : Dns {
 
         @Volatile
         var error: UnknownHostException? = null
+
+        @Volatile
+        var leaderInterrupted: Boolean = false
     }
 
     private class EndpointHealth {
@@ -104,6 +109,7 @@ object DohDns : Dns {
     private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
     private val negativeCache = ConcurrentHashMap<String, Long>()
     private val demotedIps = ConcurrentHashMap<String, Long>()
+    private val softFailures = ConcurrentHashMap<String, Pair<Long, Int>>()
     private val inFlightLookups = ConcurrentHashMap<String, InFlightLookup>()
     private val refreshingHosts: MutableSet<String> =
         java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
@@ -236,9 +242,45 @@ object DohDns : Dns {
         if (key.isEmpty()) return
         val now = System.currentTimeMillis()
         demotedIps[key] = now + IP_DEMOTE_MS
+        softFailures.remove(key)
         if (demotedIps.size > 512) {
             for ((k, exp) in demotedIps.entries.toList()) {
                 if (exp <= now) demotedIps.remove(k, exp)
+            }
+        }
+    }
+
+    private fun recordSoftFailure(hostname: String, addr: InetAddress?) {
+        if (addr == null || hostname.isBlank()) return
+        val key = ipKey(hostname, addr)
+        if (key.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val shouldDemote = synchronized(softFailures) {
+            val prev = softFailures[key]
+            val count = if (prev != null && now - prev.first <= IP_SOFT_FAILURE_WINDOW_MS) {
+                prev.second + 1
+            } else {
+                1
+            }
+            if (count >= IP_SOFT_FAILURE_THRESHOLD) {
+                softFailures.remove(key)
+                true
+            } else {
+                if (softFailures.size > 512 && !softFailures.containsKey(key)) {
+                    for ((k, entry) in softFailures.entries.toList()) {
+                        if (now - entry.first > IP_SOFT_FAILURE_WINDOW_MS) softFailures.remove(k, entry)
+                    }
+                }
+                softFailures[key] = now to count
+                false
+            }
+        }
+        if (shouldDemote) {
+            demotedIps[key] = now + IP_DEMOTE_MS
+            if (demotedIps.size > 512) {
+                for ((k, exp) in demotedIps.entries.toList()) {
+                    if (exp <= now) demotedIps.remove(k, exp)
+                }
             }
         }
     }
@@ -248,6 +290,7 @@ object DohDns : Dns {
         val key = ipKey(hostname, addr)
         if (key.isEmpty()) return
         demotedIps.remove(key)
+        softFailures.remove(key)
     }
 
     private fun isDemoted(hostname: String, addr: InetAddress, now: Long): Boolean {
@@ -316,6 +359,17 @@ object DohDns : Dns {
         }
 
         // Gộp các request DNS đồng thời cho cùng hostname (tránh thundering herd lên hệ thống & DoH)
+        return lookupCoalesced(hostname, hostKey, cachedEntry, allCachedDemoted, now, allowRetryAfterInterrupt = true)
+    }
+
+    private fun lookupCoalesced(
+        hostname: String,
+        hostKey: String,
+        cachedEntry: Pair<Long, List<InetAddress>>?,
+        allCachedDemoted: Boolean,
+        now: Long,
+        allowRetryAfterInterrupt: Boolean
+    ): List<InetAddress> {
         val myInFlight = InFlightLookup()
         val existing = inFlightLookups.putIfAbsent(hostKey, myInFlight)
         if (existing != null) {
@@ -332,6 +386,17 @@ object DohDns : Dns {
                 if (!res.isNullOrEmpty()) {
                     return prioritizeHealthy(hostKey, res, System.currentTimeMillis())
                 }
+                if (existing.leaderInterrupted && allowRetryAfterInterrupt && !Thread.currentThread().isInterrupted) {
+                    val retryNow = System.currentTimeMillis()
+                    return lookupCoalesced(
+                        hostname,
+                        hostKey,
+                        cache[hostKey] ?: cachedEntry,
+                        allCachedDemoted,
+                        retryNow,
+                        allowRetryAfterInterrupt = false
+                    )
+                }
                 existing.error?.let { throw it }
             }
             // Fallback cache cũ nếu leader timeout hoặc thất bại tạm thời
@@ -346,7 +411,11 @@ object DohDns : Dns {
             myInFlight.result = resolved
             return resolved
         } catch (e: UnknownHostException) {
-            myInFlight.error = e
+            if (Thread.currentThread().isInterrupted) {
+                myInFlight.leaderInterrupted = true
+            } else {
+                myInFlight.error = e
+            }
             throw e
         } finally {
             inFlightLookups.remove(hostKey, myInFlight)
@@ -410,6 +479,13 @@ object DohDns : Dns {
             val merged = mergeIpv4First(raced, baseList)
             val storeNow = System.currentTimeMillis()
             putCache(hostKey, storeNow, merged)
+            if (allCachedDemoted && merged.all { isDemoted(hostKey, it, storeNow) } && sysFut != null && sysFut.isDone) {
+                val sysV6 = awaitLookup(sysFut, 0L)
+                    .filter { it !is Inet4Address && !it.isLoopbackAddress && !it.isAnyLocalAddress }
+                if (sysV6.isNotEmpty()) {
+                    return prioritizeHealthy(hostKey, merged + sysV6, storeNow)
+                }
+            }
             return prioritizeHealthy(hostKey, merged, storeNow)
         }
 
@@ -420,6 +496,12 @@ object DohDns : Dns {
             val preferred = lateSys.filterIsInstance<Inet4Address>().ifEmpty { lateSys }
             val storeNow = System.currentTimeMillis()
             putCache(hostKey, storeNow, preferred)
+            if (allCachedDemoted && preferred.all { isDemoted(hostKey, it, storeNow) }) {
+                val sysV6 = lateSys.filter { it !is Inet4Address }
+                if (sysV6.isNotEmpty()) {
+                    return prioritizeHealthy(hostKey, preferred + sysV6, storeNow)
+                }
+            }
             return prioritizeHealthy(hostKey, preferred, storeNow)
         }
 
@@ -442,7 +524,7 @@ object DohDns : Dns {
         }
 
         // Chỉ negative-cache khi cả system DNS thực sự hoàn tất rỗng và ít nhất một DoH trả NXDOMAIN (status 3)
-        if (dohCleanEmpty && sysFut != null && sysFut.isDone) {
+        if (!Thread.currentThread().isInterrupted && dohCleanEmpty && sysFut != null && sysFut.isDone) {
             putNegativeCache(hostKey, System.currentTimeMillis())
         }
 
@@ -728,7 +810,7 @@ object DohDns : Dns {
                     val host = activeHost
                     val addr = activeAddr
                     if (host.isNotEmpty() && addr != null) {
-                        reportFailure(host, addr)
+                        recordSoftFailure(host, addr)
                     }
                 }
             }

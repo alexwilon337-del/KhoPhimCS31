@@ -88,9 +88,21 @@ class YanHH3DProvider : MainAPI() {
     private val epDecimalNumRegex = Regex("""\b(\d+\.\d+)\b""")
     private val epNumRegex = Regex("""\b(\d+)\b""")
     private val specialLabelRegex = Regex(
-        """\b(?:ova|ona|oad|special|sp|bonus|extra|recap|ngoại\s*truyện|ngoai\s*truyen|phim\s*ngắn|movie)\b""",
+        """(?<![\p{L}])(ngoại\s*truyện|ngoai\s*truyen|phim\s*ngắn|phim\s*ngan|special|bonus|extra|recap|movie|ova|ona|oad|sp|pv)(?![\p{L}])""",
         RegexOption.IGNORE_CASE
     )
+    private val specialLeadPrefixRegex = Regex(
+        """^(?:t[ậẬa]p|ep(?:isode)?)\s*\.?\s*""",
+        RegexOption.IGNORE_CASE
+    )
+    private val specialEdgeNumAfterRegex = Regex("""^[\s.:#\-–—/]*(\d+(?:\.\d+)?)(?![\d]|[pPkK](?![\p{L}]))""")
+    private val specialEdgeNumBeforeRegex = Regex("""(\d+(?:\.\d+)?)[\s.:#\-–—/]*$""")
+    private val specialBracketNoiseRegex = Regex("""[\[(]\s*(?:full|hd|fhd|4k|2k|1080p|720p|480p|360p|vietsub|thuyết\s*minh|thuyet\s*minh|sub|dub|raw|vs|tm|end)\s*[\])]""", RegexOption.IGNORE_CASE)
+    private val specialNoiseTokenRegex = Regex(
+        """^(?:full|hd|fhd|4k|2k|1080p|720p|480p|360p|vietsub|thuyết\s*minh|thuyet\s*minh|sub|dub|raw|vs|tm|end)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val specialSeparatorTrimRegex = Regex("""^[\s\-–—:·.,/|]+|[\s\-–—:·.,/|]+$""")
     private val imageUrlRegex = Regex(
         """\.(?:jpe?g|png|webp|gif|svg)(?:[?#].*)?$""",
         RegexOption.IGNORE_CASE
@@ -98,7 +110,7 @@ class YanHH3DProvider : MainAPI() {
 
     private fun normalizeDomainUrl(url: String): String {
         val cleanMain = mainUrl.trimEnd('/')
-        val trimmed = url.trim()
+        val trimmed = url.trim().replace(" ", "%20")
         val abs = when {
             trimmed.startsWith("//") -> "https:$trimmed"
             trimmed.startsWith("/") -> "$cleanMain$trimmed"
@@ -264,29 +276,142 @@ class YanHH3DProvider : MainAPI() {
         val label: String,
         val url: String,
         val isSpecial: Boolean,
+        val specialTypeOrder: Int,
         val baseNum: Int?,
         val subFraction: Int,
         val sourceOrder: Int
     )
 
+    private val whitespaceCollapseRegex = Regex("""\s+""")
+
+    private fun specialTypeMeta(matchedLower: String): Triple<String, String, Int> {
+        val compact = whitespaceCollapseRegex.replace(matchedLower.trim(), " ")
+        return when {
+            compact == "ova" -> Triple("ova", "OVA", 1)
+            compact == "oad" -> Triple("oad", "OAD", 2)
+            compact == "ona" -> Triple("ona", "ONA", 3)
+            compact == "sp" -> Triple("sp", "SP", 4)
+            compact == "special" -> Triple("sp", "Special", 4)
+            compact.startsWith("ngo") -> Triple("ngoai_truyen", "Ngoại truyện", 5)
+            compact == "extra" -> Triple("extra", "Extra", 6)
+            compact == "bonus" -> Triple("bonus", "Bonus", 7)
+            compact == "recap" -> Triple("recap", "Recap", 8)
+            compact.startsWith("phim") -> Triple("phim_ngan", "Phim ngắn", 9)
+            compact == "pv" -> Triple("pv", "PV", 10)
+            compact == "movie" -> Triple("movie", "Movie", 11)
+            else -> Triple(compact, compact.replaceFirstChar { it.uppercaseChar() }, 99)
+        }
+    }
+
     private fun parseEpisodeEntry(epOrderText: String, epUrl: String, sourceOrder: Int): ParsedEpEntry {
-        val isSpecial = specialLabelRegex.containsMatchIn(epOrderText)
-        if (isSpecial) {
-            val label = epOrderText.ifEmpty { "Special" }
-            val normKey = "sp:${label.lowercase()}"
+        val rawTrimmed = whitespaceCollapseRegex.replace(epOrderText.trim(), " ")
+        val lowerForMatch = rawTrimmed.lowercase(java.util.Locale.ROOT)
+        val specialMatch = specialLabelRegex.find(lowerForMatch)
+        if (specialMatch != null) {
+            val (typeKey, displayPrefix, typeOrder) = specialTypeMeta(specialMatch.value)
+            val safeOrig = if (rawTrimmed.length == lowerForMatch.length) rawTrimmed else lowerForMatch
+            var before = safeOrig.substring(0, specialMatch.range.first)
+            var after = safeOrig.substring(specialMatch.range.last + 1)
+
+            // Strip trailing bracketed format/language noise like (Vietsub) or [Full]
+            before = specialBracketNoiseRegex.replace(before, " ")
+            after = specialBracketNoiseRegex.replace(after, " ")
+
+            // Strip leading "Tập" / "Ep" prefix before the special label
+            val beforeStripped = before.trimStart().replace(specialLeadPrefixRegex, "")
+
+            // Extract number adjacent to the special keyword first (after, then before), then fallback
+            var numToken: String? = null
+            val afterNumMatch = specialEdgeNumAfterRegex.find(after)
+            if (afterNumMatch != null) {
+                numToken = afterNumMatch.groupValues[1]
+                after = after.substring(afterNumMatch.range.last + 1)
+                before = beforeStripped
+            } else {
+                val beforeNumMatch = specialEdgeNumBeforeRegex.find(beforeStripped)
+                if (beforeNumMatch != null) {
+                    numToken = beforeNumMatch.groupValues[1]
+                    before = beforeStripped.substring(0, beforeNumMatch.range.first)
+                } else {
+                    before = beforeStripped
+                    val fallbackAfter = epDecimalNumRegex.find(after) ?: epNumRegex.find(after)
+                    if (fallbackAfter != null) {
+                        numToken = fallbackAfter.groupValues[1]
+                        after = after.removeRange(fallbackAfter.range)
+                    } else {
+                        val fallbackBefore = epDecimalNumRegex.find(before) ?: epNumRegex.find(before)
+                        if (fallbackBefore != null) {
+                            numToken = fallbackBefore.groupValues[1]
+                            before = before.removeRange(fallbackBefore.range)
+                        }
+                    }
+                }
+            }
+
+            val baseNum = numToken?.substringBefore('.')?.toIntOrNull()
+            val subFraction = if (numToken != null && numToken.contains('.')) {
+                numToken.substringAfter('.').toIntOrNull() ?: 0
+            } else {
+                0
+            }
+
+            val cleanBefore = before.replace(specialSeparatorTrimRegex, "").trim()
+            val cleanAfter = after.replace(specialSeparatorTrimRegex, "").trim()
+            val rawSubtitle = whitespaceCollapseRegex.replace(
+                listOf(cleanBefore, cleanAfter)
+                    .filter { it.isNotEmpty() && !specialNoiseTokenRegex.matches(it) }
+                    .joinToString(" "),
+                " "
+            ).trim()
+            val subtitle = if (rawSubtitle.isNotEmpty() && !specialNoiseTokenRegex.matches(rawSubtitle)) {
+                rawSubtitle
+            } else {
+                ""
+            }
+
+            val numPart = when {
+                baseNum != null && subFraction > 0 -> "$baseNum.$subFraction"
+                baseNum != null -> "$baseNum"
+                else -> ""
+            }
+            val label = buildString {
+                append(displayPrefix)
+                if (numPart.isNotEmpty()) {
+                    append(' ')
+                    append(numPart)
+                }
+                if (subtitle.isNotEmpty()) {
+                    append(" - ")
+                    append(subtitle)
+                }
+            }.ifBlank { "Special" }
+
+            val normKey = buildString {
+                append("sp:")
+                append(typeKey)
+                if (numPart.isNotEmpty()) {
+                    append(':')
+                    append(numPart)
+                }
+                if (subtitle.isNotEmpty()) {
+                    append(':')
+                    append(subtitle.lowercase(java.util.Locale.ROOT))
+                }
+            }
             return ParsedEpEntry(
                 key = normKey,
                 label = label,
                 url = epUrl,
                 isSpecial = true,
-                baseNum = null,
-                subFraction = 0,
+                specialTypeOrder = typeOrder,
+                baseNum = baseNum,
+                subFraction = subFraction,
                 sourceOrder = sourceOrder
             )
         }
-        val numToken = epPrefixNumRegex.find(epOrderText)?.groupValues?.getOrNull(1)
-            ?: epDecimalNumRegex.find(epOrderText)?.groupValues?.getOrNull(1)
-            ?: epNumRegex.find(epOrderText)?.groupValues?.getOrNull(1)
+        val numToken = epPrefixNumRegex.find(rawTrimmed)?.groupValues?.getOrNull(1)
+            ?: epDecimalNumRegex.find(rawTrimmed)?.groupValues?.getOrNull(1)
+            ?: epNumRegex.find(rawTrimmed)?.groupValues?.getOrNull(1)
         val baseNum = numToken?.substringBefore('.')?.toIntOrNull()
         val subFraction = if (numToken != null && numToken.contains('.')) {
             numToken.substringAfter('.').toIntOrNull() ?: 0
@@ -294,8 +419,8 @@ class YanHH3DProvider : MainAPI() {
             0
         }
         val label = when {
-            epOrderText.isNotEmpty() && epOrderText.all { it.isDigit() } -> "Tập $epOrderText"
-            epOrderText.isNotEmpty() -> epOrderText
+            rawTrimmed.isNotEmpty() && rawTrimmed.all { it.isDigit() } -> "Tập $rawTrimmed"
+            rawTrimmed.isNotEmpty() -> rawTrimmed
             baseNum != null && subFraction > 0 -> "Tập $baseNum.$subFraction"
             baseNum != null -> "Tập $baseNum"
             else -> "Tập ${sourceOrder + 1}"
@@ -303,13 +428,14 @@ class YanHH3DProvider : MainAPI() {
         val key = when {
             baseNum != null && subFraction > 0 -> "ep:$baseNum.$subFraction"
             baseNum != null -> "ep:$baseNum"
-            else -> "lbl:${label.lowercase()}"
+            else -> "lbl:${label.lowercase(java.util.Locale.ROOT)}"
         }
         return ParsedEpEntry(
             key = key,
             label = label,
             url = epUrl,
             isSpecial = false,
+            specialTypeOrder = 0,
             baseNum = baseNum,
             subFraction = subFraction,
             sourceOrder = sourceOrder
@@ -321,8 +447,10 @@ class YanHH3DProvider : MainAPI() {
         val sorted = entries.values.sortedWith(
             compareBy<ParsedEpEntry>(
                 { it.isSpecial },
+                { it.specialTypeOrder },
                 { it.baseNum ?: Int.MAX_VALUE },
                 { it.subFraction },
+                { if (it.isSpecial) it.label.lowercase(java.util.Locale.ROOT) else "" },
                 { it.sourceOrder }
             )
         )
@@ -1184,7 +1312,14 @@ class YanHH3DProvider : MainAPI() {
                             return code to StreamcCheck(true, null, resolved, ref)
                         }
                         val ct = resp.header("Content-Type")?.lowercase().orEmpty()
-                        if (isDirectVideoContentType(ct) || (ct.startsWith("video/") && !ct.contains("mpegurl"))) {
+                        val isOctet = ct.startsWith("application/octet-stream") || ct.startsWith("binary/octet-stream")
+                        val isVideoUrl = (detectStreamType(finalUrl) == ExtractorLinkType.VIDEO ||
+                            detectStreamType(resolved) == ExtractorLinkType.VIDEO) &&
+                            !finalUrl.contains(".m3u8", ignoreCase = true)
+                        if (isDirectVideoContentType(ct) ||
+                            (ct.startsWith("video/") && !ct.contains("mpegurl")) ||
+                            (isOctet && isVideoUrl)
+                        ) {
                             val chosenUrl = if (isDirectVideoContentType(ct) && !finalUrl.contains(".m3u8", ignoreCase = true)) {
                                 finalUrl
                             } else if (detectStreamType(finalUrl) == ExtractorLinkType.VIDEO) {
@@ -1222,6 +1357,11 @@ class YanHH3DProvider : MainAPI() {
             }
             val (firstCode, firstRes) = probe(srcUrl)
             if (!firstRes.ok && (firstCode == 401 || firstCode == 403)) {
+                val mainRef = "${mainUrl.trimEnd('/')}/"
+                if (originOf(mainRef) != originOf(srcUrl)) {
+                    val (_, mainRes) = probe(mainRef)
+                    if (mainRes.ok) return@withContext mainRes
+                }
                 val (_, bareRes) = probe("")
                 if (bareRes.ok) return@withContext bareRes
             }
@@ -1285,8 +1425,10 @@ class YanHH3DProvider : MainAPI() {
                                     Triple(code, "", fUrl to retryAfter)
                                 } else {
                                     val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                                    val isOctet = ct.startsWith("application/octet-stream") || ct.startsWith("binary/octet-stream")
                                     val isDirectVideo = (isDirectVideoContentType(ct) && !fUrl.contains(".m3u8", ignoreCase = true)) ||
-                                        (ct.startsWith("video/") && !ct.contains("mpegurl") && detectStreamType(fUrl) == ExtractorLinkType.VIDEO)
+                                        ((ct.startsWith("video/") && !ct.contains("mpegurl")) && detectStreamType(fUrl) == ExtractorLinkType.VIDEO) ||
+                                        (isOctet && detectStreamType(fUrl) == ExtractorLinkType.VIDEO && !fUrl.contains(".m3u8", ignoreCase = true))
                                     if (isDirectVideo) {
                                         Triple(-2, "", fUrl to null)
                                     } else {
@@ -1673,6 +1815,7 @@ class YanHH3DProvider : MainAPI() {
                             prefetchedPlaylist = probe.playlistText,
                             fallbackUrl = mirror?.streamUrl,
                             fallbackReferer = mirror?.referer.orEmpty(),
+                            prefetchedFallbackPlaylist = mirror?.prefetchedPlaylist,
                             isDefifa = false,
                             isDegraded = probe.timedOut || !probe.healthy,
                             forceType = item.forceType
@@ -1709,9 +1852,10 @@ class YanHH3DProvider : MainAPI() {
             )
         }
 
-        // Nếu sau probe toàn bộ link TikTok đều chết khiến finalLinks rỗng, thử nốt các server chưa thử
+        // Nếu sau probe chưa có link khỏe nào (toàn bộ chết, timeout hoặc chỉ có Defifa), thử nốt các server chưa thử
         var hasUnprobedTikTok = false
-        if (finalLinks.isEmpty() && !anyExternal.get()) {
+        val hasHealthyNonDegraded = finalLinks.any { !it.isDegraded }
+        if ((finalLinks.isEmpty() || !hasHealthyNonDegraded) && !anyExternal.get()) {
             val remaining = workingServers.filterNot { it.second in attemptedSrcUrls }
             if (remaining.isNotEmpty()) {
                 remaining.forEach { attemptedSrcUrls.add(it.second) }
@@ -1746,8 +1890,16 @@ class YanHH3DProvider : MainAPI() {
             }
         }
 
+        fun isTimedOutNoPlaylist(link: ResolvedLink): Boolean =
+            link.isDegraded &&
+                !link.isDefifa &&
+                link.prefetchedPlaylist == null &&
+                link.fallbackUrl == null &&
+                effectiveStreamType(link.streamUrl, link.forceType) == ExtractorLinkType.M3U8
+
         val sortedLinks = finalLinks.sortedWith(
-            compareByDescending<ResolvedLink> { it.priority }
+            compareBy<ResolvedLink> { isTimedOutNoPlaylist(it) }
+                .thenByDescending { it.priority }
                 .thenByDescending { it.fallbackUrl != null }
                 .thenByDescending { it.prefetchedPlaylist != null }
                 .thenBy { it.isDefifa }
@@ -1995,20 +2147,33 @@ class YanHH3DProvider : MainAPI() {
                 async(Dispatchers.IO) {
                     val (firstCode, firstProbe) = probeSegmentOnce(segs[idx], "")
                     if ((firstCode == 401 || firstCode == 403) && effectiveReferer.isNotBlank()) {
-                        probeSegmentOnce(segs[idx], effectiveReferer).second
+                        val refProbe = probeSegmentOnce(segs[idx], effectiveReferer).second
+                        Triple(idx, refProbe, refProbe.ok)
                     } else {
-                        firstProbe
+                        Triple(idx, firstProbe, false)
                     }
                 }
             }.awaitAll()
         }
-        val working = results.count { it.ok }
-        val anyTimedOut = results.any { it.timedOut }
+        val working = results.count { it.second.ok }
+        val anyTimedOut = results.any { it.second.timedOut }
+        val anyNeededRef = results.any { it.third }
+        if (safePl != null && effectiveReferer.isNotBlank() && working > 0 && !anyNeededRef) {
+            val bareOkIdx = results.firstOrNull { it.second.ok }?.first
+            if (bareOkIdx != null) {
+                val refCheckCode = withContext(Dispatchers.IO) {
+                    probeSegmentOnce(segs[bareOkIdx], effectiveReferer).first
+                }
+                if (refCheckCode == 401 || refCheckCode == 403) {
+                    effectiveReferer = ""
+                }
+            }
+        }
         return TikTokProbeResult(
             healthy = (working == checkIndices.size),
             playlistText = safePl,
             workingSegments = working,
-            firstSegOk = results.firstOrNull()?.ok == true,
+            firstSegOk = results.firstOrNull()?.second?.ok == true,
             timedOut = anyTimedOut,
             resolvedReferer = effectiveReferer
         )

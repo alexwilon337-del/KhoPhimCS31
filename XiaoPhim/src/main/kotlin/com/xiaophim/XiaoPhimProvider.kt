@@ -80,7 +80,16 @@ class XiaoPhimProvider : MainAPI() {
     private data class HealthCacheEntry(
         val expiresAt: Long,
         val alive: Boolean,
-        val useBareHeaders: Boolean = false
+        val headerMode: Int = 0 // 0 = default, 1 = bare, 2 = ownOrigin
+    )
+
+    private data class SpecialMeta(
+        val kind: String,
+        val kindRank: Int,
+        val num: Int?,
+        val subFraction: Int,
+        val mergeKey: String,
+        val displayLabel: String
     )
 
     private val streamVsmovHealth = ConcurrentHashMap<String, Pair<Long, Boolean>>()
@@ -92,13 +101,18 @@ class XiaoPhimProvider : MainAPI() {
         RegexOption.IGNORE_CASE
     )
     private val dubTmRegex = Regex("""\btm\b""")
+    private val epLeadStripRegex = Regex("""^(?:tập|tap|ep(?:isode)?)\s*\.?\s*""", RegexOption.IGNORE_CASE)
     private val epPrefixNumRegex = Regex("""(?:tập|tap|ep(?:isode)?)\s*\.?\s*(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
     private val epDecimalNumRegex = Regex("""\b(\d+\.\d+)\b""")
     private val epNumRegex = Regex("""\b(\d+)\b""")
     private val specialLabelRegex = Regex(
-        """\b(?:ova|ona|oad|special|sp|bonus|extra|recap|ngoại\s*truyện|ngoai\s*truyen|phim\s*ngắn)\b""",
+        """(?<![\p{L}])(ngoại\s*truyện|ngoai\s*truyen|phim\s*ngắn|phim\s*ngan|special|bonus|extra|recap|movie|ova|ona|oad|sp|pv)(?![\p{L}])""",
         RegexOption.IGNORE_CASE
     )
+    private val specialAfterNumRegex = Regex("""^[\s.:#_\-/]*(\d+(?:\.\d+)?)(?![\p{L}\d.])""")
+    private val specialBeforeNumRegex = Regex("""(?<![\p{L}\d.])(\d+(?:\.\d+)?)[\s.:#_\-/]*$""")
+    private val specialAnyNumRegex = Regex("""(?<![\p{L}\d.])(\d+(?:\.\d+)?)(?![\p{L}\d.])""")
+    private val multiSpaceRegex = Regex("""\s+""")
     private val queryUrlRegex = Regex("""[?&]url=([^&#]+)""", RegexOption.IGNORE_CASE)
     private val streamVsmovVideoRegex = Regex(
         """^https?://(?:[^/?#]*\.)?streamvsmov\.[^/?#]+/video/""",
@@ -150,7 +164,7 @@ class XiaoPhimProvider : MainAPI() {
         map: ConcurrentHashMap<String, HealthCacheEntry>,
         key: String,
         alive: Boolean,
-        useBareHeaders: Boolean,
+        headerMode: Int,
         now: Long,
         maxSize: Int = 120
     ) {
@@ -164,7 +178,7 @@ class XiaoPhimProvider : MainAPI() {
             }
         }
         val ttlMs = if (alive) 5 * 60 * 1000L else 45 * 1000L
-        map[key] = HealthCacheEntry(now + ttlMs, alive, useBareHeaders)
+        map[key] = HealthCacheEntry(now + ttlMs, alive, headerMode)
     }
 
     private fun stripTruncatedTrailingLine(text: String, hitEof: Boolean): String {
@@ -186,7 +200,7 @@ class XiaoPhimProvider : MainAPI() {
         return false
     }
 
-    private fun readPrefixUtf8(stream: InputStream, maxBytes: Int = 16 * 1024): Pair<String, Boolean> {
+    private fun readPrefixBytes(stream: InputStream, maxBytes: Int = 16 * 1024): Pair<ByteArray, Boolean> {
         val out = ByteArray(maxBytes)
         var total = 0
         var hitEof = false
@@ -202,8 +216,31 @@ class XiaoPhimProvider : MainAPI() {
         if (!hitEof && total == maxBytes) {
             hitEof = stream.read() < 0
         }
-        val text = if (total > 0) String(out, 0, total, Charsets.UTF_8) else ""
+        return (if (total == out.size) out else out.copyOf(total)) to hitEof
+    }
+
+    private fun readPrefixUtf8(stream: InputStream, maxBytes: Int = 16 * 1024): Pair<String, Boolean> {
+        val (bytes, hitEof) = readPrefixBytes(stream, maxBytes)
+        val text = if (bytes.isNotEmpty()) String(bytes, Charsets.UTF_8) else ""
         return text to hitEof
+    }
+
+    private fun sniffBinaryVideo(bytes: ByteArray): Boolean {
+        if (bytes.size >= 8 &&
+            bytes[4] == 'f'.code.toByte() && bytes[5] == 't'.code.toByte() &&
+            bytes[6] == 'y'.code.toByte() && bytes[7] == 'p'.code.toByte()
+        ) return true
+        if (bytes.size >= 4 &&
+            (bytes[0].toInt() and 0xFF) == 0x1A && (bytes[1].toInt() and 0xFF) == 0x45 &&
+            (bytes[2].toInt() and 0xFF) == 0xDF && (bytes[3].toInt() and 0xFF) == 0xA3
+        ) return true
+        if (bytes.size >= 3 &&
+            bytes[0] == 'F'.code.toByte() && bytes[1] == 'L'.code.toByte() && bytes[2] == 'V'.code.toByte()
+        ) return true
+        if (bytes.size >= 189 &&
+            (bytes[0].toInt() and 0xFF) == 0x47 && (bytes[188].toInt() and 0xFF) == 0x47
+        ) return true
+        return false
     }
 
     private fun extractVariantUrls(masterText: String, baseUrl: HttpUrl): List<String> {
@@ -351,7 +388,11 @@ class XiaoPhimProvider : MainAPI() {
                 val finalUrl = resp.request.url
                 val wasRedirected = (finalUrl != originalHttpUrl)
                 val stream = resp.body?.byteStream() ?: return@use ProbeResult(alive = false, hostDead = false)
-                val (rawText, hitEof) = readPrefixUtf8(stream)
+                val (rawBytes, hitEof) = readPrefixBytes(stream)
+                if (!contentType.contains("mpegurl") && sniffBinaryVideo(rawBytes)) {
+                    return@use ProbeResult(alive = true, detectedLinkType = ExtractorLinkType.VIDEO)
+                }
+                val rawText = if (rawBytes.isNotEmpty()) String(rawBytes, Charsets.UTF_8) else ""
                 val trimmed = rawText.removePrefix("\uFEFF").trimStart()
                 if (!trimmed.startsWith("#EXTM3U", ignoreCase = true)) {
                     return@use ProbeResult(alive = false, hostDead = false)
@@ -440,16 +481,72 @@ class XiaoPhimProvider : MainAPI() {
         }
     }
 
+    private suspend fun probeM3u8WithHeaderFallback(
+        m3u8Url: String,
+        primaryHeaders: Map<String, String>,
+        checkFirstSegment: Boolean
+    ): Triple<ProbeResult, Map<String, String>, Int> {
+        var result = probeM3u8(m3u8Url, primaryHeaders, checkFirstSegment = checkFirstSegment)
+        var activeHeaders = primaryHeaders
+        var headerMode = 0
+        if (!result.alive && (result.httpCode == 401 || result.httpCode == 403)) {
+            val bareHeaders = mapOf("User-Agent" to CHROME_UA)
+            if (primaryHeaders != bareHeaders) {
+                val bareProbe = probeM3u8(m3u8Url, bareHeaders, checkFirstSegment = checkFirstSegment)
+                if (bareProbe.alive) {
+                    return Triple(bareProbe.copy(effectiveHeaders = bareHeaders), bareHeaders, 1)
+                }
+                if (bareProbe.httpCode == 401 || bareProbe.httpCode == 403) {
+                    result = bareProbe
+                }
+            }
+            val ownOrigin = originOf(m3u8Url)
+            if (!ownOrigin.isNullOrBlank()) {
+                val ownHeaders = mapOf(
+                    "User-Agent" to CHROME_UA,
+                    "Referer" to "$ownOrigin/",
+                    "Origin" to ownOrigin
+                )
+                if (ownHeaders != primaryHeaders) {
+                    val ownProbe = probeM3u8(m3u8Url, ownHeaders, checkFirstSegment = checkFirstSegment)
+                    if (ownProbe.alive) {
+                        return Triple(ownProbe.copy(effectiveHeaders = ownHeaders), ownHeaders, 2)
+                    }
+                    result = ownProbe
+                    activeHeaders = ownHeaders
+                    headerMode = 2
+                }
+            }
+        }
+        return Triple(result, activeHeaders, headerMode)
+    }
+
     private suspend fun probeStreamVsmov(m3u8Url: String): ProbeResult {
         val host = m3u8Url.toHttpUrlOrNull()?.host?.lowercase() ?: return ProbeResult(alive = true)
         val bareHeaders = mapOf("User-Agent" to CHROME_UA)
+        val ownOrigin = originOf(m3u8Url)
+        val ownHeaders = if (!ownOrigin.isNullOrBlank()) {
+            mapOf(
+                "User-Agent" to CHROME_UA,
+                "Referer" to "$ownOrigin/",
+                "Origin" to ownOrigin
+            )
+        } else {
+            null
+        }
         val now = System.currentTimeMillis()
         streamVsmovUrlHealth[m3u8Url]?.let { entry ->
             if (now < entry.expiresAt) {
+                val cachedHeaders = when {
+                    !entry.alive -> null
+                    entry.headerMode == 1 -> bareHeaders
+                    entry.headerMode == 2 -> ownHeaders
+                    else -> null
+                }
                 return ProbeResult(
                     alive = entry.alive,
                     hostDead = false,
-                    effectiveHeaders = if (entry.alive && entry.useBareHeaders) bareHeaders else null
+                    effectiveHeaders = cachedHeaders
                 )
             }
             streamVsmovUrlHealth.remove(m3u8Url)
@@ -461,18 +558,17 @@ class XiaoPhimProvider : MainAPI() {
                 streamVsmovHealth.remove(host)
             }
         }
-        var result = probeM3u8(m3u8Url, headers, checkFirstSegment = true)
-        var usedBare = false
-        if (!result.alive && (result.httpCode == 401 || result.httpCode == 403)) {
-            val bareProbe = probeM3u8(m3u8Url, bareHeaders, checkFirstSegment = true)
-            if (bareProbe.alive) {
-                result = bareProbe.copy(effectiveHeaders = bareHeaders)
-                usedBare = true
-            }
-        }
+        val (result, _, headerMode) = probeM3u8WithHeaderFallback(m3u8Url, headers, checkFirstSegment = true)
         val storeNow = System.currentTimeMillis()
         if (!result.timedOut) {
-            putUrlHealthCache(streamVsmovUrlHealth, m3u8Url, result.alive, usedBare, storeNow, maxSize = 120)
+            putUrlHealthCache(
+                streamVsmovUrlHealth,
+                m3u8Url,
+                result.alive,
+                if (result.alive) headerMode else 0,
+                storeNow,
+                maxSize = 120
+            )
         }
         if (result.alive) {
             putHealthCache(streamVsmovHealth, host, true, storeNow, maxSize = 48)
@@ -1183,27 +1279,124 @@ class XiaoPhimProvider : MainAPI() {
         )
     }
 
+    private val specialKindRank = mapOf(
+        "ova" to 1,
+        "ona" to 2,
+        "oad" to 3,
+        "sp" to 4,
+        "ngoai_truyen" to 5,
+        "extra" to 6,
+        "bonus" to 7,
+        "recap" to 8,
+        "pv" to 9,
+        "movie" to 10,
+        "phim_ngan" to 11
+    )
+
+    private fun parseSpecialMeta(rawName: String): SpecialMeta? {
+        val trimmed = rawName.trim()
+        if (trimmed.isEmpty()) return null
+        val cleaned = epLeadStripRegex.replace(trimmed, "").trim().ifEmpty { trimmed }
+        val match = specialLabelRegex.find(cleaned) ?: return null
+        val rawTag = match.groupValues[1].lowercase().replace(multiSpaceRegex, " ")
+        val (kind, displayPrefix) = when {
+            rawTag == "ova" -> "ova" to "OVA"
+            rawTag == "ona" -> "ona" to "ONA"
+            rawTag == "oad" -> "oad" to "OAD"
+            rawTag == "special" -> "sp" to "Special"
+            rawTag == "sp" -> "sp" to "SP"
+            rawTag == "ngoại truyện" || rawTag == "ngoai truyen" -> "ngoai_truyen" to "Ngoại truyện"
+            rawTag == "extra" -> "extra" to "Extra"
+            rawTag == "bonus" -> "bonus" to "Bonus"
+            rawTag == "recap" -> "recap" to "Recap"
+            rawTag == "pv" -> "pv" to "PV"
+            rawTag == "movie" -> "movie" to "Movie"
+            rawTag == "phim ngắn" || rawTag == "phim ngan" -> "phim_ngan" to "Phim ngắn"
+            else -> rawTag to match.groupValues[1].replaceFirstChar { it.uppercase() }
+        }
+        val after = cleaned.substring(match.range.last + 1)
+        val before = cleaned.substring(0, match.range.first)
+        val numToken = specialAfterNumRegex.find(after)?.groupValues?.getOrNull(1)
+            ?: specialBeforeNumRegex.find(before)?.groupValues?.getOrNull(1)
+            ?: specialAnyNumRegex.find(cleaned)?.groupValues?.getOrNull(1)
+        val num = numToken?.substringBefore('.')?.toIntOrNull()
+        val subFraction = if (numToken != null && numToken.contains('.')) {
+            numToken.substringAfter('.').toIntOrNull() ?: 0
+        } else {
+            0
+        }
+        val rank = specialKindRank[kind] ?: 99
+        val mergeKey = if (num != null) {
+            if (subFraction > 0) "$kind:$num.$subFraction" else "$kind:$num"
+        } else {
+            "$kind:${cleaned.lowercase().replace(multiSpaceRegex, " ")}"
+        }
+        val displayLabel = if (num != null) {
+            if (subFraction > 0) "$displayPrefix $num.$subFraction" else "$displayPrefix $num"
+        } else {
+            cleaned.replace(multiSpaceRegex, " ")
+        }
+        return SpecialMeta(
+            kind = kind,
+            kindRank = rank,
+            num = num,
+            subFraction = subFraction,
+            mergeKey = mergeKey,
+            displayLabel = displayLabel
+        )
+    }
+
+    private fun mergeEpisodePayloads(baseData: String, extraData: String): String {
+        if (baseData == extraData) return baseData
+        return try {
+            val baseArr = JSONObject(baseData).optJSONArray("sources") ?: return baseData
+            val extraArr = JSONObject(extraData).optJSONArray("sources") ?: return baseData
+            val seen = HashSet<String>(baseArr.length() + extraArr.length())
+            for (i in 0 until baseArr.length()) {
+                val obj = baseArr.optJSONObject(i) ?: continue
+                val key = obj.str("m3u8").orEmpty().ifBlank { obj.str("embed").orEmpty() }
+                if (key.isNotBlank()) seen.add(key)
+            }
+            var changed = false
+            for (i in 0 until extraArr.length()) {
+                val obj = extraArr.optJSONObject(i) ?: continue
+                val key = obj.str("m3u8").orEmpty().ifBlank { obj.str("embed").orEmpty() }
+                if (key.isNotBlank() && seen.add(key)) {
+                    baseArr.put(obj)
+                    changed = true
+                }
+            }
+            if (changed) JSONObject().put("sources", baseArr).toString() else baseData
+        } catch (_: Exception) {
+            baseData
+        }
+    }
+
     private data class ParsedEpMeta(
         val label: String,
         val isSpecial: Boolean,
         val baseNum: Int?,
         val subFraction: Int,
-        val sourceOrder: Int
+        val sourceOrder: Int,
+        val specialKindRank: Int = 0,
+        val mergeKey: String? = null
     )
 
     private fun parseEpMeta(ep: JSONObject, fallbackIdx: Int): ParsedEpMeta {
         val epRawName = firstStr(ep, "name", "title", "slug").orEmpty().trim()
-        val explicitNum = ep.optInt("episode_number", 0).takeIf { it > 0 }
-        val isSpecial = explicitNum == null && specialLabelRegex.containsMatchIn(epRawName)
-        if (isSpecial) {
+        val special = parseSpecialMeta(epRawName)
+        if (special != null) {
             return ParsedEpMeta(
-                label = epRawName.ifEmpty { "Special" },
+                label = special.displayLabel.ifEmpty { "Special" },
                 isSpecial = true,
-                baseNum = null,
-                subFraction = 0,
-                sourceOrder = fallbackIdx
+                baseNum = special.num,
+                subFraction = special.subFraction,
+                sourceOrder = fallbackIdx,
+                specialKindRank = special.kindRank,
+                mergeKey = special.mergeKey
             )
         }
+        val explicitNum = ep.optInt("episode_number", 0).takeIf { it > 0 }
         val numToken = if (explicitNum != null) {
             explicitNum.toString()
         } else {
@@ -1236,9 +1429,31 @@ class XiaoPhimProvider : MainAPI() {
 
     private fun finalizeSortedEpisodes(items: List<Pair<ParsedEpMeta, Episode>>): Pair<List<Episode>, Int> {
         if (items.isEmpty()) return emptyList<Episode>() to 0
-        val sorted = items.sortedWith(
+        // Merge duplicate normalized special entries (e.g. "20OVA" + "OVA 20") without losing sources
+        val merged = ArrayList<Pair<ParsedEpMeta, Episode>>(items.size)
+        val specialIdxByKey = HashMap<String, Int>()
+        for (pair in items) {
+            val (meta, ep) = pair
+            val key = if (meta.isSpecial) meta.mergeKey else null
+            if (key != null) {
+                val existingIdx = specialIdxByKey[key]
+                if (existingIdx != null) {
+                    val (existingMeta, existingEp) = merged[existingIdx]
+                    existingEp.data = mergeEpisodePayloads(existingEp.data, ep.data)
+                    if (existingEp.name.isNullOrBlank() && !meta.label.isBlank()) {
+                        existingEp.name = meta.label
+                    }
+                    merged[existingIdx] = existingMeta to existingEp
+                    continue
+                }
+                specialIdxByKey[key] = merged.size
+            }
+            merged.add(pair)
+        }
+        val sorted = merged.sortedWith(
             compareBy<Pair<ParsedEpMeta, Episode>>(
                 { it.first.isSpecial },
+                { if (it.first.isSpecial) it.first.specialKindRank else 0 },
                 { it.first.baseNum ?: Int.MAX_VALUE },
                 { it.first.subFraction },
                 { it.first.sourceOrder },
@@ -1275,7 +1490,12 @@ class XiaoPhimProvider : MainAPI() {
         targetUrl = normalizeDomainUrl(url)
         val html = resp.text
         val doc by lazy { org.jsoup.Jsoup.parse(html) }
-        val movie = extractMovieJsonFromText(html) ?: extractMovieJsonFromHtml(doc)
+        val textMovie = extractMovieJsonFromText(html)
+        val movie = if (textMovie != null && hasSeasonsWithEpisodes(textMovie)) {
+            textMovie
+        } else {
+            extractMovieJsonFromHtml(doc)?.takeIf { hasSeasonsWithEpisodes(it) } ?: textMovie
+        }
         val title = movie?.let { firstStr(it, "name", "title") }
             ?: doc.selectFirst("h1, h2.heading-md")?.text()?.trim()?.ifBlank { null }
             ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()?.ifBlank { null }
@@ -1755,7 +1975,7 @@ class XiaoPhimProvider : MainAPI() {
                     )
                 }
                 val reqHeaders = probedHeaders[m3u8] ?: defaultHeaders
-                val effReferer = if (reqHeaders.containsKey("Referer")) "$cleanMainUrl/" else ""
+                val effReferer = reqHeaders["Referer"].orEmpty()
                 if (isSecure4k || isDeadStream) {
                     deferredLinks.add(
                         DeferredLink(
@@ -1801,11 +2021,16 @@ class XiaoPhimProvider : MainAPI() {
         }
 
         if (!hasHighResM3u8 && embedOnly.isNotEmpty()) {
-            val bareHeaders = mapOf("User-Agent" to CHROME_UA)
-
             val outcomes = embedOnly.mapBounded(5) { candidate ->
                 val embedUrl = candidate.embedUrl
-                val isStreamcEmbed = embedUrl.toHttpUrlOrNull()?.host?.lowercase()?.contains("streamc") == true
+                val parsedEmbed = embedUrl.toHttpUrlOrNull()
+                val embedHost = parsedEmbed?.host?.lowercase().orEmpty()
+                val embedPath = parsedEmbed?.encodedPath?.lowercase().orEmpty()
+                val isStreamcEmbed = (embedHost.contains("streamc") || embedPath.contains("/streamc")) &&
+                    !embedPath.contains("/eyj") &&
+                    !embedPath.endsWith(".m3u8") &&
+                    !embedPath.endsWith(".mpd") &&
+                    !isDirectVideoPath(embedPath)
                 if (isStreamcEmbed) {
                     val embedOrigin = originOf(embedUrl)
                     val reqHeaders = buildMap {
@@ -1827,15 +2052,14 @@ class XiaoPhimProvider : MainAPI() {
 
                     var probeRes: ProbeResult? = null
                     if (decUrl != null && inferLinkType(decUrl) == ExtractorLinkType.M3U8) {
-                        probeRes = probeM3u8(decUrl, activeHeaders, checkFirstSegment = false)
-                        if (!probeRes.alive && (probeRes.httpCode == 401 || probeRes.httpCode == 403)) {
-                            val bareProbe = probeM3u8(decUrl, bareHeaders, checkFirstSegment = true)
-                            if (bareProbe.alive) {
-                                activeHeaders = bareHeaders
-                                activeReferer = ""
-                                probeRes = bareProbe
-                            }
-                        }
+                        val (res, chosenHeaders, _) = probeM3u8WithHeaderFallback(
+                            decUrl,
+                            reqHeaders,
+                            checkFirstSegment = true
+                        )
+                        probeRes = res
+                        activeHeaders = chosenHeaders
+                        activeReferer = chosenHeaders["Referer"].orEmpty()
                         val isAuthFail = probeRes.httpCode == 401 || probeRes.httpCode == 403
                         // Chỉ invalidate cache & retry khi lỗi cứng (401/403/404/410/non-M3U8), không hạ oan khi timeout
                         if (!probeRes.alive && (!probeRes.timedOut || isAuthFail)) {
@@ -1853,20 +2077,18 @@ class XiaoPhimProvider : MainAPI() {
                                 val changed = retried != decUrl
                                 decUrl = retried
                                 if (changed && inferLinkType(retried) == ExtractorLinkType.M3U8) {
-                                    var retryProbe = probeM3u8(retried, activeHeaders, checkFirstSegment = false)
-                                    if (!retryProbe.alive && activeReferer.isNotBlank() &&
-                                        (retryProbe.httpCode == 401 || retryProbe.httpCode == 403)
-                                    ) {
-                                        val bareRetry = probeM3u8(retried, bareHeaders, checkFirstSegment = true)
-                                        if (bareRetry.alive) {
-                                            activeHeaders = bareHeaders
-                                            activeReferer = ""
-                                            retryProbe = bareRetry
-                                        }
-                                    }
+                                    val (retryProbe, retryHeaders, _) = probeM3u8WithHeaderFallback(
+                                        retried,
+                                        reqHeaders,
+                                        checkFirstSegment = true
+                                    )
                                     probeRes = retryProbe
+                                    activeHeaders = retryHeaders
+                                    activeReferer = retryHeaders["Referer"].orEmpty()
                                 } else if (inferLinkType(retried) != ExtractorLinkType.M3U8) {
                                     probeRes = null
+                                    activeHeaders = reqHeaders
+                                    activeReferer = embedUrl
                                 }
                             }
                         }

@@ -45,6 +45,10 @@ private val resolution360Regex = Regex("""(?:^|[^a-z0-9])(?:360$RES_END|\d{3,4}x
 private val httpOriginRegex = Regex("""^(https?://[^/?#]+)""", RegexOption.IGNORE_CASE)
 private val urlStripHostQueryRegex = Regex("""^(?:https?:)?//[^/?#]+""", RegexOption.IGNORE_CASE)
 private val base64TokenSegmentRegex = Regex("""[A-Za-z0-9_-]{24,}""")
+private val episodeNumberHintRegex = Regex(
+    """(?:^|[^\p{L}\p{N}])(?:tập|tap|ep|episode)[\s.:#-]*\d+(?!\s*(?:p|i|k|fps|bit)(?:$|[^a-z0-9]))(?=$|[^\p{L}\p{N}])""",
+    RegexOption.IGNORE_CASE
+)
 
 internal fun <K, V> evictCacheEntries(
     cache: ConcurrentHashMap<K, V>,
@@ -125,12 +129,14 @@ fun is4kHint(label: String?, url: String? = null): Boolean =
 
 /** Suy đoán độ phân giải (4320/2160/1440/1080/720/480/360 hoặc 0 nếu chưa rõ); ưu tiên label trước path URL. */
 fun resolutionFromHint(label: String?, url: String? = null): Int {
-    val fromLabel = matchResolutionText(label.orEmpty(), allowBareSd = true)
+    val cleanLabel = episodeNumberHintRegex.replace(label.orEmpty(), " ")
+    val fromLabel = matchResolutionText(cleanLabel, allowBareSd = true)
     if (fromLabel > 0) return fromLabel
     val segments = urlPathSegmentsForHint(url)
     // Quét từ phải sang trái để tên file/thư mục gần nhất ưu tiên hơn thư mục cha (vd: /4k/hls/1080p/index.m3u8 -> 1080)
     for (i in segments.lastIndex downTo 0) {
-        val fromSeg = matchResolutionText(segments[i], allowBareSd = false)
+        val cleanSeg = episodeNumberHintRegex.replace(segments[i], " ")
+        val fromSeg = matchResolutionText(cleanSeg, allowBareSd = false)
         if (fromSeg > 0) return fromSeg
     }
     return 0
@@ -276,13 +282,23 @@ class DomainUpdater(
 /** Giải mã playlist AES-256-GCM của host `streamc`, kèm cache 45 phút và fallback WebView. */
 object StreamcDecryptor {
     private const val CACHE_TTL_MS = 45 * 60 * 1000L
+    private const val TOKEN_EXP_SAFETY_MARGIN_MS = 60 * 1000L
+    private const val MAX_SANE_TOKEN_AHEAD_MS = 24 * 60 * 60 * 1000L
     private const val NEGATIVE_CACHE_TTL_MS = 20 * 1000L
     private const val MAX_CACHE = 120
     private const val MAX_NEGATIVE_CACHE = 64
     private const val WEBVIEW_HARD_TIMEOUT_MS = 6_500L
 
-    private val webViewInterceptRegex = Regex("""(?:\.m3u8|/eyJ)""")
-    private val embedCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    private data class CacheEntry(
+        val timestamp: Long,
+        val url: String,
+        val ttlMs: Long
+    )
+
+    private val webViewInterceptRegex = Regex("""(?:\.[mM]3[uU]8|/eyJ)""")
+    private val jwtSegmentRegex = Regex("""(?:^|/)(eyJ[A-Za-z0-9._-]+)""")
+    private val queryExpRegex = Regex("""[?&](?:exp|expires)=(\d{10,13})(?=$|&)""", RegexOption.IGNORE_CASE)
+    private val embedCache = ConcurrentHashMap<String, CacheEntry>()
     private val negativeCache = ConcurrentHashMap<String, Long>()
     private val inFlightKeys = KeyedMutex<String>()
     private val webViewMutex = Mutex()
@@ -377,13 +393,59 @@ object StreamcDecryptor {
         return data
     }
 
+    private fun normalizeEpochMs(raw: Long): Long = when {
+        raw in 1_000_000_000L..9_999_999_999L -> raw * 1000L
+        raw >= 1_000_000_000_000L -> raw
+        else -> 0L
+    }
+
+    private fun computeTokenTtlMs(url: String, issuedAtMs: Long): Long {
+        var bestTtl = CACHE_TTL_MS
+        val pathPart = url.substringBefore('?').substringBefore('#')
+        for (m in jwtSegmentRegex.findAll(pathPart)) {
+            val token = m.groupValues[1]
+            val payloadPart = if (token.contains('.')) {
+                val parts = token.split('.')
+                if (parts.size >= 2) parts[1] else continue
+            } else {
+                token
+            }
+            val json = runCatching {
+                val decoded = String(decodeBase64Bytes(payloadPart), Charsets.UTF_8).trimStart()
+                if (decoded.startsWith("{")) JSONObject(decoded) else null
+            }.getOrNull() ?: continue
+            val expMs = normalizeEpochMs(
+                json.optLong("exp", 0L).takeIf { it > 0L }
+                    ?: json.optLong("expires_at", 0L).takeIf { it > 0L }
+                    ?: json.optLong("expires", 0L)
+            )
+            if (expMs <= 0L) continue
+            val iatMs = normalizeEpochMs(json.optLong("iat", 0L))
+            val candidateTtl = when {
+                iatMs > 0L && expMs > iatMs -> expMs - iatMs - TOKEN_EXP_SAFETY_MARGIN_MS
+                expMs > issuedAtMs && expMs - issuedAtMs < MAX_SANE_TOKEN_AHEAD_MS ->
+                    expMs - issuedAtMs - TOKEN_EXP_SAFETY_MARGIN_MS
+                else -> continue
+            }
+            bestTtl = minOf(bestTtl, maxOf(0L, candidateTtl))
+        }
+        for (m in queryExpRegex.findAll(url)) {
+            val expMs = normalizeEpochMs(m.groupValues[1].toLongOrNull() ?: continue)
+            if (expMs > issuedAtMs && expMs - issuedAtMs < MAX_SANE_TOKEN_AHEAD_MS) {
+                val candidateTtl = expMs - issuedAtMs - TOKEN_EXP_SAFETY_MARGIN_MS
+                bestTtl = minOf(bestTtl, maxOf(0L, candidateTtl))
+            }
+        }
+        return bestTtl
+    }
+
     suspend fun resolve(http: Requests, embedUrl: String, mainUrl: String): String? {
         val cleanEmbed = embedUrl.trim()
         if (!cleanEmbed.startsWith("http", ignoreCase = true)) return null
         val cleanMain = mainUrl.trim().trimEnd('/')
         val now = System.currentTimeMillis()
         embedCache[cleanEmbed]?.let { entry ->
-            if (now - entry.first < CACHE_TTL_MS) return entry.second
+            if (now - entry.timestamp < entry.ttlMs) return entry.url
             embedCache.remove(cleanEmbed, entry)
         }
         if (isNegativeCached(cleanEmbed, now)) return null
@@ -392,7 +454,7 @@ object StreamcDecryptor {
         return inFlightKeys.withLock(cleanEmbed) {
             val checkNow = System.currentTimeMillis()
             embedCache[cleanEmbed]?.let { entry ->
-                if (checkNow - entry.first < CACHE_TTL_MS) return@withLock entry.second
+                if (checkNow - entry.timestamp < entry.ttlMs) return@withLock entry.url
                 embedCache.remove(cleanEmbed, entry)
             }
             if (isNegativeCached(cleanEmbed, checkNow)) return@withLock null
@@ -401,8 +463,17 @@ object StreamcDecryptor {
                 .find(cleanEmbed)?.groupValues?.getOrNull(1)?.trimEnd('/') ?: cleanEmbed
             val hasValidMain = cleanMain.startsWith("http://", ignoreCase = true) ||
                 cleanMain.startsWith("https://", ignoreCase = true)
-            val safeReferer = if (hasValidMain) "$cleanMain/" else cleanEmbed
-            val safeFrameOrigin = if (hasValidMain) cleanMain else originHost
+            val mainOrigin = if (hasValidMain) {
+                httpOriginRegex.find(cleanMain)?.groupValues?.getOrNull(1)?.trimEnd('/')
+            } else {
+                null
+            }
+            val safeReferer = when {
+                mainOrigin == null -> cleanEmbed
+                cleanMain == mainOrigin -> "$mainOrigin/"
+                else -> cleanMain
+            }
+            val safeFrameOrigin = mainOrigin ?: originHost
 
             var definitiveFailure = false
             val decrypted = try {
@@ -514,7 +585,7 @@ object StreamcDecryptor {
                         intercepted.takeIf {
                             it.startsWith("http", ignoreCase = true) &&
                                 it != cleanEmbed &&
-                                (it.contains("/eyJ") || it.contains(".m3u8"))
+                                (it.contains("/eyJ") || it.contains(".m3u8", ignoreCase = true))
                         }
                     }
                 } catch (e: CancellationException) {
@@ -527,14 +598,17 @@ object StreamcDecryptor {
             val storeNow = System.currentTimeMillis()
             if (resolved != null) {
                 negativeCache.remove(cleanEmbed)
-                evictCacheEntries(
-                    cache = embedCache,
-                    maxSize = MAX_CACHE,
-                    dropCount = 30,
-                    timestampOf = { it.first },
-                    isExpired = { cur, entry -> cur - entry.first >= CACHE_TTL_MS }
-                )
-                embedCache[cleanEmbed] = storeNow to resolved
+                val ttlMs = computeTokenTtlMs(resolved, storeNow)
+                if (ttlMs > 0L) {
+                    evictCacheEntries(
+                        cache = embedCache,
+                        maxSize = MAX_CACHE,
+                        dropCount = 30,
+                        timestampOf = { it.timestamp },
+                        isExpired = { cur, entry -> cur - entry.timestamp >= entry.ttlMs }
+                    )
+                    embedCache[cleanEmbed] = CacheEntry(storeNow, resolved, ttlMs)
+                }
             } else if (definitiveFailure && webViewCompletedCleanly) {
                 // Chỉ negative-cache khi lỗi vĩnh viễn (404/410 hoặc payload không hợp lệ) và WebView hoàn tất sạch
                 putNegativeCache(cleanEmbed, storeNow)

@@ -21,9 +21,26 @@ object EpisodeProgressHelper {
     private val firstNumRegex = Regex("""\b(\d+)\b""")
     private val endWordRegex = Regex("""\bend\b""", RegexOption.IGNORE_CASE)
     private val nonEpUnitRegex = Regex(
-        """^\s*(?:phút|phut|min|mins|minute|minutes|giây|giay|sec|secs|p|h|giờ|gio|hr|hrs|k|tb|gb|mb|kb|kbps|mbps|fps|hz|bit)(?=$|[^\p{L}\p{N}])""",
+        """^\s*(?:(?:phút|phut|min|mins|minute|minutes|giây|giay|sec|secs|p|h|giờ|gio|hr|hrs|k|tb|gb|mb|kb|kbps|mbps|fps|hz|bit)(?=$|[^\p{L}\p{N}])|(?:ova|oad|ona|sp|special|specials|pv|cm|ncop|nced|extra|bonus)(?=$|[^\p{L}]))""",
         RegexOption.IGNORE_CASE
     )
+    private val nonEpPrefixRegex = Regex(
+        """(?:^|[^\p{L}])(?:ova|oad|ona|sp|special|specials|pv|cm|ncop|nced|extra|bonus|ngoại\s*truyện|ngoai\s*truyen)[\s.:#-]*$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun overlapsAny(range: IntRange, spans: List<IntRange>): Boolean =
+        spans.any { range.first <= it.last && range.last >= it.first }
+
+    private fun isNonEpMatch(text: String, match: MatchResult, checkPrefix: Boolean): Boolean {
+        val tail = text.substring(match.range.last + 1)
+        if (nonEpUnitRegex.containsMatchIn(tail)) return true
+        if (checkPrefix) {
+            val head = text.substring(0, match.range.first)
+            if (nonEpPrefixRegex.containsMatchIn(head)) return true
+        }
+        return false
+    }
 
     data class ProgressResult(
         val showStatus: ShowStatus?,
@@ -39,23 +56,29 @@ object EpisodeProgressHelper {
             return if (isMovie) 1 else null
         }
 
-        pairRegex.find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
-            return it.takeIf { n -> n > 0 }
-        }
-        rangeRegex.find(clean)?.let { m ->
-            val tail = clean.substring(m.range.last + 1)
-            if (!nonEpUnitRegex.containsMatchIn(tail)) {
-                m.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let { return it }
+        val rejectedSpans = ArrayList<IntRange>()
+        for (m in pairRegex.findAll(clean)) {
+            if (isNonEpMatch(clean, m, checkPrefix = true)) {
+                rejectedSpans.add(m.range)
+                continue
             }
+            m.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let { return it }
+        }
+        for (m in rangeRegex.findAll(clean)) {
+            if (isNonEpMatch(clean, m, checkPrefix = true)) {
+                rejectedSpans.add(m.range)
+                continue
+            }
+            m.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let { return it }
         }
         for (m in labeledEpRegex.findAll(clean)) {
-            val tail = clean.substring(m.range.last + 1)
-            if (nonEpUnitRegex.containsMatchIn(tail)) continue
+            if (overlapsAny(m.range, rejectedSpans)) continue
+            if (isNonEpMatch(clean, m, checkPrefix = false)) continue
             m.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let { return it }
         }
         for (m in firstNumRegex.findAll(clean)) {
-            val tail = clean.substring(m.range.last + 1)
-            if (nonEpUnitRegex.containsMatchIn(tail)) continue
+            if (overlapsAny(m.range, rejectedSpans)) continue
+            if (isNonEpMatch(clean, m, checkPrefix = true)) continue
             val n = m.groupValues[1].toIntOrNull()
             if (n != null && n > 0) return n
         }
@@ -69,9 +92,16 @@ object EpisodeProgressHelper {
                 val clean = raw.trim()
                 clean.toIntOrNull()?.takeIf { it > 0 }
                     ?: run {
+                        val rejectedSpans = ArrayList<IntRange>()
+                        for (m in pairRegex.findAll(clean)) {
+                            if (isNonEpMatch(clean, m, checkPrefix = true)) rejectedSpans.add(m.range)
+                        }
+                        for (m in rangeRegex.findAll(clean)) {
+                            if (isNonEpMatch(clean, m, checkPrefix = true)) rejectedSpans.add(m.range)
+                        }
                         for (m in firstNumRegex.findAll(clean)) {
-                            val tail = clean.substring(m.range.last + 1)
-                            if (nonEpUnitRegex.containsMatchIn(tail)) continue
+                            if (overlapsAny(m.range, rejectedSpans)) continue
+                            if (isNonEpMatch(clean, m, checkPrefix = true)) continue
                             val n = m.groupValues[1].toIntOrNull()
                             if (n != null && n > 0) return n
                         }
@@ -98,7 +128,11 @@ object EpisodeProgressHelper {
         val statusLower = rawStatus?.trim()?.lowercase(Locale.ROOT).orEmpty()
         val isTrailer = trailerKeywords.any { currLower.contains(it) || statusLower.contains(it) }
 
-        val pair = if (!isTrailer) pairRegex.find(currClean) else null
+        val pair = if (!isTrailer) {
+            pairRegex.findAll(currClean).firstOrNull { !isNonEpMatch(currClean, it, checkPrefix = true) }
+        } else {
+            null
+        }
         val currFromText = pair?.groupValues?.getOrNull(1)?.toIntOrNull()
             ?: parseEpCountFromBadge(currClean, isMovie = false)
         val totalFromText = pair?.groupValues?.getOrNull(2)?.toIntOrNull()
