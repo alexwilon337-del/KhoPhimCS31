@@ -10,6 +10,7 @@ import com.khophim.common.PageDeduplicator
 import com.khophim.common.StreamcDecryptor
 import com.khophim.common.TmdbCreditsHelper
 import com.khophim.common.applySkipSyncIds
+import com.khophim.common.evictCacheEntries
 import com.khophim.common.resolutionFromHint
 import com.khophim.common.str
 import com.lagradost.cloudstream3.*
@@ -34,9 +35,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.URLEncoder
+import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -94,6 +97,12 @@ class NguonCProvider : MainAPI() {
         private const val FALLBACK_API_BASE = "https://phim.nguonc.com/api"
         private val API_DATA_KEYS = listOf("items", "movie", "data", "episodes", "paginate")
         private val PHIM_SLUG_REGEX = Regex("""/(?:phim|api/film)/([^/]+)""", RegexOption.IGNORE_CASE)
+        private const val PHIMAPI_DEFAULT_ORIGIN = "https://phimapi.com"
+        private const val PHIMAPI_CACHE_TTL_MS = 10 * 60 * 1000L
+        private const val PHIMAPI_MISS_TTL_MS = 5 * 60 * 1000L
+        private const val MAX_PHIMAPI_CACHE = 64
+        private val DIACRITICS_REGEX = Regex("""\p{InCombiningDiacriticalMarks}+""")
+        private val NON_ALNUM_SPACE_REGEX = Regex("""[^a-z0-9\s]+""")
 
         private fun strictOriginOf(url: String): String? {
             val httpUrl = url.toHttpUrlOrNull() ?: return null
@@ -138,6 +147,10 @@ class NguonCProvider : MainAPI() {
     @Volatile
     override var mainUrl = FALLBACK_ORIGIN
     private val domainUpdater = DomainUpdater("nguonc")
+    @Volatile
+    private var phimApiOrigin = PHIMAPI_DEFAULT_ORIGIN
+    private val phimApiDomainUpdater = DomainUpdater("kkanime")
+    private val phimApiCache = ConcurrentHashMap<String, PhimApiCacheEntry>()
     override var name = "NguonC"
     override var lang = "vi"
     override val hasMainPage = true
@@ -961,6 +974,12 @@ class NguonCProvider : MainAPI() {
         val langHasSub = subWords.any { langText.contains(it) }
         val defaultKind = if (langHasDub && !langHasSub) "dub" else "sub"
 
+        val tmdbObj = movie.optJSONObject("tmdb")
+        val tmdbRawType = tmdbObj?.str("type")?.lowercase(Locale.ROOT)?.trim()
+        val tmdbSeason = EpisodeProgressHelper.parsePositiveInt(tmdbObj?.opt("season")) ?: 0
+        val metaTmdbId = EpisodeProgressHelper.parsePositiveInt(tmdbObj?.opt("id")) ?: 0
+        val origName = movie.str("original_name") ?: movie.str("origin_name") ?: ""
+
         // Gom các tập: mỗi tập có thể có nhiều server, tách riêng Thuyết minh và Vietsub
         val dubMap = LinkedHashMap<String, Pair<String, JSONArray>>()
         val subMap = LinkedHashMap<String, Pair<String, JSONArray>>()
@@ -982,20 +1001,26 @@ class NguonCProvider : MainAPI() {
                     val epM3u8 = normalizeStreamUrl(ep.str("m3u8") ?: ep.str("link_m3u8"), mainOrigin) ?: ""
                     val epEmbed = normalizeStreamUrl(ep.str("embed") ?: ep.str("link_embed"), mainOrigin) ?: ""
                     if (epM3u8.isEmpty() && epEmbed.isEmpty()) continue
+                    val epKey = normalizeEpKey(epName)
                     val link = JSONObject()
                     link.put("server", serverName)
                     link.put("m3u8", epM3u8)
                     link.put("embed", epEmbed)
-                    val epKey = normalizeEpKey(epName)
+                    link.put("slug", slug)
+                    link.put("epKey", epKey)
+                    link.put("kind", kind)
+                    link.put("tmdbId", metaTmdbId)
+                    link.put("tmdbType", tmdbRawType.orEmpty())
+                    link.put("tmdbSeason", tmdbSeason)
+                    link.put("title", title)
+                    link.put("origName", origName)
+                    link.put("year", year ?: 0)
                     target.getOrPut(epKey) { epName to JSONArray() }.second.put(link)
                     allLinks.put(link)
                 }
             }
         }
 
-        val tmdbObj = movie.optJSONObject("tmdb")
-        val tmdbRawType = tmdbObj?.str("type")?.lowercase()
-        val tmdbSeason = tmdbObj?.optInt("season", 0) ?: 0
         val isMovieFormat = formats.any { it.contains("Phim lẻ", ignoreCase = true) } ||
             (tmdbRawType == "movie" && formats.none { it.contains("Phim bộ", ignoreCase = true) })
         val isSingleMovie = isMovieFormat && totalEpisodes <= 1 && dubMap.size <= 1 && subMap.size <= 1
@@ -1641,6 +1666,371 @@ class NguonCProvider : MainAPI() {
         return result
     }
 
+    private data class PhimApiCacheEntry(
+        val timestamp: Long,
+        val json: JSONObject?,
+        val isMiss: Boolean
+    )
+
+    private data class PhimApiLookupMeta(
+        val slug: String,
+        val epKey: String,
+        val kind: String,
+        val tmdbId: Int,
+        val tmdbType: String,
+        val tmdbSeason: Int,
+        val title: String,
+        val origName: String,
+        val year: Int
+    )
+
+    private sealed class ExternalJsonResult {
+        data class Ok(val json: JSONObject) : ExternalJsonResult()
+        object NotFound : ExternalJsonResult()
+        object TransientError : ExternalJsonResult()
+    }
+
+    private fun normalizeCompareTitle(raw: String?): String {
+        val cleaned = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return ""
+        val decomposed = Normalizer.normalize(cleaned, Normalizer.Form.NFD)
+        return DIACRITICS_REGEX.replace(decomposed, "")
+            .replace('đ', 'd')
+            .replace('Đ', 'd')
+            .lowercase(Locale.ROOT)
+            .let { NON_ALNUM_SPACE_REGEX.replace(it, " ") }
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim()
+    }
+
+    private fun phimApiStatusIsOk(json: JSONObject): Boolean {
+        val statusRaw = json.opt("status") ?: return false
+        return (statusRaw is Boolean && statusRaw) ||
+            statusRaw.toString().equals("true", ignoreCase = true) ||
+            statusRaw.toString().equals("success", ignoreCase = true)
+    }
+
+    private fun phimApiStatusIsFalse(json: JSONObject): Boolean {
+        val statusRaw = json.opt("status") ?: return false
+        return (statusRaw is Boolean && !statusRaw) ||
+            statusRaw.toString().equals("false", ignoreCase = true) ||
+            statusRaw.toString().equals("error", ignoreCase = true)
+    }
+
+    private fun phimApiMatchScore(movieObj: JSONObject, meta: PhimApiLookupMeta): Int {
+        val tmdbObj = movieObj.optJSONObject("tmdb")
+        val returnedTmdbId = EpisodeProgressHelper.parsePositiveInt(tmdbObj?.opt("id")) ?: 0
+        val returnedTmdbType = tmdbObj?.str("type")?.lowercase(Locale.ROOT)?.trim().orEmpty()
+        val returnedSeason = EpisodeProgressHelper.parsePositiveInt(tmdbObj?.opt("season")) ?: 0
+        val returnedYear = EpisodeProgressHelper.parsePositiveInt(movieObj.opt("year")) ?: 0
+
+        if (meta.tmdbSeason > 0 && returnedSeason > 0 && returnedSeason != meta.tmdbSeason) {
+            return 0
+        }
+        if (meta.tmdbType.isNotEmpty() && returnedTmdbType.isNotEmpty() && returnedTmdbType != meta.tmdbType) {
+            return 0
+        }
+        if (meta.tmdbId > 0 && returnedTmdbId > 0) {
+            return if (returnedTmdbId == meta.tmdbId) 2 else 0
+        }
+
+        val targetTitles = HashSet<String>(2)
+        normalizeCompareTitle(meta.title).takeIf { it.isNotEmpty() }?.let { targetTitles.add(it) }
+        normalizeCompareTitle(meta.origName).takeIf { it.isNotEmpty() }?.let { targetTitles.add(it) }
+        if (targetTitles.isEmpty()) return 0
+
+        val candidateTitles = HashSet<String>(3)
+        normalizeCompareTitle(movieObj.str("name")).takeIf { it.isNotEmpty() }?.let { candidateTitles.add(it) }
+        normalizeCompareTitle(movieObj.str("origin_name")).takeIf { it.isNotEmpty() }?.let { candidateTitles.add(it) }
+        normalizeCompareTitle(movieObj.str("original_name")).takeIf { it.isNotEmpty() }?.let { candidateTitles.add(it) }
+        if (targetTitles.none { it in candidateTitles }) return 0
+
+        if (meta.year > 0 && returnedYear > 0 && kotlin.math.abs(returnedYear - meta.year) > 1) {
+            return 0
+        }
+        return 1
+    }
+
+    private suspend fun fetchExternalJson(url: String): ExternalJsonResult = withContext(Dispatchers.IO) {
+        val reqHttpUrl = url.toHttpUrlOrNull() ?: return@withContext ExternalJsonResult.NotFound
+        val reqBuilder = Request.Builder().url(reqHttpUrl)
+        for ((k, v) in apiHeaders) {
+            if (v.isNotEmpty()) reqBuilder.header(k, v)
+        }
+        val call = apiClient.newCall(reqBuilder.build())
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        try {
+            call.execute().use { resp ->
+                val code = resp.code
+                if (code == 404 || code == 410 || code == 422) {
+                    return@use ExternalJsonResult.NotFound
+                }
+                if (code == 429 || code in 500..599 || code !in 200..299) {
+                    return@use ExternalJsonResult.TransientError
+                }
+                val body = resp.body ?: return@use ExternalJsonResult.TransientError
+                val text = readUtf8Bounded(body, MAX_API_BYTES)?.trim()
+                    ?: return@use ExternalJsonResult.TransientError
+                if (!text.startsWith("{")) return@use ExternalJsonResult.TransientError
+                val json = try {
+                    JSONObject(text)
+                } catch (_: Exception) {
+                    return@use ExternalJsonResult.TransientError
+                }
+                if (phimApiStatusIsFalse(json)) {
+                    return@use ExternalJsonResult.NotFound
+                }
+                ExternalJsonResult.Ok(json)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            coroutineContext.ensureActive()
+            ExternalJsonResult.TransientError
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private fun extractPhimApiLookupMeta(items: List<JSONObject>): PhimApiLookupMeta? {
+        val source = items.firstOrNull {
+            !it.str("slug").isNullOrBlank() ||
+                (EpisodeProgressHelper.parsePositiveInt(it.opt("tmdbId")) ?: 0) > 0 ||
+                !it.str("title").isNullOrBlank() ||
+                !it.str("origName").isNullOrBlank()
+        } ?: return null
+        val slug = source.str("slug").orEmpty().trim()
+        val epKey = source.str("epKey").orEmpty().trim().lowercase(Locale.ROOT)
+        val kind = source.str("kind").orEmpty().trim().lowercase(Locale.ROOT)
+        val tmdbId = EpisodeProgressHelper.parsePositiveInt(source.opt("tmdbId")) ?: 0
+        val rawTmdbType = source.str("tmdbType").orEmpty().trim().lowercase(Locale.ROOT)
+        val tmdbType = when (rawTmdbType) {
+            "movie", "tv" -> rawTmdbType
+            else -> if (epKey == "full") "movie" else "tv"
+        }
+        val tmdbSeason = EpisodeProgressHelper.parsePositiveInt(source.opt("tmdbSeason")) ?: 0
+        val title = source.str("title").orEmpty().trim()
+        val origName = source.str("origName").orEmpty().trim()
+        val year = EpisodeProgressHelper.parsePositiveInt(source.opt("year")) ?: 0
+        if (epKey.isEmpty()) return null
+        if (tmdbId <= 0 && slug.isEmpty() && title.isEmpty() && origName.isEmpty()) return null
+        return PhimApiLookupMeta(
+            slug = slug,
+            epKey = epKey,
+            kind = kind,
+            tmdbId = tmdbId,
+            tmdbType = tmdbType,
+            tmdbSeason = tmdbSeason,
+            title = title,
+            origName = origName,
+            year = year
+        )
+    }
+
+    private fun cachePhimApiEntry(key: String, json: JSONObject?, isMiss: Boolean) {
+        val now = System.currentTimeMillis()
+        evictCacheEntries(
+            cache = phimApiCache,
+            maxSize = MAX_PHIMAPI_CACHE,
+            dropCount = MAX_PHIMAPI_CACHE / 4,
+            timestampOf = { it.timestamp },
+            isExpired = { curNow, entry ->
+                val ttl = if (entry.isMiss) PHIMAPI_MISS_TTL_MS else PHIMAPI_CACHE_TTL_MS
+                curNow >= entry.timestamp && curNow - entry.timestamp >= ttl
+            }
+        )
+        phimApiCache[key] = PhimApiCacheEntry(timestamp = now, json = json, isMiss = isMiss)
+    }
+
+    private suspend fun fetchPhimApiWithDomainRetry(path: String): ExternalJsonResult {
+        val beforeOrigin = phimApiOrigin
+        val first = fetchExternalJson("$beforeOrigin$path")
+        if (first !is ExternalJsonResult.TransientError) return first
+        phimApiDomainUpdater.ensure(http, force = true) { resolved ->
+            strictOriginOf(resolved)?.let { phimApiOrigin = it }
+        }
+        val afterOrigin = phimApiOrigin
+        if (afterOrigin != beforeOrigin) {
+            return fetchExternalJson("$afterOrigin$path")
+        }
+        return first
+    }
+
+    private suspend fun fetchPhimApiStep(path: String, allowDomainRetry: Boolean): ExternalJsonResult {
+        return if (allowDomainRetry) {
+            fetchPhimApiWithDomainRetry(path)
+        } else {
+            fetchExternalJson("$phimApiOrigin$path")
+        }
+    }
+
+    private suspend fun fetchPhimApiMovie(meta: PhimApiLookupMeta): JSONObject? {
+        val normTitle = normalizeCompareTitle(meta.title)
+        val normOrig = normalizeCompareTitle(meta.origName)
+        val cacheKey = "${meta.tmdbType}:${meta.tmdbId}:s${meta.tmdbSeason}|${meta.slug}|$normTitle|$normOrig|${meta.year}"
+        val now = System.currentTimeMillis()
+        phimApiCache[cacheKey]?.let { cached ->
+            val ttl = if (cached.isMiss) PHIMAPI_MISS_TTL_MS else PHIMAPI_CACHE_TTL_MS
+            if (now >= cached.timestamp && now - cached.timestamp < ttl) {
+                return if (cached.isMiss) null else cached.json
+            }
+            phimApiCache.remove(cacheKey, cached)
+        }
+
+        var sawTransient = false
+        var attemptedDomainRetry = false
+
+        // 1) TMDB exact lookup (nhanh nhất và chính xác nhất)
+        if (meta.tmdbId > 0) {
+            val tmdbPath = "/tmdb/${meta.tmdbType}/${meta.tmdbId}"
+            val allowRetry = !attemptedDomainRetry
+            attemptedDomainRetry = true
+            when (val res = fetchPhimApiStep(tmdbPath, allowRetry)) {
+                is ExternalJsonResult.Ok -> {
+                    val movieObj = res.json.optJSONObject("movie")
+                    if (phimApiStatusIsOk(res.json) && movieObj != null &&
+                        phimApiMatchScore(movieObj, meta) > 0 &&
+                        (res.json.optJSONArray("episodes")?.length() ?: 0) > 0
+                    ) {
+                        cachePhimApiEntry(cacheKey, res.json, isMiss = false)
+                        return res.json
+                    }
+                }
+                is ExternalJsonResult.TransientError -> return null
+                is ExternalJsonResult.NotFound -> {}
+            }
+        }
+
+        // 2) Slug lookup trực tiếp
+        if (meta.slug.isNotEmpty()) {
+            val encodedSlug = URLEncoder.encode(meta.slug, "UTF-8").replace("+", "%20")
+            val slugPath = "/phim/$encodedSlug"
+            val allowRetry = !attemptedDomainRetry
+            attemptedDomainRetry = true
+            when (val res = fetchPhimApiStep(slugPath, allowRetry)) {
+                is ExternalJsonResult.Ok -> {
+                    val movieObj = res.json.optJSONObject("movie")
+                    if (phimApiStatusIsOk(res.json) && movieObj != null &&
+                        phimApiMatchScore(movieObj, meta) > 0 &&
+                        (res.json.optJSONArray("episodes")?.length() ?: 0) > 0
+                    ) {
+                        cachePhimApiEntry(cacheKey, res.json, isMiss = false)
+                        return res.json
+                    }
+                }
+                is ExternalJsonResult.TransientError -> return null
+                is ExternalJsonResult.NotFound -> {}
+            }
+        }
+
+        // 3) Tìm kiếm theo tên gốc trước, sau đó tên tiếng Việt nếu khác nhau
+        val queries = ArrayList<String>(2)
+        if (meta.origName.isNotEmpty()) queries.add(meta.origName)
+        if (meta.title.isNotEmpty() && normTitle != normOrig) queries.add(meta.title)
+        val triedSlugs = HashSet<String>(2)
+        if (meta.slug.isNotEmpty()) triedSlugs.add(meta.slug.lowercase(Locale.ROOT))
+
+        for (query in queries) {
+            val encodedQuery = URLEncoder.encode(query, "UTF-8")
+            val allowRetry = !attemptedDomainRetry
+            attemptedDomainRetry = true
+            when (val res = fetchPhimApiStep("/v1/api/tim-kiem?keyword=$encodedQuery&limit=5", allowRetry)) {
+                is ExternalJsonResult.Ok -> {
+                    val itemsArr = res.json.optJSONObject("data")?.optJSONArray("items") ?: continue
+                    var bestSlug: String? = null
+                    var bestScore = 0
+                    for (i in 0 until itemsArr.length()) {
+                        val item = itemsArr.optJSONObject(i) ?: continue
+                        val candSlug = item.str("slug")?.trim().takeIf { !it.isNullOrEmpty() } ?: continue
+                        if (candSlug.lowercase(Locale.ROOT) in triedSlugs) continue
+                        val score = phimApiMatchScore(item, meta)
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestSlug = candSlug
+                        }
+                    }
+                    if (bestSlug != null) {
+                        triedSlugs.add(bestSlug.lowercase(Locale.ROOT))
+                        val encBestSlug = URLEncoder.encode(bestSlug, "UTF-8").replace("+", "%20")
+                        when (val detailRes = fetchExternalJson("$phimApiOrigin/phim/$encBestSlug")) {
+                            is ExternalJsonResult.Ok -> {
+                                val movieObj = detailRes.json.optJSONObject("movie")
+                                if (phimApiStatusIsOk(detailRes.json) && movieObj != null &&
+                                    phimApiMatchScore(movieObj, meta) > 0 &&
+                                    (detailRes.json.optJSONArray("episodes")?.length() ?: 0) > 0
+                                ) {
+                                    cachePhimApiEntry(cacheKey, detailRes.json, isMiss = false)
+                                    return detailRes.json
+                                }
+                            }
+                            is ExternalJsonResult.TransientError -> sawTransient = true
+                            is ExternalJsonResult.NotFound -> {}
+                        }
+                    }
+                }
+                is ExternalJsonResult.TransientError -> sawTransient = true
+                is ExternalJsonResult.NotFound -> {}
+            }
+        }
+
+        if (!sawTransient) {
+            cachePhimApiEntry(cacheKey, null, isMiss = true)
+        }
+        return null
+    }
+
+    private suspend fun collectPhimApiCandidates(
+        meta: PhimApiLookupMeta
+    ): Pair<List<ResolvedServerLink>, List<ResolvedServerLink>> {
+        val json = fetchPhimApiMovie(meta) ?: return emptyList<ResolvedServerLink>() to emptyList()
+        val episodes = json.optJSONArray("episodes") ?: return emptyList<ResolvedServerLink>() to emptyList()
+        val origin = phimApiOrigin
+        val headers = mapOf(
+            "User-Agent" to CHROME_UA,
+            "Referer" to "$origin/",
+            "Origin" to origin
+        )
+        val preferred = ArrayList<ResolvedServerLink>()
+        val fallback = ArrayList<ResolvedServerLink>()
+        val seenUrls = HashSet<String>()
+
+        for (s in 0 until episodes.length()) {
+            val server = episodes.optJSONObject(s) ?: continue
+            val serverName = server.str("server_name") ?: "KKPhim ${s + 1}"
+            val srvKind = kindOf(serverName)
+            val isPreferred = meta.kind.isEmpty() || srvKind.isEmpty() || srvKind == meta.kind
+            val serverData = server.optJSONArray("server_data")
+                ?: server.optJSONArray("items") ?: continue
+            val singleMovieFallback = meta.tmdbType == "movie" && meta.epKey == "full" && serverData.length() == 1
+            for (i in 0 until serverData.length()) {
+                val ep = serverData.optJSONObject(i) ?: continue
+                val epName = ep.str("name").orEmpty()
+                val epSlug = ep.str("slug").orEmpty()
+                val keyMatches = (epName.isNotEmpty() && normalizeEpKey(epName) == meta.epKey) ||
+                    (epSlug.isNotEmpty() && normalizeEpKey(epSlug.replace('-', ' ')) == meta.epKey) ||
+                    singleMovieFallback
+                if (!keyMatches) continue
+                val directM3u8 = normalizeStreamUrl(ep.str("link_m3u8") ?: ep.str("m3u8"), origin)
+                    ?.takeIf { !isLikelyStreamcEmbed(it) }
+                    ?: normalizeStreamUrl(ep.str("link_embed") ?: ep.str("embed"), origin)
+                        ?.let { extractDirectUrlFromEmbed(it) }
+                    ?: continue
+                if (!seenUrls.add(directM3u8)) continue
+                val link = ResolvedServerLink(
+                    label = "$name (KKPhim) • $serverName",
+                    streamUrl = directM3u8,
+                    referer = "$origin/",
+                    headers = headers,
+                    type = detectLinkType(directM3u8),
+                    qHint = safeResolutionHint(serverName, directM3u8)
+                )
+                if (isPreferred) preferred.add(link) else fallback.add(link)
+            }
+        }
+        return preferred to fallback
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -1816,11 +2206,71 @@ class NguonCProvider : MainAPI() {
         }
         verifiedLinks.addAll(unprobedTail)
 
+        var hasVerifiedPhimApi = false
+        val phimApiTransient = ArrayList<ResolvedServerLink>()
+        val phimApiMeta = if (verifiedLinks.none { it.verifiedAlive } && pendingStreamc.isNotEmpty()) {
+            extractPhimApiLookupMeta(items)
+        } else {
+            null
+        }
+        if (phimApiMeta != null) {
+            val (preferredPhimApi, fallbackPhimApi) = collectPhimApiCandidates(phimApiMeta)
+            for (group in listOf(preferredPhimApi, fallbackPhimApi)) {
+                if (group.isEmpty()) continue
+                val batch = group
+                    .sortedByDescending { resolutionSortRank(it.qHint) }
+                    .take(MAX_DIRECT_PROBES)
+                val probeSem = Semaphore(MAX_DIRECT_PROBE_CONCURRENCY)
+                val batchResults = batch.amap { candidate ->
+                    probeSem.withPermit {
+                        candidate to probeMediaCandidate(
+                            candidateUrl = candidate.streamUrl,
+                            primaryReferer = candidate.referer,
+                            primaryHeaders = candidate.headers,
+                            fallbackOrigin = originOf(candidate.streamUrl),
+                            tryOwnOriginOnAuthFail = true
+                        )
+                    }
+                }
+                for ((candidate, outcome) in batchResults) {
+                    when (outcome) {
+                        is MediaProbeOutcome.Valid -> {
+                            val res = outcome.resolution
+                            val effQ = maxOf(candidate.qHint, parsePlaylistMaxQuality(res.prefetchedPlaylist))
+                            verifiedLinks.add(
+                                candidate.copy(
+                                    streamUrl = res.url,
+                                    referer = res.referer,
+                                    headers = res.headers,
+                                    type = res.type,
+                                    qHint = effQ,
+                                    prefetchedPlaylist = res.prefetchedPlaylist,
+                                    verifiedAlive = true
+                                )
+                            )
+                            hasVerifiedPhimApi = true
+                        }
+                        is MediaProbeOutcome.Transient -> {
+                            phimApiTransient.add(candidate.copy(verifiedAlive = false))
+                        }
+                        is MediaProbeOutcome.AuthDenied -> {
+                            authDeniedDirect.add(candidate)
+                        }
+                        is MediaProbeOutcome.Dead -> {
+                            deadLastResort.add(candidate.copy(verifiedAlive = false))
+                        }
+                    }
+                }
+                if (hasVerifiedPhimApi) break
+            }
+        }
+
         // Only let verified-alive direct links suppress StreamC decryption
         val bestVerifiedDirectQHint = verifiedLinks
             .filter { it.verifiedAlive }
             .maxOfOrNull { it.qHint } ?: 0
         val streamcToResolve = (when {
+            hasVerifiedPhimApi -> emptyList()
             bestVerifiedDirectQHint >= 2160 -> emptyList()
             bestVerifiedDirectQHint >= 1080 -> pendingStreamc.entries.filter { (url, srv) ->
                 safeResolutionHint(srv, url) > bestVerifiedDirectQHint
@@ -1856,6 +2306,9 @@ class NguonCProvider : MainAPI() {
                     else -> verifiedLinks.add(link)
                 }
             }
+        }
+        if (phimApiTransient.isNotEmpty()) {
+            verifiedLinks.addAll(phimApiTransient)
         }
 
         val sortedLinks = verifiedLinks.sortedWith(
