@@ -1594,14 +1594,18 @@ class NguonCProvider : MainAPI() {
         )
         val mainOrigin = currentMainOrigin()
         val wasCached = StreamcDecryptor.isCached(embed)
-        val rawFirst = try {
-            StreamcDecryptor.resolve(http, embed, mainOrigin)
+        val firstResolved = try {
+            StreamcDecryptor.resolvePlaylist(http, embed, mainOrigin)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             null
         }
-        val first = normalizeStreamUrl(rawFirst, embedOrigin) ?: return null
+        val first = normalizeStreamUrl(firstResolved?.url, embedOrigin) ?: return null
+        if (!firstResolved?.playlistText.isNullOrBlank()) {
+            val hdrs = firstResolved!!.headers.ifEmpty { embedHeaders }
+            return StreamcResolution(first, firstResolved.playlistText, hdrs, embed, type = detectLinkType(first), verifiedAlive = true, probeState = 0)
+        }
         when (val firstProbe = probeMediaCandidate(first, embed, embedHeaders, embedOrigin, tryOwnOriginOnAuthFail = true)) {
             is MediaProbeOutcome.Valid -> return firstProbe.resolution
             is MediaProbeOutcome.Transient -> return firstProbe.resolution
@@ -1612,16 +1616,20 @@ class NguonCProvider : MainAPI() {
                     return StreamcResolution(first, null, embedHeaders, embed, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
                 }
                 StreamcDecryptor.invalidate(embed)
-                val rawRefreshed = try {
-                    StreamcDecryptor.resolve(http, embed, mainOrigin)
+                val refreshedResolved = try {
+                    StreamcDecryptor.resolvePlaylist(http, embed, mainOrigin)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
                     null
                 }
-                val refreshed = normalizeStreamUrl(rawRefreshed, embedOrigin)
+                val refreshed = normalizeStreamUrl(refreshedResolved?.url, embedOrigin)
                 if (refreshed == null || refreshed == first) {
                     return StreamcResolution(first, null, embedHeaders, embed, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
+                }
+                if (!refreshedResolved?.playlistText.isNullOrBlank()) {
+                    val hdrs = refreshedResolved!!.headers.ifEmpty { embedHeaders }
+                    return StreamcResolution(refreshed, refreshedResolved.playlistText, hdrs, embed, type = detectLinkType(refreshed), verifiedAlive = true, probeState = 0)
                 }
                 return when (val secondProbe = probeMediaCandidate(refreshed, embed, embedHeaders, embedOrigin, tryOwnOriginOnAuthFail = true)) {
                     is MediaProbeOutcome.Valid -> secondProbe.resolution
