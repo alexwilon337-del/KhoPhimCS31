@@ -1226,7 +1226,8 @@ class NguonCProvider : MainAPI() {
         val headers: Map<String, String>,
         val referer: String,
         val type: ExtractorLinkType = ExtractorLinkType.M3U8,
-        val verifiedAlive: Boolean = false
+        val verifiedAlive: Boolean = false,
+        val probeState: Int = 0
     )
 
     private data class MediaProbeResponse(
@@ -1480,6 +1481,7 @@ class NguonCProvider : MainAPI() {
             is MediaProbeOutcome.Valid -> return firstProbe.resolution
             is MediaProbeOutcome.Transient -> return firstProbe.resolution
             is MediaProbeOutcome.AuthDenied, is MediaProbeOutcome.Dead -> {
+                val firstState = if (firstProbe is MediaProbeOutcome.AuthDenied) 1 else 2
                 StreamcDecryptor.invalidate(embed)
                 val rawRefreshed = try {
                     StreamcDecryptor.resolve(http, embed, mainUrl)
@@ -1488,12 +1490,15 @@ class NguonCProvider : MainAPI() {
                 } catch (_: Exception) {
                     null
                 }
-                val refreshed = normalizeStreamUrl(rawRefreshed, embedOrigin) ?: return null
-                if (refreshed == first) return null
+                val refreshed = normalizeStreamUrl(rawRefreshed, embedOrigin)
+                if (refreshed == null || refreshed == first) {
+                    return StreamcResolution(first, null, embedHeaders, embed, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
+                }
                 return when (val secondProbe = probeMediaCandidate(refreshed, embed, embedHeaders, embedOrigin, tryOwnOriginOnAuthFail = true)) {
                     is MediaProbeOutcome.Valid -> secondProbe.resolution
                     is MediaProbeOutcome.Transient -> secondProbe.resolution
-                    is MediaProbeOutcome.AuthDenied, is MediaProbeOutcome.Dead -> null
+                    is MediaProbeOutcome.AuthDenied -> StreamcResolution(refreshed, null, embedHeaders, embed, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 1)
+                    is MediaProbeOutcome.Dead -> StreamcResolution(refreshed, null, embedHeaders, embed, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 2)
                 }
             }
         }
@@ -1659,6 +1664,7 @@ class NguonCProvider : MainAPI() {
 
         val verifiedLinks = ArrayList<ResolvedServerLink>(uniqueDirect.size)
         val authDeniedDirect = ArrayList<ResolvedServerLink>()
+        val deadLastResort = ArrayList<ResolvedServerLink>()
         val toProbe = uniqueDirect.take(MAX_DIRECT_PROBES)
         val unprobedTail = if (uniqueDirect.size > MAX_DIRECT_PROBES) uniqueDirect.drop(MAX_DIRECT_PROBES) else emptyList()
 
@@ -1698,7 +1704,9 @@ class NguonCProvider : MainAPI() {
                     is MediaProbeOutcome.AuthDenied -> {
                         authDeniedDirect.add(candidate)
                     }
-                    is MediaProbeOutcome.Dead -> Unit
+                    is MediaProbeOutcome.Dead -> {
+                        deadLastResort.add(candidate.copy(verifiedAlive = false))
+                    }
                 }
             }
         }
@@ -1725,7 +1733,7 @@ class NguonCProvider : MainAPI() {
                         safeResolutionHint(srvName, streamcRes.url),
                         parsePlaylistMaxQuality(streamcRes.prefetchedPlaylist)
                     )
-                    ResolvedServerLink(
+                    streamcRes.probeState to ResolvedServerLink(
                         label = "$name • $srvName",
                         streamUrl = streamcRes.url,
                         referer = streamcRes.referer,
@@ -1737,7 +1745,13 @@ class NguonCProvider : MainAPI() {
                     )
                 }
             }.filterNotNull()
-            verifiedLinks.addAll(streamcEntries)
+            for ((state, link) in streamcEntries) {
+                when (state) {
+                    1 -> authDeniedDirect.add(link)
+                    2 -> deadLastResort.add(link)
+                    else -> verifiedLinks.add(link)
+                }
+            }
         }
 
         val sortedLinks = verifiedLinks.sortedWith(
@@ -1841,9 +1855,60 @@ class NguonCProvider : MainAPI() {
             if (extResults.any { it }) found = true
         }
 
-        // Last resort: if zero working/transient/extractor links succeeded, emit 401/403 direct links
+        // Last resort 1: if zero working/transient/extractor links succeeded, emit 401/403 links
         if (!found && !emittedAny.get() && authDeniedDirect.isNotEmpty()) {
-            for (resolved in authDeniedDirect) {
+            for (resolved in authDeniedDirect.sortedByDescending { resolutionSortRank(it.qHint) }) {
+                val isM3u8 = resolved.type == ExtractorLinkType.M3U8
+                val playUrl = if (isCasting || !isM3u8) {
+                    resolved.streamUrl
+                } else {
+                    HlsStreamProxy.wrapM3u8(
+                        upstreamUrl = resolved.streamUrl,
+                        headers = resolved.headers,
+                        baseClient = optimizedClient,
+                        prewarm = false
+                    )
+                }
+                val isDirect = playUrl == resolved.streamUrl
+                safeCallback(
+                    newExtractorLink(
+                        source = name,
+                        name = resolved.label,
+                        url = playUrl,
+                        type = resolved.type
+                    ) {
+                        this.referer = if (isDirect) resolved.referer else ""
+                        this.quality = qualityFromHint(resolved.qHint)
+                        this.headers = if (isDirect) resolved.headers else emptyMap()
+                    }
+                )
+                found = true
+            }
+        }
+
+        // Last resort 2: if StreamC decrypt failed/blocked, let CloudStream built-in extractors try the embed URLs
+        if (!found && !emittedAny.get() && pendingStreamc.isNotEmpty()) {
+            val streamcFallbackEmbeds = selectEmbedsForExtractor(pendingStreamc, MAX_EXTRACTOR_CALLS)
+            val extSem = Semaphore(MAX_EXTRACTOR_CONCURRENCY)
+            val extResults = streamcFallbackEmbeds.amap { embedUrl ->
+                extSem.withPermit {
+                    try {
+                        withTimeoutOrNull(6_000L) {
+                            loadExtractor(embedUrl, "$mainOrigin/", safeSubtitleCallback, safeCallback)
+                        } ?: false
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            }
+            if (extResults.any { it }) found = true
+        }
+
+        // Last resort 3: emit probed-dead candidates if still empty (e.g. geo/TLS-blocked OkHttp probe while player may succeed)
+        if (!found && !emittedAny.get() && deadLastResort.isNotEmpty()) {
+            for (resolved in deadLastResort.sortedByDescending { resolutionSortRank(it.qHint) }.distinctBy { it.streamUrl }) {
                 val isM3u8 = resolved.type == ExtractorLinkType.M3U8
                 val playUrl = if (isCasting || !isM3u8) {
                     resolved.streamUrl

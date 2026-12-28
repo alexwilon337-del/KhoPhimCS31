@@ -1373,11 +1373,16 @@ class YanHH3DProvider : MainAPI() {
         val check = probeStreamcCandidate(resolved, srcUrl)
         if (!check.ok) {
             StreamcDecryptor.invalidate(srcUrl)
-            val refreshed = StreamcDecryptor.resolve(http, srcUrl, mainUrl) ?: return null
-            if (refreshed == resolved) return null
-            val recheck = probeStreamcCandidate(refreshed, srcUrl)
-            if (!recheck.ok) return null
-            return SingleResolveResult(recheck.finalUrl, recheck.referer, recheck.playlist, recheck.forceType)
+            val refreshed = StreamcDecryptor.resolve(http, srcUrl, mainUrl)
+            if (refreshed != null && refreshed != resolved) {
+                val recheck = probeStreamcCandidate(refreshed, srcUrl)
+                if (recheck.ok) {
+                    return SingleResolveResult(recheck.finalUrl, recheck.referer, recheck.playlist, recheck.forceType)
+                }
+                return SingleResolveResult(recheck.finalUrl, recheck.referer, null, recheck.forceType)
+            }
+            // Giữ lại link đã giải mã làm phương án cuối khi probe bị Cloudflare/403 chặn (tránh báo Không tìm thấy liên kết)
+            return SingleResolveResult(check.finalUrl, check.referer, null, check.forceType)
         }
         return SingleResolveResult(check.finalUrl, check.referer, check.playlist, check.forceType)
     }
@@ -1767,7 +1772,7 @@ class YanHH3DProvider : MainAPI() {
         for ((item, mirror, probe) in tikTokProbeMap) {
             val hasMirror = mirror != null
             val usableWithMirror = hasMirror && (probe.healthy || probe.timedOut || (probe.playlistText != null && probe.workingSegments > 0))
-            val usableStandalone = !hasMirror && (probe.healthy || probe.timedOut)
+            val usableStandalone = !hasMirror && (probe.healthy || probe.timedOut || (probe.playlistText != null && probe.workingSegments > 0))
             if (usableWithMirror || usableStandalone) {
                 if (mirror != null) usedDefifaSrcUrls.add(mirror.srcUrl)
                 // Chỉ đảo Defifa lên chính khi playlist hỏng hẳn hoặc seg[0] lỗi kèm đa số segment lỗi (tránh hạ oan do 1 segment timeout)
@@ -1887,6 +1892,30 @@ class YanHH3DProvider : MainAPI() {
                         )
                     )
                 }
+            }
+        }
+
+        if (finalLinks.isEmpty() && !anyExternal.get() && tikTokItems.isNotEmpty()) {
+            for ((item, mirror, probe) in tikTokProbeMap) {
+                val (label, quality) = classifyServer(item.rawLabel, item.srcUrl, item.streamUrl, hasHybridMirror = (mirror != null))
+                finalLinks.add(
+                    ResolvedLink(
+                        priority = item.prio,
+                        rawLabel = item.rawLabel,
+                        srcUrl = item.srcUrl,
+                        label = label,
+                        streamUrl = item.streamUrl,
+                        referer = probe.resolvedReferer,
+                        quality = quality,
+                        prefetchedPlaylist = probe.playlistText,
+                        fallbackUrl = mirror?.streamUrl,
+                        fallbackReferer = mirror?.referer.orEmpty(),
+                        prefetchedFallbackPlaylist = mirror?.prefetchedPlaylist,
+                        isDefifa = false,
+                        isDegraded = true,
+                        forceType = item.forceType
+                    )
+                )
             }
         }
 

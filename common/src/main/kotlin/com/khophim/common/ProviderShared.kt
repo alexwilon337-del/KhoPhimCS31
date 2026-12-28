@@ -287,7 +287,7 @@ object StreamcDecryptor {
     private const val NEGATIVE_CACHE_TTL_MS = 20 * 1000L
     private const val MAX_CACHE = 120
     private const val MAX_NEGATIVE_CACHE = 64
-    private const val WEBVIEW_HARD_TIMEOUT_MS = 6_500L
+    private const val WEBVIEW_HARD_TIMEOUT_MS = 12_000L
 
     private data class CacheEntry(
         val timestamp: Long,
@@ -578,7 +578,7 @@ object StreamcDecryptor {
                         val resolver = WebViewResolver(
                             interceptUrl = webViewInterceptRegex,
                             useOkhttp = false,
-                            timeout = 4_000L
+                            timeout = 9_500L
                         )
                         val intercepted = http.get(cleanEmbed, referer = safeReferer, interceptor = resolver).url
                         webViewCompletedCleanly = true

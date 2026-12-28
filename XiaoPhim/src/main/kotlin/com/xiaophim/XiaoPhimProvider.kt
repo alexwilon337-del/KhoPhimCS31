@@ -2040,7 +2040,7 @@ class XiaoPhimProvider : MainAPI() {
                     }
                     var activeHeaders = reqHeaders
                     var activeReferer = embedUrl
-                    var decUrl = withTimeoutOrNull(7_000L) {
+                    var decUrl = withTimeoutOrNull(13_000L) {
                         try {
                             StreamcDecryptor.resolve(http, embedUrl, cleanMainUrl)
                         } catch (e: CancellationException) {
@@ -2064,7 +2064,7 @@ class XiaoPhimProvider : MainAPI() {
                         // Chỉ invalidate cache & retry khi lỗi cứng (401/403/404/410/non-M3U8), không hạ oan khi timeout
                         if (!probeRes.alive && (!probeRes.timedOut || isAuthFail)) {
                             StreamcDecryptor.invalidate(embedUrl)
-                            val retried = withTimeoutOrNull(5_000L) {
+                            val retried = withTimeoutOrNull(12_500L) {
                                 try {
                                     StreamcDecryptor.resolve(http, embedUrl, cleanMainUrl)
                                 } catch (e: CancellationException) {
