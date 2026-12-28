@@ -61,7 +61,7 @@ object HlsStreamProxy {
     private const val MAX_IMAGE_PREFIX_SCAN_BYTES = 256 * 1024
     private const val PROBE_CACHE_TTL_MS = 10 * 60 * 1000L
     private const val PREFETCH_PARK_TIMEOUT_MS = 10_000L
-    private const val PREFETCH_ACQUIRE_TIMEOUT_MS = 15_000L
+    private const val PREFETCH_ACQUIRE_TIMEOUT_MS = 6_000L
     private const val FALLBACK_PLAYLIST_TTL_MS = 30_000L
     private const val PRIMARY_REPROBE_INTERVAL_MS = 90_000L
     private const val PLAYLIST_FALLBACK_BUDGET_MS = 20_000L
@@ -141,7 +141,7 @@ object HlsStreamProxy {
 
     private val playlistPool: ExecutorService by lazy {
         ThreadPoolExecutor(
-            2, 2, 30L, TimeUnit.SECONDS, LinkedBlockingQueue<Runnable>()
+            4, 4, 30L, TimeUnit.SECONDS, LinkedBlockingQueue<Runnable>()
         ) { r ->
             Thread(r, "hls-proxy-pl").apply { isDaemon = true }
         }.apply { allowCoreThreadTimeOut(true) }
@@ -397,7 +397,8 @@ object HlsStreamProxy {
                 while (cachingAborted && !cancelled.get()) {
                     val readers = activeReaders.get()
                     val shouldParkPrefetch = readers == 0 && allowParkWhenPrefetch && bufferedBytes >= PREFETCH_PARK_BYTES
-                    val shouldBackpressure = readers >= 1 && bufferedBytes >= ACTIVE_STREAM_BACKPRESSURE_BYTES
+                    // Chỉ áp backpressure khi đúng 1 reader để tránh deadlock/đơ luồng khi có 2 reader đồng thời
+                    val shouldBackpressure = readers == 1 && bufferedBytes >= ACTIVE_STREAM_BACKPRESSURE_BYTES
                     if (!shouldParkPrefetch && !shouldBackpressure) break
                     if (shouldParkPrefetch) {
                         if (parkDeadline == 0L) {
@@ -885,7 +886,8 @@ object HlsStreamProxy {
                 playlistPool.execute {
                     if (session.cleared) return@execute
                     if (session.rewrittenPlaylist == null) {
-                        loadAndRewritePlaylist(session, prefetchLimit = Int.MAX_VALUE)
+                        val initLimit = if (session.avgSegBytes.get() <= 0L) 1 else 2
+                        loadAndRewritePlaylist(session, prefetchLimit = initLimit)
                     } else if (session.media.segUrls.isNotEmpty()) {
                         val initLimit = if (session.avgSegBytes.get() <= 0L) 1 else 2
                         triggerPrefetch(session, -1, maxToSchedule = initLimit)
@@ -2335,8 +2337,8 @@ object HlsStreamProxy {
 
     private fun scheduleSegmentFetch(session: PlaylistSession, idx: Int): PendingSegment {
         session.inFlight[idx]?.let { return it }
-        val isImminent = idx == 0 || idx <= session.highestServedIdx + 1
-        val pending = PendingSegment(allowParkWhenPrefetch = isImminent).apply { isPrefetchOnly = true }
+        // Không park prefetch vượt trần cache để tránh giữ chết thread prefetchPool (4 luồng) và HTTP/2 stream tới 10s
+        val pending = PendingSegment(allowParkWhenPrefetch = false).apply { isPrefetchOnly = true }
         val prev = session.inFlight.putIfAbsent(idx, pending)
         if (prev != null) return prev
 

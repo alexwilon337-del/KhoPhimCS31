@@ -2214,6 +2214,48 @@ class NguonCProvider : MainAPI() {
         }
         verifiedLinks.addAll(unprobedTail)
 
+        // Ưu tiên giải mã StreamC (aesgcm-v2) trước khi phải tìm/probe dự phòng trên phimapi.com để giảm độ trễ mở phim
+        val bestVerifiedDirectQHint = verifiedLinks
+            .filter { it.verifiedAlive }
+            .maxOfOrNull { it.qHint } ?: 0
+        val streamcToResolve = (when {
+            bestVerifiedDirectQHint >= 2160 -> emptyList()
+            bestVerifiedDirectQHint >= 1080 -> pendingStreamc.entries.filter { (url, srv) ->
+                safeResolutionHint(srv, url) > bestVerifiedDirectQHint
+            }
+            else -> pendingStreamc.entries.toList()
+        }).sortedByDescending { (url, srv) -> resolutionSortRank(safeResolutionHint(srv, url)) }
+
+        if (streamcToResolve.isNotEmpty()) {
+            val streamcSem = Semaphore(MAX_STREAMC_CONCURRENCY)
+            val streamcEntries = streamcToResolve.amap { (streamcUrl, srvName) ->
+                streamcSem.withPermit {
+                    val streamcRes = resolveStreamcWithRetry(streamcUrl) ?: return@withPermit null
+                    val effQ = maxOf(
+                        safeResolutionHint(srvName, streamcRes.url),
+                        parsePlaylistMaxQuality(streamcRes.prefetchedPlaylist)
+                    )
+                    streamcRes.probeState to ResolvedServerLink(
+                        label = "$name • $srvName",
+                        streamUrl = streamcRes.url,
+                        referer = streamcRes.referer,
+                        headers = streamcRes.headers,
+                        type = streamcRes.type,
+                        qHint = effQ,
+                        prefetchedPlaylist = streamcRes.prefetchedPlaylist,
+                        verifiedAlive = streamcRes.verifiedAlive
+                    )
+                }
+            }.filterNotNull()
+            for ((state, link) in streamcEntries) {
+                when (state) {
+                    1 -> authDeniedDirect.add(link)
+                    2 -> deadLastResort.add(link)
+                    else -> verifiedLinks.add(link)
+                }
+            }
+        }
+
         var hasVerifiedPhimApi = false
         val phimApiTransient = ArrayList<ResolvedServerLink>()
         val phimApiMeta = if (verifiedLinks.none { it.verifiedAlive } && pendingStreamc.isNotEmpty()) {
@@ -2270,49 +2312,6 @@ class NguonCProvider : MainAPI() {
                     }
                 }
                 if (hasVerifiedPhimApi) break
-            }
-        }
-
-        // Only let verified-alive direct links suppress StreamC decryption
-        val bestVerifiedDirectQHint = verifiedLinks
-            .filter { it.verifiedAlive }
-            .maxOfOrNull { it.qHint } ?: 0
-        val streamcToResolve = (when {
-            hasVerifiedPhimApi -> emptyList()
-            bestVerifiedDirectQHint >= 2160 -> emptyList()
-            bestVerifiedDirectQHint >= 1080 -> pendingStreamc.entries.filter { (url, srv) ->
-                safeResolutionHint(srv, url) > bestVerifiedDirectQHint
-            }
-            else -> pendingStreamc.entries.toList()
-        }).sortedByDescending { (url, srv) -> resolutionSortRank(safeResolutionHint(srv, url)) }
-
-        if (streamcToResolve.isNotEmpty()) {
-            val streamcSem = Semaphore(MAX_STREAMC_CONCURRENCY)
-            val streamcEntries = streamcToResolve.amap { (streamcUrl, srvName) ->
-                streamcSem.withPermit {
-                    val streamcRes = resolveStreamcWithRetry(streamcUrl) ?: return@withPermit null
-                    val effQ = maxOf(
-                        safeResolutionHint(srvName, streamcRes.url),
-                        parsePlaylistMaxQuality(streamcRes.prefetchedPlaylist)
-                    )
-                    streamcRes.probeState to ResolvedServerLink(
-                        label = "$name • $srvName",
-                        streamUrl = streamcRes.url,
-                        referer = streamcRes.referer,
-                        headers = streamcRes.headers,
-                        type = streamcRes.type,
-                        qHint = effQ,
-                        prefetchedPlaylist = streamcRes.prefetchedPlaylist,
-                        verifiedAlive = streamcRes.verifiedAlive
-                    )
-                }
-            }.filterNotNull()
-            for ((state, link) in streamcEntries) {
-                when (state) {
-                    1 -> authDeniedDirect.add(link)
-                    2 -> deadLastResort.add(link)
-                    else -> verifiedLinks.add(link)
-                }
             }
         }
         if (phimApiTransient.isNotEmpty()) {

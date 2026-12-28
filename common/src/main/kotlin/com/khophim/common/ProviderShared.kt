@@ -305,8 +305,8 @@ object StreamcDecryptor {
     private const val MAX_CACHE = 120
     private const val MAX_NEGATIVE_CACHE = 64
     private const val MAX_HOST_CACHE = 64
-    private const val WEBVIEW_COLD_TIMEOUT_MS = 12_000L
-    private const val WEBVIEW_WARM_TIMEOUT_MS = 8_500L
+    private const val WEBVIEW_COLD_TIMEOUT_MS = 9_000L
+    private const val WEBVIEW_WARM_TIMEOUT_MS = 6_000L
     private const val WEBVIEW_CLEANUP_HEADROOM_MS = 2_000L
 
     data class ResolvedPlaylist(
