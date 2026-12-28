@@ -91,11 +91,52 @@ class NguonCProvider : MainAPI() {
         private val EMBED_DIRECT_PARAMS = listOf("url", "file", "src", "link", "m3u8")
         private val VIDEO_EXTENSIONS = listOf(".mp4", ".mkv", ".webm", ".m4v", ".mov", ".avi", ".flv")
         private val MEDIA_EXTENSIONS = listOf(".m3u8", ".mpd") + VIDEO_EXTENSIONS
-        private val VALID_API_KEYS = listOf("items", "movie", "data", "episodes", "paginate", "status")
+        private const val FALLBACK_API_BASE = "https://phim.nguonc.com/api"
+        private val API_DATA_KEYS = listOf("items", "movie", "data", "episodes", "paginate")
+        private val PHIM_SLUG_REGEX = Regex("""/(?:phim|api/film)/([^/]+)""", RegexOption.IGNORE_CASE)
+
+        private fun strictOriginOf(url: String): String? {
+            val httpUrl = url.toHttpUrlOrNull() ?: return null
+            val scheme = httpUrl.scheme.lowercase(Locale.ROOT)
+            if (scheme != "https" && scheme != "http") return null
+            val defaultPort = if (scheme == "https") 443 else 80
+            val portSuffix = if (httpUrl.port != defaultPort) ":${httpUrl.port}" else ""
+            return "$scheme://${httpUrl.host}$portSuffix"
+        }
+
+        private val FALLBACK_ORIGIN: String =
+            strictOriginOf(FALLBACK_API_BASE) ?: "https://phim.nguonc.com"
+
+        private fun buildApiUrl(base: String, path: String): String {
+            val trimmedBase = base.trim().trimEnd('/')
+            val httpBase = trimmedBase.toHttpUrlOrNull()
+            val apiBase = if (httpBase != null) {
+                val basePath = httpBase.encodedPath.trimEnd('/')
+                val baseOrigin = strictOriginOf(trimmedBase) ?: FALLBACK_ORIGIN
+                when {
+                    basePath.isEmpty() -> "$baseOrigin/api"
+                    basePath.endsWith("/api", ignoreCase = true) -> "$baseOrigin$basePath"
+                    else -> "$baseOrigin$basePath/api"
+                }
+            } else {
+                if (trimmedBase.endsWith("/api", ignoreCase = true)) trimmedBase else "$trimmedBase/api"
+            }
+            val cleanPath = path.trim()
+            var normalizedPath = if (cleanPath.startsWith("/")) cleanPath else "/$cleanPath"
+            while (true) {
+                normalizedPath = when {
+                    normalizedPath.equals("/api", ignoreCase = true) -> ""
+                    normalizedPath.startsWith("/api/", ignoreCase = true) -> normalizedPath.substring(4)
+                    normalizedPath.startsWith("/api?", ignoreCase = true) -> normalizedPath.substring(4)
+                    else -> break
+                }
+            }
+            return "$apiBase$normalizedPath"
+        }
     }
 
     @Volatile
-    override var mainUrl = "https://phim.nguonc.com"
+    override var mainUrl = FALLBACK_ORIGIN
     private val domainUpdater = DomainUpdater("nguonc")
     override var name = "NguonC"
     override var lang = "vi"
@@ -161,15 +202,16 @@ class NguonCProvider : MainAPI() {
             .build()
     }
 
-    private suspend fun ensureDomain(force: Boolean = false) =
-        domainUpdater.ensure(http, force) { mainUrl = it }
+    private fun currentMainOrigin(): String =
+        strictOriginOf(mainUrl) ?: FALLBACK_ORIGIN
 
-    private fun originOf(url: String): String {
-        val httpUrl = url.toHttpUrlOrNull() ?: return mainUrl.trimEnd('/')
-        val defaultPort = if (httpUrl.scheme.equals("https", ignoreCase = true)) 443 else 80
-        val portSuffix = if (httpUrl.port != defaultPort) ":${httpUrl.port}" else ""
-        return "${httpUrl.scheme}://${httpUrl.host}$portSuffix"
-    }
+    private suspend fun ensureDomain(force: Boolean = false) =
+        domainUpdater.ensure(http, force) { resolved ->
+            strictOriginOf(resolved)?.let { mainUrl = it }
+        }
+
+    private fun originOf(url: String): String =
+        strictOriginOf(url) ?: currentMainOrigin()
 
     private fun normalizeStreamUrl(raw: String?, baseUrl: String): String? {
         val rawClean = raw
@@ -282,7 +324,7 @@ class NguonCProvider : MainAPI() {
     }
 
     private sealed class ApiFetchResult {
-        data class Ok(val json: JSONObject) : ApiFetchResult()
+        data class Ok(val json: JSONObject, val updatedMainUrl: Boolean = false) : ApiFetchResult()
         data class NotFound(val isJson: Boolean) : ApiFetchResult()
         data class RateLimited(val retryAfterMs: Long) : ApiFetchResult()
         data class ServerError(val code: Int) : ApiFetchResult()
@@ -311,11 +353,15 @@ class NguonCProvider : MainAPI() {
         }
     }
 
-    private suspend fun fetchApiJson(path: String): ApiFetchResult = withContext(Dispatchers.IO) {
-        val baseOrigin = mainUrl.trimEnd('/')
-        val reqUrl = "$baseOrigin$path"
+    private suspend fun fetchApiJson(
+        path: String,
+        baseUrl: String = currentMainOrigin(),
+        allowDomainUpdate: Boolean = true
+    ): ApiFetchResult = withContext(Dispatchers.IO) {
+        val reqUrl = buildApiUrl(baseUrl, path)
         val reqHttpUrl = reqUrl.toHttpUrlOrNull()
-        val reqBuilder = Request.Builder().url(reqUrl)
+            ?: return@withContext ApiFetchResult.DomainIssue(retryableSameDomain = false)
+        val reqBuilder = Request.Builder().url(reqHttpUrl)
         for ((k, v) in apiHeaders) {
             if (v.isNotEmpty()) reqBuilder.header(k, v)
         }
@@ -332,7 +378,7 @@ class NguonCProvider : MainAPI() {
                 if (code in 500..599) {
                     return@use ApiFetchResult.ServerError(code)
                 }
-                if (code == 404) {
+                if (code == 404 || code == 422) {
                     val bodyText = resp.body?.let { readUtf8Bounded(it, MAX_NOT_FOUND_BYTES) }?.trim().orEmpty()
                     return@use ApiFetchResult.NotFound(isJson = bodyText.startsWith("{"))
                 }
@@ -350,13 +396,18 @@ class NguonCProvider : MainAPI() {
                 } catch (_: Exception) {
                     return@use ApiFetchResult.DomainIssue(retryableSameDomain = false)
                 }
+                val hasDataKey = API_DATA_KEYS.any { json.has(it) }
+                val statusValue = json.str("status")
+                if (!hasDataKey && (statusValue == null || statusValue.equals("error", ignoreCase = true))) {
+                    return@use ApiFetchResult.DomainIssue(retryableSameDomain = false)
+                }
                 // Tự động theo domain mới nếu API redirect 301/302 sang domain khác và trả JSON hợp lệ
                 val finalHttpUrl = resp.request.url
-                val isHttpsDowngrade = reqHttpUrl != null &&
-                    reqHttpUrl.scheme.equals("https", ignoreCase = true) &&
+                val isHttpsDowngrade = reqHttpUrl.scheme.equals("https", ignoreCase = true) &&
                     finalHttpUrl.scheme.equals("http", ignoreCase = true)
-                val looksLikeApiPayload = VALID_API_KEYS.any { json.has(it) }
-                if (reqHttpUrl != null &&
+                val looksLikeApiPayload = hasDataKey || statusValue.equals("success", ignoreCase = true)
+                var updatedMainUrl = false
+                if (allowDomainUpdate &&
                     resp.priorResponse != null &&
                     !isHttpsDowngrade &&
                     looksLikeApiPayload &&
@@ -366,9 +417,12 @@ class NguonCProvider : MainAPI() {
                     (finalHttpUrl.scheme.equals("https", ignoreCase = true) ||
                         finalHttpUrl.scheme.equals("http", ignoreCase = true))
                 ) {
-                    mainUrl = originOf(finalHttpUrl.toString())
+                    strictOriginOf(finalHttpUrl.toString())?.let { newOrigin ->
+                        mainUrl = newOrigin
+                        updatedMainUrl = true
+                    }
                 }
-                ApiFetchResult.Ok(json)
+                ApiFetchResult.Ok(json, updatedMainUrl)
             }
         } catch (e: CancellationException) {
             throw e
@@ -380,48 +434,83 @@ class NguonCProvider : MainAPI() {
         }
     }
 
-    // Gọi API, xử lý 429/5xx/404 đúng cách; chỉ cập nhật domain từ domains.json khi nghi lỗi domain
+    private suspend fun tryFallbackApi(
+        path: String,
+        triedUrls: MutableSet<String>,
+        expectedOrigin: String,
+        promoteMainUrlOnOk: Boolean
+    ): JSONObject? {
+        val fallbackUrl = buildApiUrl(FALLBACK_API_BASE, path)
+        if (!triedUrls.add(fallbackUrl)) return null
+        val res = fetchApiJson(path, FALLBACK_API_BASE, allowDomainUpdate = promoteMainUrlOnOk)
+        if (res is ApiFetchResult.Ok) {
+            if (promoteMainUrlOnOk && !res.updatedMainUrl && currentMainOrigin() == expectedOrigin) {
+                mainUrl = FALLBACK_ORIGIN
+            }
+            return res.json
+        }
+        return null
+    }
+
+    // Gọi API, xử lý 429/5xx/404/422 đúng cách; cập nhật domain từ domains.json và fallback về FALLBACK_API_BASE nếu lỗi
     private suspend fun apiGet(path: String): JSONObject? {
-        val beforeUrl = mainUrl.trimEnd('/')
-        return when (val first = fetchApiJson(path)) {
+        val beforeUrl = currentMainOrigin()
+        val triedUrls = HashSet<String>(4)
+        triedUrls.add(buildApiUrl(beforeUrl, path))
+        return when (val first = fetchApiJson(path, beforeUrl, allowDomainUpdate = true)) {
             is ApiFetchResult.Ok -> first.json
             is ApiFetchResult.NotFound -> {
-                if (first.isJson) return null
-                ensureDomain(force = true)
-                if (mainUrl.trimEnd('/') != beforeUrl) {
-                    (fetchApiJson(path) as? ApiFetchResult.Ok)?.json
-                } else {
-                    null
+                if (first.isJson) {
+                    return if (beforeUrl != FALLBACK_ORIGIN) {
+                        tryFallbackApi(path, triedUrls, expectedOrigin = beforeUrl, promoteMainUrlOnOk = true)
+                    } else {
+                        null
+                    }
                 }
+                ensureDomain(force = true)
+                val updatedOrigin = currentMainOrigin()
+                if (updatedOrigin != beforeUrl && triedUrls.add(buildApiUrl(updatedOrigin, path))) {
+                    val second = fetchApiJson(path, updatedOrigin, allowDomainUpdate = true)
+                    if (second is ApiFetchResult.Ok) return second.json
+                }
+                tryFallbackApi(path, triedUrls, expectedOrigin = updatedOrigin, promoteMainUrlOnOk = true)
             }
             is ApiFetchResult.RateLimited -> {
                 delay(first.retryAfterMs)
-                (fetchApiJson(path) as? ApiFetchResult.Ok)?.json
+                val retry = fetchApiJson(path, beforeUrl, allowDomainUpdate = true)
+                if (retry is ApiFetchResult.Ok) return retry.json
+                tryFallbackApi(path, triedUrls, expectedOrigin = beforeUrl, promoteMainUrlOnOk = false)
             }
             is ApiFetchResult.ServerError -> {
                 delay(350L)
-                when (val retry = fetchApiJson(path)) {
+                when (val retry = fetchApiJson(path, beforeUrl, allowDomainUpdate = true)) {
                     is ApiFetchResult.Ok -> retry.json
                     is ApiFetchResult.DomainIssue -> {
                         ensureDomain(force = true)
-                        if (mainUrl.trimEnd('/') != beforeUrl) {
-                            (fetchApiJson(path) as? ApiFetchResult.Ok)?.json
-                        } else {
-                            null
+                        val updatedOrigin = currentMainOrigin()
+                        if (updatedOrigin != beforeUrl && triedUrls.add(buildApiUrl(updatedOrigin, path))) {
+                            val second = fetchApiJson(path, updatedOrigin, allowDomainUpdate = true)
+                            if (second is ApiFetchResult.Ok) return second.json
                         }
+                        tryFallbackApi(path, triedUrls, expectedOrigin = updatedOrigin, promoteMainUrlOnOk = true)
                     }
-                    else -> null
+                    else -> tryFallbackApi(path, triedUrls, expectedOrigin = beforeUrl, promoteMainUrlOnOk = false)
                 }
             }
             is ApiFetchResult.DomainIssue -> {
                 ensureDomain(force = true)
-                when {
-                    mainUrl.trimEnd('/') != beforeUrl -> (fetchApiJson(path) as? ApiFetchResult.Ok)?.json
-                    first.retryableSameDomain -> {
-                        delay(200L)
-                        (fetchApiJson(path) as? ApiFetchResult.Ok)?.json
-                    }
-                    else -> null
+                val updatedOrigin = currentMainOrigin()
+                if (updatedOrigin != beforeUrl && triedUrls.add(buildApiUrl(updatedOrigin, path))) {
+                    val second = fetchApiJson(path, updatedOrigin, allowDomainUpdate = true)
+                    if (second is ApiFetchResult.Ok) return second.json
+                    return tryFallbackApi(path, triedUrls, expectedOrigin = updatedOrigin, promoteMainUrlOnOk = true)
+                }
+                tryFallbackApi(path, triedUrls, expectedOrigin = beforeUrl, promoteMainUrlOnOk = true)?.let { return it }
+                if (first.retryableSameDomain) {
+                    delay(200L)
+                    (fetchApiJson(path, beforeUrl, allowDomainUpdate = true) as? ApiFetchResult.Ok)?.json
+                } else {
+                    null
                 }
             }
         }
@@ -519,7 +608,7 @@ class NguonCProvider : MainAPI() {
         }
     }
 
-    private fun toSearchResponse(item: JSONObject, baseUrl: String = mainUrl.trimEnd('/')): SearchResponse? {
+    private fun toSearchResponse(item: JSONObject, baseUrl: String = currentMainOrigin()): SearchResponse? {
         val slug = item.str("slug")?.trim('/')?.takeIf { it.isNotEmpty() } ?: return null
         val title = item.str("name") ?: return null
         // NguonC: thumb_url là poster dọc (300x450), poster_url là ảnh nền ngang (2048x1152)
@@ -577,7 +666,7 @@ class NguonCProvider : MainAPI() {
         val arr = json.optJSONArray("items")
             ?: json.optJSONObject("data")?.optJSONArray("items")
             ?: return emptyList()
-        val baseUrl = mainUrl.trimEnd('/')
+        val baseUrl = currentMainOrigin()
         val result = ArrayList<SearchResponse>(arr.length())
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
@@ -638,7 +727,7 @@ class NguonCProvider : MainAPI() {
             val pageResponses = pagesToFetch.amap { p ->
                 p to apiGet("/api/films/phim-moi-cap-nhat?page=$p")
             }
-            val baseUrl = mainUrl.trimEnd('/')
+            val baseUrl = currentMainOrigin()
             val results = ArrayList<SearchResponse>()
             val seenUrls = HashSet<String>()
             var hasMore = false
@@ -782,7 +871,16 @@ class NguonCProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         val pathOnly = url.toHttpUrlOrNull()?.encodedPath ?: url.substringBefore("?").substringBefore("#")
-        val slug = pathOnly.trimEnd('/').substringAfterLast("/").trim()
+        val trimmedPath = pathOnly.trimEnd('/')
+        val slug = PHIM_SLUG_REGEX.find(trimmedPath)?.groupValues?.getOrNull(1)?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: if (trimmedPath.equals("/phim", ignoreCase = true) ||
+                trimmedPath.equals("/api/film", ignoreCase = true)
+            ) {
+                ""
+            } else {
+                trimmedPath.substringAfterLast("/").trim()
+            }
         if (slug.isBlank()) return null
         val json = apiGet("/api/film/$slug") ?: return null
         val movie = json.optJSONObject("movie")
@@ -791,7 +889,7 @@ class NguonCProvider : MainAPI() {
             ?: return null
 
         val title = movie.str("name") ?: return null
-        val mainOrigin = mainUrl.trimEnd('/')
+        val mainOrigin = currentMainOrigin()
         val poster = fixUrlNull(movie.str("thumb_url") ?: movie.str("poster_url"))
         val background = fixUrlNull(movie.str("poster_url") ?: movie.str("thumb_url"))
         val plot = movie.str("description")?.let { stripHtml(it).takeIf { s -> s.isNotEmpty() } }
@@ -1469,9 +1567,10 @@ class NguonCProvider : MainAPI() {
             "Referer" to embed,
             "Origin" to embedOrigin
         )
+        val mainOrigin = currentMainOrigin()
         val wasCached = StreamcDecryptor.isCached(embed)
         val rawFirst = try {
-            StreamcDecryptor.resolve(http, embed, mainUrl)
+            StreamcDecryptor.resolve(http, embed, mainOrigin)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -1489,7 +1588,7 @@ class NguonCProvider : MainAPI() {
                 }
                 StreamcDecryptor.invalidate(embed)
                 val rawRefreshed = try {
-                    StreamcDecryptor.resolve(http, embed, mainUrl)
+                    StreamcDecryptor.resolve(http, embed, mainOrigin)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -1562,7 +1661,7 @@ class NguonCProvider : MainAPI() {
 
         val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
         if (items.isEmpty()) return false
-        val mainOrigin = mainUrl.trimEnd('/')
+        val mainOrigin = currentMainOrigin()
 
         val rawDirectLinks = ArrayList<ResolvedServerLink>(items.size)
         val pendingStreamc = LinkedHashMap<String, String>() // streamcUrl -> serverName
@@ -1862,7 +1961,7 @@ class NguonCProvider : MainAPI() {
 
         // Last resort 1: if zero working/transient/extractor links succeeded, emit 401/403 links
         if (!found && !emittedAny.get() && authDeniedDirect.isNotEmpty()) {
-            for (resolved in authDeniedDirect.sortedByDescending { resolutionSortRank(it.qHint) }) {
+            for (resolved in authDeniedDirect.sortedByDescending { resolutionSortRank(it.qHint) }.distinctBy { it.streamUrl }) {
                 val isM3u8 = resolved.type == ExtractorLinkType.M3U8
                 val playUrl = if (isCasting || !isM3u8) {
                     resolved.streamUrl
