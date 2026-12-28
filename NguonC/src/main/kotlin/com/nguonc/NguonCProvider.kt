@@ -143,9 +143,9 @@ class NguonCProvider : MainAPI() {
 
     private val apiClient: OkHttpClient by lazy {
         optimizedClient.newBuilder()
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
-            .callTimeout(8, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
             .build()
     }
 
@@ -1469,6 +1469,7 @@ class NguonCProvider : MainAPI() {
             "Referer" to embed,
             "Origin" to embedOrigin
         )
+        val wasCached = StreamcDecryptor.isCached(embed)
         val rawFirst = try {
             StreamcDecryptor.resolve(http, embed, mainUrl)
         } catch (e: CancellationException) {
@@ -1482,6 +1483,10 @@ class NguonCProvider : MainAPI() {
             is MediaProbeOutcome.Transient -> return firstProbe.resolution
             is MediaProbeOutcome.AuthDenied, is MediaProbeOutcome.Dead -> {
                 val firstState = if (firstProbe is MediaProbeOutcome.AuthDenied) 1 else 2
+                // Chỉ invalidate và chạy lại nếu URL đầu lấy từ cache cũ; tránh mở lại WebView 2 lần cho link vừa lấy
+                if (!wasCached) {
+                    return StreamcResolution(first, null, embedHeaders, embed, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
+                }
                 StreamcDecryptor.invalidate(embed)
                 val rawRefreshed = try {
                     StreamcDecryptor.resolve(http, embed, mainUrl)
@@ -1886,27 +1891,7 @@ class NguonCProvider : MainAPI() {
             }
         }
 
-        // Last resort 2: if StreamC decrypt failed/blocked, let CloudStream built-in extractors try the embed URLs
-        if (!found && !emittedAny.get() && pendingStreamc.isNotEmpty()) {
-            val streamcFallbackEmbeds = selectEmbedsForExtractor(pendingStreamc, MAX_EXTRACTOR_CALLS)
-            val extSem = Semaphore(MAX_EXTRACTOR_CONCURRENCY)
-            val extResults = streamcFallbackEmbeds.amap { embedUrl ->
-                extSem.withPermit {
-                    try {
-                        withTimeoutOrNull(6_000L) {
-                            loadExtractor(embedUrl, "$mainOrigin/", safeSubtitleCallback, safeCallback)
-                        } ?: false
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        false
-                    }
-                }
-            }
-            if (extResults.any { it }) found = true
-        }
-
-        // Last resort 3: emit probed-dead candidates if still empty (e.g. geo/TLS-blocked OkHttp probe while player may succeed)
+        // Last resort 2: emit probed-dead candidates if still empty (e.g. geo/TLS-blocked OkHttp probe while player may succeed)
         if (!found && !emittedAny.get() && deadLastResort.isNotEmpty()) {
             for (resolved in deadLastResort.sortedByDescending { resolutionSortRank(it.qHint) }.distinctBy { it.streamUrl }) {
                 val isM3u8 = resolved.type == ExtractorLinkType.M3U8

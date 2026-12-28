@@ -285,9 +285,12 @@ object StreamcDecryptor {
     private const val TOKEN_EXP_SAFETY_MARGIN_MS = 60 * 1000L
     private const val MAX_SANE_TOKEN_AHEAD_MS = 24 * 60 * 60 * 1000L
     private const val NEGATIVE_CACHE_TTL_MS = 20 * 1000L
+    private const val NATIVE_UNSUPPORTED_TTL_MS = 15 * 60 * 1000L
+    private const val WEBVIEW_FAIL_COOLDOWN_MS = 20 * 1000L
     private const val MAX_CACHE = 120
     private const val MAX_NEGATIVE_CACHE = 64
-    private const val WEBVIEW_HARD_TIMEOUT_MS = 12_000L
+    private const val MAX_HOST_CACHE = 64
+    private const val WEBVIEW_HARD_TIMEOUT_MS = 6_500L
 
     private data class CacheEntry(
         val timestamp: Long,
@@ -300,6 +303,8 @@ object StreamcDecryptor {
     private val queryExpRegex = Regex("""[?&](?:exp|expires)=(\d{10,13})(?=$|&)""", RegexOption.IGNORE_CASE)
     private val embedCache = ConcurrentHashMap<String, CacheEntry>()
     private val negativeCache = ConcurrentHashMap<String, Long>()
+    private val nativeUnsupportedHosts = ConcurrentHashMap<String, Long>()
+    private val webViewTimeoutHosts = ConcurrentHashMap<String, Long>()
     private val inFlightKeys = KeyedMutex<String>()
     private val webViewMutex = Mutex()
 
@@ -355,20 +360,43 @@ object StreamcDecryptor {
         }
     }
 
+    fun isCached(embedUrl: String): Boolean {
+        val key = embedUrl.trim()
+        val entry = embedCache[key] ?: return false
+        val now = System.currentTimeMillis()
+        if (now - entry.timestamp < entry.ttlMs) return true
+        embedCache.remove(key, entry)
+        return false
+    }
+
     fun invalidate(embedUrl: String) {
         val key = embedUrl.trim()
         embedCache.remove(key)
         negativeCache.remove(key)
     }
 
-    private fun isNegativeCached(cleanEmbed: String, now: Long): Boolean {
-        val exp = negativeCache[cleanEmbed] ?: return false
+    private fun isHostFlagged(map: ConcurrentHashMap<String, Long>, host: String, now: Long): Boolean {
+        val exp = map[host] ?: return false
         if (exp <= now) {
-            negativeCache.remove(cleanEmbed, exp)
+            map.remove(host, exp)
             return false
         }
         return true
     }
+
+    private fun markHostFlag(map: ConcurrentHashMap<String, Long>, host: String, now: Long, ttlMs: Long) {
+        evictCacheEntries(
+            cache = map,
+            maxSize = MAX_HOST_CACHE,
+            dropCount = 16,
+            timestampOf = { it },
+            isExpired = { cur, exp -> exp <= cur }
+        )
+        map[host] = now + ttlMs
+    }
+
+    private fun isNegativeCached(cleanEmbed: String, now: Long): Boolean =
+        isHostFlagged(negativeCache, cleanEmbed, now)
 
     private fun putNegativeCache(cleanEmbed: String, now: Long) {
         evictCacheEntries(
@@ -476,7 +504,10 @@ object StreamcDecryptor {
             val safeFrameOrigin = mainOrigin ?: originHost
 
             var definitiveFailure = false
-            val decrypted = try {
+            val skipPost = isHostFlagged(nativeUnsupportedHosts, originHost, System.currentTimeMillis())
+            val decrypted = if (skipPost) {
+                null
+            } else try {
                 val postBody = JSONObject().apply {
                     put("action", "bootstrap")
                     put("referrer", safeReferer)
@@ -501,13 +532,15 @@ object StreamcDecryptor {
                             ),
                             referer = cleanEmbed,
                             requestBody = postBody,
-                            timeout = 5L
+                            timeout = 3L
                         )
                         lastCode = resp.code
                         res = resp.text.removePrefix("\uFEFF")
                         if (resp.code in 200..299 && res.isNotBlank() && res.trimStart().startsWith("{")) break
                         if (resp.code in 400..499 && resp.code != 408 && resp.code != 429) {
-                            if (resp.code == 404 || resp.code == 410) {
+                            if (resp.code == 403 && res.contains("native_unsupported", ignoreCase = true)) {
+                                markHostFlag(nativeUnsupportedHosts, originHost, System.currentTimeMillis(), NATIVE_UNSUPPORTED_TTL_MS)
+                            } else if (resp.code == 404 || resp.code == 410) {
                                 definitiveFailure = true
                             }
                             break
@@ -571,14 +604,18 @@ object StreamcDecryptor {
             }
 
             var webViewCompletedCleanly = false
-            // Tuần tự hóa fallback WebView (tối đa 1 instance) và bọc timeout cứng tránh rò rỉ bộ nhớ Android TV
+            var webViewTimedOut = false
+            // Tuần tự hóa fallback WebView (tối đa 1 instance) và bọc timeout cứng tránh treo/rò rỉ RAM Android TV
             val resolved = decrypted ?: webViewMutex.withLock {
+                if (isHostFlagged(webViewTimeoutHosts, originHost, System.currentTimeMillis())) {
+                    return@withLock null
+                }
                 try {
-                    withTimeoutOrNull(WEBVIEW_HARD_TIMEOUT_MS) {
+                    val out = withTimeoutOrNull(WEBVIEW_HARD_TIMEOUT_MS) {
                         val resolver = WebViewResolver(
                             interceptUrl = webViewInterceptRegex,
                             useOkhttp = false,
-                            timeout = 9_500L
+                            timeout = 5_000L
                         )
                         val intercepted = http.get(cleanEmbed, referer = safeReferer, interceptor = resolver).url
                         webViewCompletedCleanly = true
@@ -588,6 +625,10 @@ object StreamcDecryptor {
                                 (it.contains("/eyJ") || it.contains(".m3u8", ignoreCase = true))
                         }
                     }
+                    if (!webViewCompletedCleanly) {
+                        webViewTimedOut = true
+                    }
+                    out
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -598,6 +639,7 @@ object StreamcDecryptor {
             val storeNow = System.currentTimeMillis()
             if (resolved != null) {
                 negativeCache.remove(cleanEmbed)
+                webViewTimeoutHosts.remove(originHost)
                 val ttlMs = computeTokenTtlMs(resolved, storeNow)
                 if (ttlMs > 0L) {
                     evictCacheEntries(
@@ -609,9 +651,16 @@ object StreamcDecryptor {
                     )
                     embedCache[cleanEmbed] = CacheEntry(storeNow, resolved, ttlMs)
                 }
-            } else if (definitiveFailure && webViewCompletedCleanly) {
-                // Chỉ negative-cache khi lỗi vĩnh viễn (404/410 hoặc payload không hợp lệ) và WebView hoàn tất sạch
-                putNegativeCache(cleanEmbed, storeNow)
+            } else {
+                if (webViewTimedOut) {
+                    markHostFlag(webViewTimeoutHosts, originHost, storeNow, WEBVIEW_FAIL_COOLDOWN_MS)
+                }
+                if (webViewCompletedCleanly &&
+                    (definitiveFailure || skipPost || isHostFlagged(nativeUnsupportedHosts, originHost, storeNow))
+                ) {
+                    // Chỉ negative-cache khi lỗi vĩnh viễn hoặc native_unsupported và WebView hoàn tất sạch
+                    putNegativeCache(cleanEmbed, storeNow)
+                }
             }
             resolved
         }

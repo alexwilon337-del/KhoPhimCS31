@@ -1369,9 +1369,13 @@ class YanHH3DProvider : MainAPI() {
         }
 
     private suspend fun resolveStreamcWithValidation(srcUrl: String): SingleResolveResult? {
+        val wasCached = StreamcDecryptor.isCached(srcUrl)
         val resolved = StreamcDecryptor.resolve(http, srcUrl, mainUrl) ?: return null
         val check = probeStreamcCandidate(resolved, srcUrl)
         if (!check.ok) {
+            if (!wasCached) {
+                return SingleResolveResult(check.finalUrl, check.referer, null, check.forceType)
+            }
             StreamcDecryptor.invalidate(srcUrl)
             val refreshed = StreamcDecryptor.resolve(http, srcUrl, mainUrl)
             if (refreshed != null && refreshed != resolved) {
