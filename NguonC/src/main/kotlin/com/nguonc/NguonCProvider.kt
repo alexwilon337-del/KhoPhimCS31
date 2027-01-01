@@ -1699,40 +1699,50 @@ class NguonCProvider : MainAPI() {
         )
         val mainOrigin = currentMainOrigin()
         val wasCached = StreamcDecryptor.isCached(embed)
-        val rawFirst = try {
-            StreamcDecryptor.resolve(http, embed, mainOrigin)
+        val firstResolved = try {
+            StreamcDecryptor.resolvePlaylist(http, embed, mainOrigin)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             null
         }
-        val first = normalizeStreamUrl(rawFirst, embedOrigin) ?: return null
-        when (val firstProbe = probeMediaCandidate(first, embed, embedHeaders, embedOrigin, tryOwnOriginOnAuthFail = true)) {
+        val first = normalizeStreamUrl(firstResolved?.url, embedOrigin) ?: return null
+        val firstHdrs = firstResolved?.headers?.takeIf { it.isNotEmpty() } ?: embedHeaders
+        val firstPlaylist = firstResolved?.playlistText
+        if (!firstPlaylist.isNullOrBlank()) {
+            return StreamcResolution(first, firstPlaylist, firstHdrs, embed, type = detectLinkType(first), verifiedAlive = true, probeState = 0)
+        }
+        when (val firstProbe = probeMediaCandidate(first, embed, firstHdrs, embedOrigin, tryOwnOriginOnAuthFail = true)) {
             is MediaProbeOutcome.Valid -> return firstProbe.resolution
             is MediaProbeOutcome.Transient -> return firstProbe.resolution
             is MediaProbeOutcome.AuthDenied, is MediaProbeOutcome.Dead -> {
                 val firstState = if (firstProbe is MediaProbeOutcome.AuthDenied) 1 else 2
                 // Chỉ invalidate và chạy lại nếu URL đầu lấy từ cache cũ; tránh mở lại WebView 2 lần cho link vừa lấy
                 if (!wasCached) {
-                    return StreamcResolution(first, null, embedHeaders, embed, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
+                    return StreamcResolution(first, null, firstHdrs, embed, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
                 }
                 StreamcDecryptor.invalidate(embed)
-                val rawRefreshed = try {
-                    StreamcDecryptor.resolve(http, embed, mainOrigin)
+                val refreshedResolved = try {
+                    StreamcDecryptor.resolvePlaylist(http, embed, mainOrigin)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
                     null
                 }
-                val refreshed = normalizeStreamUrl(rawRefreshed, embedOrigin)
+                val refreshed = normalizeStreamUrl(refreshedResolved?.url, embedOrigin)
                 if (refreshed == null || refreshed == first) {
-                    return StreamcResolution(first, null, embedHeaders, embed, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
+                    return StreamcResolution(first, null, firstHdrs, embed, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
                 }
-                return when (val secondProbe = probeMediaCandidate(refreshed, embed, embedHeaders, embedOrigin, tryOwnOriginOnAuthFail = true)) {
+                val refreshedHdrs = refreshedResolved?.headers?.takeIf { it.isNotEmpty() } ?: embedHeaders
+                val refreshedPlaylist = refreshedResolved?.playlistText
+                if (!refreshedPlaylist.isNullOrBlank()) {
+                    return StreamcResolution(refreshed, refreshedPlaylist, refreshedHdrs, embed, type = detectLinkType(refreshed), verifiedAlive = true, probeState = 0)
+                }
+                return when (val secondProbe = probeMediaCandidate(refreshed, embed, refreshedHdrs, embedOrigin, tryOwnOriginOnAuthFail = true)) {
                     is MediaProbeOutcome.Valid -> secondProbe.resolution
                     is MediaProbeOutcome.Transient -> secondProbe.resolution
-                    is MediaProbeOutcome.AuthDenied -> StreamcResolution(refreshed, null, embedHeaders, embed, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 1)
-                    is MediaProbeOutcome.Dead -> StreamcResolution(refreshed, null, embedHeaders, embed, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 2)
+                    is MediaProbeOutcome.AuthDenied -> StreamcResolution(refreshed, null, refreshedHdrs, embed, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 1)
+                    is MediaProbeOutcome.Dead -> StreamcResolution(refreshed, null, refreshedHdrs, embed, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 2)
                 }
             }
         }
@@ -2432,6 +2442,48 @@ class NguonCProvider : MainAPI() {
         }
         verifiedLinks.addAll(unprobedTail)
 
+        // Ưu tiên giải mã StreamC (aesgcm-v2) trước khi phải tìm/probe dự phòng trên phimapi.com để giảm độ trễ mở phim
+        val bestVerifiedDirectQHint = verifiedLinks
+            .filter { it.verifiedAlive && it.isPreferredLang }
+            .maxOfOrNull { it.qHint } ?: 0
+        val streamcToResolve = (when {
+            bestVerifiedDirectQHint >= 2160 -> emptyList()
+            bestVerifiedDirectQHint >= 1080 -> pendingStreamc.entries.filter { (url, srv) ->
+                safeResolutionHint(srv, url) > bestVerifiedDirectQHint
+            }
+            else -> pendingStreamc.entries.toList()
+        }).sortedByDescending { (url, srv) -> resolutionSortRank(safeResolutionHint(srv, url)) }
+
+        if (streamcToResolve.isNotEmpty()) {
+            val streamcSem = Semaphore(MAX_STREAMC_CONCURRENCY)
+            val streamcEntries = streamcToResolve.amap { (streamcUrl, srvName) ->
+                streamcSem.withPermit {
+                    val streamcRes = resolveStreamcWithRetry(streamcUrl) ?: return@withPermit null
+                    val effQ = maxOf(
+                        safeResolutionHint(srvName, streamcRes.url),
+                        parsePlaylistMaxQuality(streamcRes.prefetchedPlaylist)
+                    )
+                    streamcRes.probeState to ResolvedServerLink(
+                        label = "$name • $srvName",
+                        streamUrl = streamcRes.url,
+                        referer = streamcRes.referer,
+                        headers = streamcRes.headers,
+                        type = streamcRes.type,
+                        qHint = effQ,
+                        prefetchedPlaylist = streamcRes.prefetchedPlaylist,
+                        verifiedAlive = streamcRes.verifiedAlive
+                    )
+                }
+            }.filterNotNull()
+            for ((state, link) in streamcEntries) {
+                when (state) {
+                    1 -> authDeniedDirect.add(link)
+                    2 -> deadLastResort.add(link)
+                    else -> verifiedLinks.add(link)
+                }
+            }
+        }
+
         var hasVerifiedPreferredPhimApi = false
         val phimApiTransient = ArrayList<ResolvedServerLink>()
         val phimApiMeta = if (verifiedLinks.none { it.verifiedAlive } && (pendingStreamc.isNotEmpty() || embedOnly.isEmpty())) {
@@ -2501,49 +2553,6 @@ class NguonCProvider : MainAPI() {
                     }
                 }
                 if (hasVerifiedPreferredPhimApi) break
-            }
-        }
-
-        // Only let verified-alive preferred-language links suppress StreamC decryption
-        val bestVerifiedDirectQHint = verifiedLinks
-            .filter { it.verifiedAlive && it.isPreferredLang }
-            .maxOfOrNull { it.qHint } ?: 0
-        val streamcToResolve = (when {
-            hasVerifiedPreferredPhimApi -> emptyList()
-            bestVerifiedDirectQHint >= 2160 -> emptyList()
-            bestVerifiedDirectQHint >= 1080 -> pendingStreamc.entries.filter { (url, srv) ->
-                safeResolutionHint(srv, url) > bestVerifiedDirectQHint
-            }
-            else -> pendingStreamc.entries.toList()
-        }).sortedByDescending { (url, srv) -> resolutionSortRank(safeResolutionHint(srv, url)) }
-
-        if (streamcToResolve.isNotEmpty()) {
-            val streamcSem = Semaphore(MAX_STREAMC_CONCURRENCY)
-            val streamcEntries = streamcToResolve.amap { (streamcUrl, srvName) ->
-                streamcSem.withPermit {
-                    val streamcRes = resolveStreamcWithRetry(streamcUrl) ?: return@withPermit null
-                    val effQ = maxOf(
-                        safeResolutionHint(srvName, streamcRes.url),
-                        parsePlaylistMaxQuality(streamcRes.prefetchedPlaylist)
-                    )
-                    streamcRes.probeState to ResolvedServerLink(
-                        label = "$name • $srvName",
-                        streamUrl = streamcRes.url,
-                        referer = streamcRes.referer,
-                        headers = streamcRes.headers,
-                        type = streamcRes.type,
-                        qHint = effQ,
-                        prefetchedPlaylist = streamcRes.prefetchedPlaylist,
-                        verifiedAlive = streamcRes.verifiedAlive
-                    )
-                }
-            }.filterNotNull()
-            for ((state, link) in streamcEntries) {
-                when (state) {
-                    1 -> authDeniedDirect.add(link)
-                    2 -> deadLastResort.add(link)
-                    else -> verifiedLinks.add(link)
-                }
             }
         }
         if (phimApiTransient.isNotEmpty()) {

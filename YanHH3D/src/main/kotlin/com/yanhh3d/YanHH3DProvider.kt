@@ -1059,11 +1059,31 @@ class YanHH3DProvider : MainAPI() {
         fallbackUrl: String? = null,
         fallbackReferer: String = "",
         prefetchedFallbackPlaylist: String? = null,
-        forceType: ExtractorLinkType? = null
+        forceType: ExtractorLinkType? = null,
+        extraHeaders: Map<String, String> = emptyMap()
     ) {
         val type = effectiveStreamType(streamUrl, forceType)
         val isM3u8 = type == ExtractorLinkType.M3U8
-        val (effectiveReferer, reqHeaders) = buildStreamHeaders(streamUrl, referer)
+        val (effectiveReferer, baseHeaders) = buildStreamHeaders(streamUrl, referer)
+        val reqHeaders = if (extraHeaders.isEmpty()) {
+            baseHeaders
+        } else {
+            val merged = LinkedHashMap<String, String>(baseHeaders)
+            for ((k, v) in extraHeaders) {
+                if (v.isBlank()) continue
+                if (k.equals("User-Agent", ignoreCase = true) ||
+                    k.equals("Referer", ignoreCase = true) ||
+                    k.equals("Origin", ignoreCase = true) ||
+                    k.equals("Connection", ignoreCase = true) ||
+                    k.equals("Keep-Alive", ignoreCase = true) ||
+                    k.equals("Transfer-Encoding", ignoreCase = true)
+                ) {
+                    continue
+                }
+                merged[k] = v
+            }
+            merged
+        }
 
         val validFallbackUrl = fallbackUrl?.takeIf { it.isNotBlank() && it != streamUrl }
         val fbHeaders = if (validFallbackUrl != null) {
@@ -1110,7 +1130,8 @@ class YanHH3DProvider : MainAPI() {
         val isDefifa: Boolean = false,
         val isDegraded: Boolean = false,
         val probeFailed: Boolean = false,
-        val forceType: ExtractorLinkType? = null
+        val forceType: ExtractorLinkType? = null,
+        val extraHeaders: Map<String, String> = emptyMap()
     )
 
     private data class SingleResolveResult(
@@ -1118,7 +1139,8 @@ class YanHH3DProvider : MainAPI() {
         val referer: String,
         val prefetchedPlaylist: String? = null,
         val forceType: ExtractorLinkType? = null,
-        val probeFailed: Boolean = false
+        val probeFailed: Boolean = false,
+        val extraHeaders: Map<String, String> = emptyMap()
     )
 
     private data class BoundedReadResult(
@@ -1358,7 +1380,11 @@ class YanHH3DProvider : MainAPI() {
         val forceType: ExtractorLinkType? = null
     )
 
-    private suspend fun probeStreamcOnce(resolved: String, ref: String): Pair<Int, StreamcCheck> =
+    private suspend fun probeStreamcOnce(
+        resolved: String,
+        ref: String,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): Pair<Int, StreamcCheck> =
         withContext(Dispatchers.IO) {
             val reqBuilder = Request.Builder()
                 .url(resolved)
@@ -1366,6 +1392,19 @@ class YanHH3DProvider : MainAPI() {
             if (ref.isNotBlank()) {
                 reqBuilder.header("Referer", ref)
                 originOf(ref)?.let { reqBuilder.header("Origin", it) }
+            }
+            for ((k, v) in extraHeaders) {
+                if (v.isBlank()) continue
+                if (k.equals("User-Agent", ignoreCase = true) ||
+                    k.equals("Referer", ignoreCase = true) ||
+                    k.equals("Origin", ignoreCase = true) ||
+                    k.equals("Connection", ignoreCase = true) ||
+                    k.equals("Keep-Alive", ignoreCase = true) ||
+                    k.equals("Transfer-Encoding", ignoreCase = true)
+                ) {
+                    continue
+                }
+                reqBuilder.header(k, v)
             }
             val call = probeClient.newCall(reqBuilder.build())
             val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
@@ -1442,15 +1481,19 @@ class YanHH3DProvider : MainAPI() {
             }
         }
 
-    private suspend fun probeStreamcCandidate(resolved: String, srcUrl: String): StreamcCheck {
-        val (firstCode, firstRes) = probeStreamcOnce(resolved, srcUrl)
+    private suspend fun probeStreamcCandidate(
+        resolved: String,
+        srcUrl: String,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): StreamcCheck {
+        val (firstCode, firstRes) = probeStreamcOnce(resolved, srcUrl, extraHeaders)
         if (!firstRes.ok && (firstCode == 401 || firstCode == 403)) {
             val mainRef = "${mainUrl.trimEnd('/')}/"
             if (originOf(mainRef) != originOf(srcUrl)) {
-                val (_, mainRes) = probeStreamcOnce(resolved, mainRef)
+                val (_, mainRes) = probeStreamcOnce(resolved, mainRef, extraHeaders)
                 if (mainRes.ok) return mainRes
             }
-            val (_, bareRes) = probeStreamcOnce(resolved, "")
+            val (_, bareRes) = probeStreamcOnce(resolved, "", extraHeaders)
             if (bareRes.ok) return bareRes
         }
         return firstRes
@@ -1458,25 +1501,49 @@ class YanHH3DProvider : MainAPI() {
 
     private suspend fun resolveStreamcWithValidation(srcUrl: String): SingleResolveResult? {
         val wasCached = StreamcDecryptor.isCached(srcUrl)
-        val resolved = StreamcDecryptor.resolve(http, srcUrl, mainUrl) ?: return null
-        val check = probeStreamcCandidate(resolved, srcUrl)
+        val resolvedObj = StreamcDecryptor.resolvePlaylist(http, srcUrl, mainUrl) ?: return null
+        val firstHdrs = resolvedObj.headers
+        val firstPlaylist = resolvedObj.playlistText
+        if (!firstPlaylist.isNullOrBlank() && isUsableM3u8(firstPlaylist)) {
+            return SingleResolveResult(
+                streamUrl = resolvedObj.url,
+                referer = srcUrl,
+                prefetchedPlaylist = firstPlaylist,
+                forceType = detectStreamType(resolvedObj.url),
+                extraHeaders = firstHdrs
+            )
+        }
+        val resolved = resolvedObj.url
+        val check = probeStreamcCandidate(resolved, srcUrl, firstHdrs)
         if (!check.ok) {
             if (!wasCached) {
-                return SingleResolveResult(check.finalUrl, check.referer, null, check.forceType, probeFailed = true)
+                return SingleResolveResult(check.finalUrl, check.referer, null, check.forceType, probeFailed = true, extraHeaders = firstHdrs)
             }
             StreamcDecryptor.invalidate(srcUrl)
-            val refreshed = StreamcDecryptor.resolve(http, srcUrl, mainUrl)
+            val refreshedObj = StreamcDecryptor.resolvePlaylist(http, srcUrl, mainUrl)
+            val refreshedHdrs = refreshedObj?.headers.orEmpty()
+            val refreshedPlaylist = refreshedObj?.playlistText
+            if (refreshedObj != null && !refreshedPlaylist.isNullOrBlank() && isUsableM3u8(refreshedPlaylist)) {
+                return SingleResolveResult(
+                    streamUrl = refreshedObj.url,
+                    referer = srcUrl,
+                    prefetchedPlaylist = refreshedPlaylist,
+                    forceType = detectStreamType(refreshedObj.url),
+                    extraHeaders = refreshedHdrs
+                )
+            }
+            val refreshed = refreshedObj?.url
             if (refreshed != null && refreshed != resolved) {
-                val recheck = probeStreamcCandidate(refreshed, srcUrl)
+                val recheck = probeStreamcCandidate(refreshed, srcUrl, refreshedHdrs)
                 if (recheck.ok) {
-                    return SingleResolveResult(recheck.finalUrl, recheck.referer, recheck.playlist, recheck.forceType)
+                    return SingleResolveResult(recheck.finalUrl, recheck.referer, recheck.playlist, recheck.forceType, extraHeaders = refreshedHdrs)
                 }
-                return SingleResolveResult(recheck.finalUrl, recheck.referer, null, recheck.forceType, probeFailed = true)
+                return SingleResolveResult(recheck.finalUrl, recheck.referer, null, recheck.forceType, probeFailed = true, extraHeaders = refreshedHdrs)
             }
             // Giữ lại link đã giải mã làm phương án cuối khi probe bị Cloudflare/403 chặn (tránh báo Không tìm thấy liên kết)
-            return SingleResolveResult(check.finalUrl, check.referer, null, check.forceType, probeFailed = true)
+            return SingleResolveResult(check.finalUrl, check.referer, null, check.forceType, probeFailed = true, extraHeaders = firstHdrs)
         }
-        return SingleResolveResult(check.finalUrl, check.referer, check.playlist, check.forceType)
+        return SingleResolveResult(check.finalUrl, check.referer, check.playlist, check.forceType, extraHeaders = firstHdrs)
     }
 
     private suspend fun resolveSingleServerUrl(srcUrl: String): SingleResolveResult? {
@@ -1624,7 +1691,8 @@ class YanHH3DProvider : MainAPI() {
         val prio: Int,
         val prefetchedPlaylist: String? = null,
         val forceType: ExtractorLinkType? = null,
-        val probeFailed: Boolean = false
+        val probeFailed: Boolean = false,
+        val extraHeaders: Map<String, String> = emptyMap()
     )
 
     private suspend fun resolveServerBatch(
@@ -1672,7 +1740,8 @@ class YanHH3DProvider : MainAPI() {
                         prio = resolvedPrio,
                         prefetchedPlaylist = res.prefetchedPlaylist,
                         forceType = res.forceType,
-                        probeFailed = res.probeFailed
+                        probeFailed = res.probeFailed,
+                        extraHeaders = res.extraHeaders
                     )
                 } else {
                     val srcOrigin = originOf(srcUrl)
@@ -1734,7 +1803,8 @@ class YanHH3DProvider : MainAPI() {
                         fallbackUrl = link.fallbackUrl,
                         fallbackReferer = link.fallbackReferer,
                         prefetchedFallbackPlaylist = link.prefetchedFallbackPlaylist,
-                        forceType = link.forceType
+                        forceType = link.forceType,
+                        extraHeaders = link.extraHeaders
                     )
                 }
                 return true
@@ -1985,7 +2055,8 @@ class YanHH3DProvider : MainAPI() {
                     isDefifa = item.isDefifa,
                     isDegraded = item.isDefifa || item.probeFailed,
                     probeFailed = item.probeFailed,
-                    forceType = item.forceType
+                    forceType = item.forceType,
+                    extraHeaders = item.extraHeaders
                 )
             )
         }
@@ -2022,7 +2093,8 @@ class YanHH3DProvider : MainAPI() {
                             isDefifa = item.isDefifa,
                             isDegraded = item.isDefifa || item.isTikTok || item.probeFailed,
                             probeFailed = item.probeFailed,
-                            forceType = item.forceType
+                            forceType = item.forceType,
+                            extraHeaders = item.extraHeaders
                         )
                     )
                 }
@@ -2090,7 +2162,8 @@ class YanHH3DProvider : MainAPI() {
                 fallbackUrl = link.fallbackUrl,
                 fallbackReferer = link.fallbackReferer,
                 prefetchedFallbackPlaylist = link.prefetchedFallbackPlaylist,
-                forceType = link.forceType
+                forceType = link.forceType,
+                extraHeaders = link.extraHeaders
             )
         }
 

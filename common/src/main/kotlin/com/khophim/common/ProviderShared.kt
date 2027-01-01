@@ -32,6 +32,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
@@ -325,6 +326,7 @@ class DomainUpdater(
 /** Giải mã playlist AES-256-GCM của host `streamc`, kèm cache 45 phút và fallback WebView. */
 object StreamcDecryptor {
     private const val CACHE_TTL_MS = 45 * 60 * 1000L
+    private const val PREFETCHED_PLAYLIST_TTL_MS = 15 * 60 * 1000L
     private const val TOKEN_EXP_SAFETY_MARGIN_MS = 60 * 1000L
     private const val MAX_SANE_TOKEN_AHEAD_MS = 24 * 60 * 60 * 1000L
     private const val NEGATIVE_CACHE_TTL_MS = 20 * 1000L
@@ -333,15 +335,25 @@ object StreamcDecryptor {
     private const val MAX_CACHE = 120
     private const val MAX_NEGATIVE_CACHE = 64
     private const val MAX_HOST_CACHE = 64
-    private const val WEBVIEW_COLD_TIMEOUT_MS = 12_000L
-    private const val WEBVIEW_WARM_TIMEOUT_MS = 8_500L
+    private const val WEBVIEW_COLD_TIMEOUT_MS = 9_000L
+    private const val WEBVIEW_WARM_TIMEOUT_MS = 6_000L
     private const val WEBVIEW_CLEANUP_HEADROOM_MS = 2_000L
+
+    data class ResolvedPlaylist(
+        val url: String,
+        val playlistText: String? = null,
+        val headers: Map<String, String> = emptyMap()
+    )
 
     private data class CacheEntry(
         val timestamp: Long,
         val url: String,
-        val ttlMs: Long
+        val ttlMs: Long,
+        val playlistText: String? = null,
+        val headers: Map<String, String> = emptyMap()
     )
+
+    private val encIvRegex = Regex("""^#ENC-AESGCM;iv=([a-fA-F0-9]{24})$""")
 
     private val neverMatchRegex = Regex(".^")
     private val webViewInterceptRegex =
@@ -606,7 +618,35 @@ object StreamcDecryptor {
         return bestTtl
     }
 
-    suspend fun resolve(http: Requests, embedUrl: String, mainUrl: String): String? {
+    /** Giải mã playlist dạng `#ENC-AESGCM;iv=...` + `#EXT-X-B65:...` (streamc aesgcm-v2). */
+    fun decryptEncAesGcmPlaylist(raw: String, videoHash: String): String? {
+        return try {
+            val cleaned = raw.trimStart { it.isWhitespace() || it == '\uFEFF' }.trimEnd()
+            val lines = cleaned.split(Regex("""\r?\n"""))
+            if (lines.size < 4 || !lines[0].trim().equals("#EXTM3U", ignoreCase = true)) return null
+            val ivHex = encIvRegex.find(lines[1].trim())?.groupValues?.getOrNull(1) ?: return null
+            val cipherBytes = decodeBase64Bytes(lines[3].trim())
+            if (cipherBytes.size <= 16) return null
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec("stream-derive-v1".toByteArray(Charsets.UTF_8), "HmacSHA256"))
+            val derivedKey = mac.doFinal(videoHash.toByteArray(Charsets.UTF_8))
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                SecretKeySpec(derivedKey, "AES"),
+                GCMParameterSpec(128, hexToBytes(ivHex))
+            )
+            val plain = String(cipher.doFinal(cipherBytes), Charsets.UTF_8).trimStart { it == '\uFEFF' }
+            plain.takeIf { it.trimStart().startsWith("#EXTM3U", ignoreCase = true) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun resolve(http: Requests, embedUrl: String, mainUrl: String): String? =
+        resolvePlaylist(http, embedUrl, mainUrl)?.url
+
+    suspend fun resolvePlaylist(http: Requests, embedUrl: String, mainUrl: String): ResolvedPlaylist? {
         val cleanEmbed = embedUrl.trim()
         val parsedEmbed = cleanEmbed.toHttpUrlOrNull() ?: return null
         val embedScheme = parsedEmbed.scheme.lowercase(Locale.ROOT)
@@ -614,7 +654,9 @@ object StreamcDecryptor {
         val cleanMain = mainUrl.trim().trimEnd('/')
         val now = System.currentTimeMillis()
         embedCache[cleanEmbed]?.let { entry ->
-            if (now >= entry.timestamp && now - entry.timestamp < entry.ttlMs) return entry.url
+            if (now >= entry.timestamp && now - entry.timestamp < entry.ttlMs) {
+                return ResolvedPlaylist(entry.url, entry.playlistText, entry.headers)
+            }
             embedCache.remove(cleanEmbed, entry)
         }
         if (isNegativeCached(cleanEmbed, now)) return null
@@ -623,7 +665,9 @@ object StreamcDecryptor {
         return inFlightKeys.withLock(cleanEmbed) {
             val checkNow = System.currentTimeMillis()
             embedCache[cleanEmbed]?.let { entry ->
-                if (checkNow >= entry.timestamp && checkNow - entry.timestamp < entry.ttlMs) return@withLock entry.url
+                if (checkNow >= entry.timestamp && checkNow - entry.timestamp < entry.ttlMs) {
+                    return@withLock ResolvedPlaylist(entry.url, entry.playlistText, entry.headers)
+                }
                 embedCache.remove(cleanEmbed, entry)
             }
             if (isNegativeCached(cleanEmbed, checkNow)) return@withLock null
@@ -643,7 +687,7 @@ object StreamcDecryptor {
 
             var definitiveFailure = false
             val skipPost = isHostFlagged(nativeUnsupportedHosts, originKey, System.currentTimeMillis())
-            val decrypted = if (skipPost) {
+            val decrypted: ResolvedPlaylist? = if (skipPost) {
                 null
             } else try {
                 val postBody = JSONObject().apply {
@@ -651,7 +695,7 @@ object StreamcDecryptor {
                     put("referrer", safeReferer)
                     put("frame_origins", JSONArray().put(safeFrameOrigin))
                     put("request_grant", true)
-                    put("playlist_format", "hls")
+                    put("playlist_format", "aesgcm-v2")
                     put("pretty_url", true)
                     put("path_chunks", true)
                     put("bootstrap_format", "aesgcm-v1")
@@ -671,7 +715,7 @@ object StreamcDecryptor {
                             ),
                             referer = cleanEmbed,
                             requestBody = postBody,
-                            timeout = 3L
+                            timeout = 4L
                         )
                         lastCode = resp.code
                         if (resp.url.isNotBlank()) finalPostUrl = resp.url.trim()
@@ -740,7 +784,8 @@ object StreamcDecryptor {
                                     }
                                 }
                                 val decryptedJson = JSONObject(decryptedText)
-                                val rawPlaylist = decryptedJson.optJSONObject("preissued")?.let {
+                                val preissued = decryptedJson.optJSONObject("preissued")
+                                val rawPlaylist = preissued?.let {
                                     it.str("playlist") ?: it.str("url") ?: it.str("hls")
                                 } ?: decryptedJson.str("playlist")
                                 val playlist = rawPlaylist
@@ -758,8 +803,47 @@ object StreamcDecryptor {
                                     if (!hasBootstrapTokens) {
                                         definitiveFailure = true
                                     }
+                                    null
+                                } else {
+                                    val videoHash = decryptedJson.str("video").orEmpty()
+                                    val s02d = preissued?.optJSONObject("s02d")
+                                    val hdrs = LinkedHashMap<String, String>()
+                                    hdrs["User-Agent"] = CHROME_UA
+                                    hdrs["Referer"] = finalBaseUrl
+                                    hdrs["Origin"] = finalOrigin
+                                    val proof = s02d?.str("proof")
+                                    val ticket = s02d?.str("ticket")
+                                    if (!proof.isNullOrBlank() && !ticket.isNullOrBlank()) {
+                                        hdrs["X-Stream-Proof"] = proof
+                                        hdrs["X-Stream-Ticket"] = ticket
+                                    }
+                                    val resp = try {
+                                        http.get(playlist, headers = hdrs, timeout = 6L)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        null
+                                    }
+                                    val rawBody = if (resp != null && resp.code in 200..299) resp.text else null
+                                    val trimmedBody = rawBody?.trimStart { it.isWhitespace() || it == '\uFEFF' }
+                                    val plainPlaylist = when {
+                                        trimmedBody.isNullOrBlank() -> null
+                                        trimmedBody.contains("#ENC-AESGCM", ignoreCase = true) ->
+                                            if (videoHash.isNotBlank()) decryptEncAesGcmPlaylist(trimmedBody, videoHash) else null
+                                        trimmedBody.startsWith("#EXTM3U", ignoreCase = true) &&
+                                            (trimmedBody.contains("#EXT-X-STREAM-INF", ignoreCase = true) ||
+                                                trimmedBody.lineSequence().any { line ->
+                                                    val t = line.trim()
+                                                    t.isNotEmpty() && !t.startsWith("#")
+                                                }) -> trimmedBody
+                                        else -> null
+                                    }
+                                    if (plainPlaylist != null) {
+                                        ResolvedPlaylist(playlist, plainPlaylist, hdrs)
+                                    } else {
+                                        null
+                                    }
                                 }
-                                playlist
                             }
                         } else {
                             definitiveFailure = true
@@ -773,8 +857,14 @@ object StreamcDecryptor {
                             ?.takeIf { isMatchedStreamUrl(it, cleanEmbed) && !it.equals(finalBaseUrl, ignoreCase = true) }
                         if (directPlaylist == null) {
                             definitiveFailure = true
+                            null
+                        } else {
+                            ResolvedPlaylist(
+                                directPlaylist,
+                                null,
+                                mapOf("User-Agent" to CHROME_UA, "Referer" to cleanEmbed, "Origin" to originHost)
+                            )
                         }
-                        directPlaylist
                     }
                 }
             } catch (e: CancellationException) {
@@ -788,7 +878,7 @@ object StreamcDecryptor {
             var wasColdStart = false
             // Tuần tự hóa fallback WebView (tối đa 1 instance), gọi resolveUsingWebView trực tiếp (tránh chain.proceed dư)
             // và giữ timeout rộng hơn cho lần khởi tạo lạnh trên Android TV
-            val resolved = decrypted ?: webViewMutex.withLock {
+            val resolved: ResolvedPlaylist? = decrypted ?: webViewMutex.withLock {
                 if (isHostFlagged(webViewTimeoutHosts, originKey, System.currentTimeMillis())) {
                     return@withLock null
                 }
@@ -835,9 +925,15 @@ object StreamcDecryptor {
                             webViewCompletedCleanly = true
                         }
                     }
-                    out?.let { resolveStreamUrl(it, cleanEmbed, originHost) }?.takeIf {
-                        isMatchedStreamUrl(it, cleanEmbed)
-                    }
+                    out?.let { resolveStreamUrl(it, cleanEmbed, originHost) }
+                        ?.takeIf { isMatchedStreamUrl(it, cleanEmbed) }
+                        ?.let {
+                            ResolvedPlaylist(
+                                it,
+                                null,
+                                mapOf("User-Agent" to CHROME_UA, "Referer" to cleanEmbed, "Origin" to originHost)
+                            )
+                        }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -849,7 +945,8 @@ object StreamcDecryptor {
             if (resolved != null) {
                 negativeCache.remove(cleanEmbed)
                 webViewTimeoutHosts.remove(originKey)
-                val ttlMs = computeTokenTtlMs(resolved, storeNow)
+                val baseTtl = computeTokenTtlMs(resolved.url, storeNow)
+                val ttlMs = if (resolved.playlistText != null) minOf(baseTtl, PREFETCHED_PLAYLIST_TTL_MS) else baseTtl
                 if (ttlMs > 0L) {
                     evictCacheEntries(
                         cache = embedCache,
@@ -858,7 +955,7 @@ object StreamcDecryptor {
                         timestampOf = { it.timestamp },
                         isExpired = { cur, entry -> cur < entry.timestamp || cur - entry.timestamp >= entry.ttlMs }
                     )
-                    embedCache[cleanEmbed] = CacheEntry(storeNow, resolved, ttlMs)
+                    embedCache[cleanEmbed] = CacheEntry(storeNow, resolved.url, ttlMs, resolved.playlistText, resolved.headers)
                 }
             } else {
                 if (webViewTimedOut && !wasColdStart) {

@@ -1,4 +1,4 @@
-version = 51
+version = 53
 
 android {
     namespace = "com.kkanime"

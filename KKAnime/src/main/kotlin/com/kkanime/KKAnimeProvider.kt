@@ -1351,15 +1351,31 @@ class KKAnimeProvider : MainAPI() {
             "Origin" to embedOrigin
         )
         val wasCached = StreamcDecryptor.isCached(embed)
-        val rawFirst = try {
-            StreamcDecryptor.resolve(http, embed, mainUrl)
+        val firstResolved = try {
+            StreamcDecryptor.resolvePlaylist(http, embed, mainUrl)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             null
+        } ?: return null
+        val first = normalizeStreamUrl(firstResolved.url, embedOrigin) ?: return null
+        val firstHeaders = firstResolved.headers.ifEmpty { embedHeaders }
+        val firstReferer = firstHeaders["Referer"] ?: embed
+        val firstPlaylist = firstResolved.playlistText?.takeIf { isUsableHlsPlaylist(it) }
+        val firstProbe = if (firstPlaylist != null) {
+            val firstSeg = extractFirstMediaSegmentUrl(firstPlaylist, first)
+            val segCode = if (firstSeg != null) probeFirstSegment(firstSeg, firstHeaders) else 0
+            when (segCode) {
+                401, 403 -> MediaProbeOutcome.AuthDenied(first)
+                404, 410 -> MediaProbeOutcome.Dead(first)
+                else -> MediaProbeOutcome.Valid(
+                    StreamcResolution(first, firstPlaylist, firstHeaders, firstReferer, type = ExtractorLinkType.M3U8, verifiedAlive = true)
+                )
+            }
+        } else {
+            probeMediaCandidate(first, firstReferer, firstHeaders, embedOrigin, tryOwnOriginOnAuthFail = true)
         }
-        val first = normalizeStreamUrl(rawFirst, embedOrigin) ?: return null
-        when (val firstProbe = probeMediaCandidate(first, embed, embedHeaders, embedOrigin, tryOwnOriginOnAuthFail = true)) {
+        when (firstProbe) {
             is MediaProbeOutcome.Valid -> return firstProbe.resolution
             is MediaProbeOutcome.Transient -> return firstProbe.resolution
             is MediaProbeOutcome.AuthDenied, is MediaProbeOutcome.Dead -> {
@@ -1367,28 +1383,44 @@ class KKAnimeProvider : MainAPI() {
                 // Chỉ invalidate và chạy lại nếu URL đầu lấy từ cache cũ; tránh mở lại WebView 2 lần cho link vừa lấy
                 if (!wasCached) {
                     if (firstState == 2) StreamcDecryptor.invalidate(embed)
-                    return StreamcResolution(first, null, embedHeaders, embed, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
+                    return StreamcResolution(first, null, firstHeaders, firstReferer, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
                 }
                 StreamcDecryptor.invalidate(embed)
-                val rawRefreshed = try {
-                    StreamcDecryptor.resolve(http, embed, mainUrl)
+                val refreshedResolved = try {
+                    StreamcDecryptor.resolvePlaylist(http, embed, mainUrl)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
                     null
                 }
-                val refreshed = normalizeStreamUrl(rawRefreshed, embedOrigin)
+                val refreshed = normalizeStreamUrl(refreshedResolved?.url, embedOrigin)
                 if (refreshed == null || refreshed == first) {
                     if (firstState == 2 && refreshed == first) StreamcDecryptor.invalidate(embed)
-                    return StreamcResolution(first, null, embedHeaders, embed, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
+                    return StreamcResolution(first, null, firstHeaders, firstReferer, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
                 }
-                return when (val secondProbe = probeMediaCandidate(refreshed, embed, embedHeaders, embedOrigin, tryOwnOriginOnAuthFail = true)) {
+                val refreshedHeaders = refreshedResolved?.headers?.takeIf { it.isNotEmpty() } ?: embedHeaders
+                val refreshedReferer = refreshedHeaders["Referer"] ?: embed
+                val refreshedPlaylist = refreshedResolved?.playlistText?.takeIf { isUsableHlsPlaylist(it) }
+                val secondProbe = if (refreshedPlaylist != null) {
+                    val segUrl = extractFirstMediaSegmentUrl(refreshedPlaylist, refreshed)
+                    val segCode = if (segUrl != null) probeFirstSegment(segUrl, refreshedHeaders) else 0
+                    when (segCode) {
+                        401, 403 -> MediaProbeOutcome.AuthDenied(refreshed)
+                        404, 410 -> MediaProbeOutcome.Dead(refreshed)
+                        else -> MediaProbeOutcome.Valid(
+                            StreamcResolution(refreshed, refreshedPlaylist, refreshedHeaders, refreshedReferer, type = ExtractorLinkType.M3U8, verifiedAlive = true)
+                        )
+                    }
+                } else {
+                    probeMediaCandidate(refreshed, refreshedReferer, refreshedHeaders, embedOrigin, tryOwnOriginOnAuthFail = true)
+                }
+                return when (secondProbe) {
                     is MediaProbeOutcome.Valid -> secondProbe.resolution
                     is MediaProbeOutcome.Transient -> secondProbe.resolution
-                    is MediaProbeOutcome.AuthDenied -> StreamcResolution(refreshed, null, embedHeaders, embed, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 1)
+                    is MediaProbeOutcome.AuthDenied -> StreamcResolution(refreshed, null, refreshedHeaders, refreshedReferer, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 1)
                     is MediaProbeOutcome.Dead -> {
                         StreamcDecryptor.invalidate(embed)
-                        StreamcResolution(refreshed, null, embedHeaders, embed, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 2)
+                        StreamcResolution(refreshed, null, refreshedHeaders, refreshedReferer, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 2)
                     }
                 }
             }
