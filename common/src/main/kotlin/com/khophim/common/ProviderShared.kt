@@ -11,6 +11,9 @@ import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.nicehttp.Requests
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -22,9 +25,11 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.ConnectException
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -45,7 +50,6 @@ private val resolution480Regex = Regex("""(?:^|[^a-z0-9])(?:480$RES_END|\d{3,4}x
 private val resolutionSdLabelRegex = Regex("""(?:^|[^a-z0-9])sd(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
 private val resolution360Regex = Regex("""(?:^|[^a-z0-9])(?:360$RES_END|\d{3,4}x360(?:$|[^a-z0-9]))""", RegexOption.IGNORE_CASE)
 
-private val httpOriginRegex = Regex("""^(https?://[^/?#]+)""", RegexOption.IGNORE_CASE)
 private val urlStripHostQueryRegex = Regex("""^(?:https?:)?//[^/?#]+""", RegexOption.IGNORE_CASE)
 private val base64TokenSegmentRegex = Regex("""[A-Za-z0-9_-]{24,}""")
 private val episodeNumberHintRegex = Regex(
@@ -158,18 +162,15 @@ private fun normalizeOrigin(url: String?): String? {
     if (url.isNullOrBlank()) return null
     val trimmed = url.trim()
     val normalized = if (trimmed.startsWith("//")) "https:$trimmed" else trimmed
-    val raw = httpOriginRegex
-        .find(normalized)
-        ?.groupValues?.getOrNull(1)
-        ?.trimEnd('/')
-        ?.lowercase(Locale.ROOT)
-        ?: return null
-    return when {
-        raw.startsWith("https://") && raw.endsWith(":443") -> raw.removeSuffix(":443")
-        raw.startsWith("http://") && raw.endsWith(":80") -> raw.removeSuffix(":80")
-        raw.endsWith(":") -> raw.dropLast(1)
-        else -> raw
-    }
+    val parsed = normalized.toHttpUrlOrNull() ?: return null
+    val scheme = parsed.scheme.lowercase(Locale.ROOT)
+    if (scheme != "http" && scheme != "https") return null
+    val host = parsed.host.lowercase(Locale.ROOT)
+    if (host.isEmpty()) return null
+    val formattedHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+    val defaultPort = if (scheme == "https") 443 else 80
+    val portSuffix = if (parsed.port != defaultPort) ":${parsed.port}" else ""
+    return "$scheme://$formattedHost$portSuffix"
 }
 
 /** Tự động cập nhật domain mới nhất từ `bit.ly` (nếu có) hoặc `domains.json` với khóa 60 giây. */
@@ -196,11 +197,12 @@ class DomainUpdater(
     private fun extractOrigin(url: String?): String? = normalizeOrigin(url)
 
     private fun isValidResolvedOrigin(origin: String?): Boolean {
-        if (origin.isNullOrBlank()) return false
-        val lower = origin.lowercase(Locale.ROOT)
-        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
-        val host = lower.substringAfter("://").substringBefore('/').substringBefore(':')
+        val parsed = origin?.toHttpUrlOrNull() ?: return false
+        val scheme = parsed.scheme.lowercase(Locale.ROOT)
+        if (scheme != "http" && scheme != "https") return false
+        val host = parsed.host.lowercase(Locale.ROOT)
         if (host.isEmpty() || !host.contains('.')) return false
+        if (host == "0.0.0.0" || host.startsWith("127.")) return false
         return shortenerHosts.none { host == it || host.endsWith(".$it") }
     }
 
@@ -219,12 +221,25 @@ class DomainUpdater(
 
             var candidate: String? = null
             if (!shortLinkUrl.isNullOrBlank() && noRedirectClient != null) {
-                val fromShortLink = try {
-                    withContext(Dispatchers.IO) {
-                        val safeClient = if (noRedirectClient.followRedirects || noRedirectClient.followSslRedirects) {
+                val fromShortLink = withContext(Dispatchers.IO) {
+                    try {
+                        val safeClient = if (
+                            noRedirectClient.followRedirects ||
+                            noRedirectClient.followSslRedirects ||
+                            noRedirectClient.callTimeoutMillis == 0 ||
+                            noRedirectClient.callTimeoutMillis > 4_000 ||
+                            noRedirectClient.connectTimeoutMillis > 3_000 ||
+                            noRedirectClient.readTimeoutMillis > 3_000
+                        ) {
+                            val connectMs = noRedirectClient.connectTimeoutMillis.takeIf { it > 0 }?.coerceAtMost(3_000) ?: 3_000
+                            val readMs = noRedirectClient.readTimeoutMillis.takeIf { it > 0 }?.coerceAtMost(3_000) ?: 3_000
+                            val callMs = noRedirectClient.callTimeoutMillis.takeIf { it > 0 }?.coerceAtMost(4_000) ?: 4_000
                             noRedirectClient.newBuilder()
                                 .followRedirects(false)
                                 .followSslRedirects(false)
+                                .connectTimeout(connectMs.toLong(), TimeUnit.MILLISECONDS)
+                                .readTimeout(readMs.toLong(), TimeUnit.MILLISECONDS)
+                                .callTimeout(callMs.toLong(), TimeUnit.MILLISECONDS)
                                 .build()
                         } else {
                             noRedirectClient
@@ -233,20 +248,35 @@ class DomainUpdater(
                             .url(shortLinkUrl)
                             .header("User-Agent", CHROME_UA)
                             .build()
-                        safeClient.newCall(req).execute().use { resp ->
-                            if (resp.code in 300..399) {
-                                extractOrigin(resp.header("Location"))
-                            } else if (resp.isSuccessful) {
-                                extractOrigin(resp.request.url.toString())
-                            } else {
-                                null
-                            }
+                        val call = safeClient.newCall(req)
+                        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                            if (cause != null) call.cancel()
                         }
+                        try {
+                            call.execute().use { resp ->
+                                if (resp.code in 300..399) {
+                                    val loc = resp.header("Location")?.trim()
+                                    val resolvedLoc = if (!loc.isNullOrEmpty()) {
+                                        resp.request.url.resolve(loc)?.toString() ?: loc
+                                    } else {
+                                        null
+                                    }
+                                    extractOrigin(resolvedLoc)
+                                } else if (resp.isSuccessful) {
+                                    extractOrigin(resp.request.url.toString())
+                                } else {
+                                    null
+                                }
+                            }
+                        } finally {
+                            cancelHandle?.dispose()
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        coroutineContext.ensureActive()
+                        null
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    null
                 }
                 if (isValidResolvedOrigin(fromShortLink)) {
                     candidate = fromShortLink
@@ -328,7 +358,11 @@ object StreamcDecryptor {
         RegexOption.IGNORE_CASE
     )
     private val nonMediaPathExtRegex = Regex(
-        """\.(?:m?js|css|html?|php|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|eot)$""",
+        """\.(?:m?js|css|html?|php|json|xml|txt|vtt|srt|ass|wasm|key|bin|map|ts|m4s|mp3|aac|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|eot)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val wrapperPageExtRegex = Regex(
+        """\.(?:html?|json|xml|txt)$""",
         RegexOption.IGNORE_CASE
     )
     private val jwtSegmentRegex = Regex("""(?:^|/)(eyJ[A-Za-z0-9._-]+)""")
@@ -363,7 +397,13 @@ object StreamcDecryptor {
         if (staticAssetExtRegex.containsMatchIn(path)) return false
         if (m3u8PathRegex.containsMatchIn(path)) return true
         if (jwtPathRegex.containsMatchIn(path) && !nonMediaPathExtRegex.containsMatchIn(path)) return true
-        if (path.endsWith("/embed.php", ignoreCase = true)) return false
+        val lowerPath = path.lowercase(Locale.ROOT)
+        if (wrapperPageExtRegex.containsMatchIn(lowerPath) ||
+            lowerPath.endsWith("/embed.php") ||
+            lowerPath.endsWith("/embed") ||
+            lowerPath.endsWith("/player.php") ||
+            lowerPath.endsWith("/player")
+        ) return false
         val qIdx = withoutFrag.indexOf('?')
         if (qIdx in 0 until withoutFrag.lastIndex) {
             val query = withoutFrag.substring(qIdx)
@@ -568,7 +608,9 @@ object StreamcDecryptor {
 
     suspend fun resolve(http: Requests, embedUrl: String, mainUrl: String): String? {
         val cleanEmbed = embedUrl.trim()
-        if (!cleanEmbed.startsWith("http", ignoreCase = true)) return null
+        val parsedEmbed = cleanEmbed.toHttpUrlOrNull() ?: return null
+        val embedScheme = parsedEmbed.scheme.lowercase(Locale.ROOT)
+        if (embedScheme != "http" && embedScheme != "https") return null
         val cleanMain = mainUrl.trim().trimEnd('/')
         val now = System.currentTimeMillis()
         embedCache[cleanEmbed]?.let { entry ->
@@ -586,7 +628,7 @@ object StreamcDecryptor {
             }
             if (isNegativeCached(cleanEmbed, checkNow)) return@withLock null
 
-            val originHost = normalizeOrigin(cleanEmbed) ?: cleanEmbed
+            val originHost = normalizeOrigin(parsedEmbed.toString()) ?: return@withLock null
             val originKey = originHost.lowercase(Locale.ROOT)
             val hasValidMain = cleanMain.startsWith("http://", ignoreCase = true) ||
                 cleanMain.startsWith("https://", ignoreCase = true)
@@ -617,6 +659,7 @@ object StreamcDecryptor {
 
                 var res = ""
                 var lastCode = 0
+                var finalPostUrl = cleanEmbed
                 for (attempt in 0 until 2) {
                     try {
                         val resp = http.post(
@@ -631,8 +674,9 @@ object StreamcDecryptor {
                             timeout = 3L
                         )
                         lastCode = resp.code
+                        if (resp.url.isNotBlank()) finalPostUrl = resp.url.trim()
                         res = resp.text.removePrefix("\uFEFF")
-                        if (resp.code in 200..299 && res.isNotBlank() && res.trimStart().startsWith("{")) break
+                        if (resp.code in 200..299 && res.isNotBlank()) break
                         if (resp.code in 400..499 && resp.code != 408 && resp.code != 429) {
                             if (resp.code == 403 && res.contains("native_unsupported", ignoreCase = true)) {
                                 markHostFlag(nativeUnsupportedHosts, originKey, System.currentTimeMillis(), NATIVE_UNSUPPORTED_TTL_MS)
@@ -643,12 +687,17 @@ object StreamcDecryptor {
                         }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (_: Exception) {
-                        if (attempt == 1) throw Exception("streamc bootstrap failed")
+                    } catch (e: Exception) {
+                        if (attempt == 1 || e is ConnectException) break
+                    }
+                    if (attempt == 0) {
+                        delay(if (lastCode == 429) 400L else 150L)
                     }
                 }
 
                 val trimmedRes = res.trimStart()
+                val finalOrigin = normalizeOrigin(finalPostUrl) ?: originHost
+                val finalBaseUrl = if (finalPostUrl.toHttpUrlOrNull() != null) finalPostUrl else cleanEmbed
                 if (lastCode !in 200..299 || !trimmedRes.startsWith("{")) {
                     null
                 } else {
@@ -657,36 +706,61 @@ object StreamcDecryptor {
                         val ivHex = envelope.str("iv").orEmpty()
                         val dataB64 = envelope.str("data").orEmpty()
                         if (ivHex.isNotEmpty() && ivHex.length % 2 == 0 && dataB64.isNotEmpty()) {
-                            val aad = "stream-bootstrap-v1\n$cleanEmbed".toByteArray(Charsets.UTF_8)
-                            val key = MessageDigest.getInstance("SHA-256").digest(aad)
-                            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                            cipher.init(
-                                Cipher.DECRYPT_MODE,
-                                SecretKeySpec(key, "AES"),
-                                GCMParameterSpec(128, hexToBytes(ivHex))
-                            )
-                            cipher.updateAAD(aad)
-                            val decryptedJson = JSONObject(
-                                String(cipher.doFinal(decodeBase64Bytes(dataB64)), Charsets.UTF_8)
-                            )
-                            val rawPlaylist = decryptedJson.optJSONObject("preissued")?.let {
-                                it.str("playlist") ?: it.str("url") ?: it.str("hls")
-                            } ?: decryptedJson.str("playlist")
-                            val playlist = rawPlaylist
-                                ?.let { resolveStreamUrl(it, cleanEmbed, originHost) }
-                                ?.takeIf {
-                                    it.startsWith("http://", ignoreCase = true) ||
-                                        it.startsWith("https://", ignoreCase = true)
+                            val ivBytes = hexToBytes(ivHex)
+                            val cipherBytes = decodeBase64Bytes(dataB64)
+                            if (ivBytes.isEmpty() || cipherBytes.isEmpty()) {
+                                definitiveFailure = true
+                                null
+                            } else {
+                                val decryptedText = try {
+                                    val aad = "stream-bootstrap-v1\n$cleanEmbed".toByteArray(Charsets.UTF_8)
+                                    val key = MessageDigest.getInstance("SHA-256").digest(aad)
+                                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                                    cipher.init(
+                                        Cipher.DECRYPT_MODE,
+                                        SecretKeySpec(key, "AES"),
+                                        GCMParameterSpec(128, ivBytes)
+                                    )
+                                    cipher.updateAAD(aad)
+                                    String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+                                } catch (e: Exception) {
+                                    if (finalBaseUrl != cleanEmbed) {
+                                        val aad2 = "stream-bootstrap-v1\n$finalBaseUrl".toByteArray(Charsets.UTF_8)
+                                        val key2 = MessageDigest.getInstance("SHA-256").digest(aad2)
+                                        val cipher2 = Cipher.getInstance("AES/GCM/NoPadding")
+                                        cipher2.init(
+                                            Cipher.DECRYPT_MODE,
+                                            SecretKeySpec(key2, "AES"),
+                                            GCMParameterSpec(128, ivBytes)
+                                        )
+                                        cipher2.updateAAD(aad2)
+                                        String(cipher2.doFinal(cipherBytes), Charsets.UTF_8)
+                                    } else {
+                                        throw e
+                                    }
                                 }
-                            if (playlist == null) {
-                                val hasBootstrapTokens = decryptedJson.has("bootstrap") ||
-                                    decryptedJson.has("bootstrapRefresh") ||
-                                    decryptedJson.has("bootstrap_refresh")
-                                if (!hasBootstrapTokens) {
-                                    definitiveFailure = true
+                                val decryptedJson = JSONObject(decryptedText)
+                                val rawPlaylist = decryptedJson.optJSONObject("preissued")?.let {
+                                    it.str("playlist") ?: it.str("url") ?: it.str("hls")
+                                } ?: decryptedJson.str("playlist")
+                                val playlist = rawPlaylist
+                                    ?.let { resolveStreamUrl(it, finalBaseUrl, finalOrigin) }
+                                    ?.takeIf {
+                                        (it.startsWith("http://", ignoreCase = true) ||
+                                            it.startsWith("https://", ignoreCase = true)) &&
+                                            !it.equals(cleanEmbed, ignoreCase = true) &&
+                                            !it.equals(finalBaseUrl, ignoreCase = true)
+                                    }
+                                if (playlist == null) {
+                                    val hasBootstrapTokens = decryptedJson.has("bootstrap") ||
+                                        decryptedJson.has("bootstrapRefresh") ||
+                                        decryptedJson.has("bootstrap_refresh")
+                                    if (!hasBootstrapTokens) {
+                                        definitiveFailure = true
+                                    }
                                 }
+                                playlist
                             }
-                            playlist
                         } else {
                             definitiveFailure = true
                             null
@@ -695,8 +769,8 @@ object StreamcDecryptor {
                         val directPlaylist = (envelope.optJSONObject("preissued")?.let {
                             it.str("playlist") ?: it.str("url") ?: it.str("hls")
                         } ?: envelope.str("playlist"))
-                            ?.let { resolveStreamUrl(it, cleanEmbed, originHost) }
-                            ?.takeIf { isMatchedStreamUrl(it, cleanEmbed) }
+                            ?.let { resolveStreamUrl(it, finalBaseUrl, finalOrigin) }
+                            ?.takeIf { isMatchedStreamUrl(it, cleanEmbed) && !it.equals(finalBaseUrl, ignoreCase = true) }
                         if (directPlaylist == null) {
                             definitiveFailure = true
                         }
@@ -782,7 +856,7 @@ object StreamcDecryptor {
                         maxSize = MAX_CACHE,
                         dropCount = 30,
                         timestampOf = { it.timestamp },
-                        isExpired = { cur, entry -> cur - entry.timestamp >= entry.ttlMs }
+                        isExpired = { cur, entry -> cur < entry.timestamp || cur - entry.timestamp >= entry.ttlMs }
                     )
                     embedCache[cleanEmbed] = CacheEntry(storeNow, resolved, ttlMs)
                 }
@@ -889,7 +963,7 @@ object AnimeMappingHelper {
         val now = System.currentTimeMillis()
         cache[tmdbId]?.let { entry ->
             val ttl = if (entry.isEmpty) EMPTY_CACHE_TTL_MS else CACHE_TTL_MS
-            if (now - entry.timestamp < ttl) return entry.ids
+            if (now >= entry.timestamp && now - entry.timestamp < ttl) return entry.ids
             cache.remove(tmdbId, entry)
         }
 
@@ -897,7 +971,7 @@ object AnimeMappingHelper {
             val checkNow = System.currentTimeMillis()
             cache[tmdbId]?.let { entry ->
                 val ttl = if (entry.isEmpty) EMPTY_CACHE_TTL_MS else CACHE_TTL_MS
-                if (checkNow - entry.timestamp < ttl) return@withLock entry.ids
+                if (checkNow >= entry.timestamp && checkNow - entry.timestamp < ttl) return@withLock entry.ids
                 cache.remove(tmdbId, entry)
             }
 
@@ -936,7 +1010,7 @@ object AnimeMappingHelper {
                     timestampOf = { it.timestamp },
                     isExpired = { cur, entry ->
                         val ttl = if (entry.isEmpty) EMPTY_CACHE_TTL_MS else CACHE_TTL_MS
-                        cur - entry.timestamp >= ttl
+                        cur < entry.timestamp || cur - entry.timestamp >= ttl
                     }
                 )
                 cache[tmdbId] = CacheEntry(System.currentTimeMillis(), resolved, isEmpty = !found)
@@ -1033,7 +1107,9 @@ object PageDeduplicator {
         state.lastAccessAt = now
 
         synchronized(state) {
-            val concurrentPage1 = page <= 1 && (now - state.lastHighPageAt) < CONCURRENT_PAGE1_WINDOW_MS
+            val concurrentPage1 = page <= 1 &&
+                now >= state.lastHighPageAt &&
+                (now - state.lastHighPageAt) < CONCURRENT_PAGE1_WINDOW_MS
             if (page <= 1 && !concurrentPage1) {
                 state.pageMap.clear()
             } else if (page > 1) {

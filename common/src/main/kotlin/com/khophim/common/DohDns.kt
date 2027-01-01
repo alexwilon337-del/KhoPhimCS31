@@ -127,7 +127,7 @@ object DohDns : Dns {
     // Tách pool DoH riêng để các cuộc gọi getaddrinfo hệ thống bị treo không làm nghẽn DoH HTTPS
     private val dohPool = ThreadPoolExecutor(
         0,
-        8,
+        16,
         30L,
         TimeUnit.SECONDS,
         SynchronousQueue(),
@@ -214,6 +214,7 @@ object DohDns : Dns {
         for (i in 0 until len) {
             val c = host[i]
             if (c in '0'..'9') {
+                if (digits == 1 && value == 0) return false
                 value = value * 10 + (c - '0')
                 digits++
                 if (digits > 3 || value > 255) return false
@@ -446,6 +447,9 @@ object DohDns : Dns {
         }
     }
 
+    private fun isUsableResolvedAddr(addr: InetAddress): Boolean =
+        !addr.isLoopbackAddress && !addr.isAnyLocalAddress && !addr.isMulticastAddress
+
     private fun lookupAsLeader(
         hostname: String,
         hostKey: String,
@@ -458,45 +462,56 @@ object DohDns : Dns {
             emptyList()
         } else {
             awaitLookup(sysFut, SYSTEM_DNS_FAST_WAIT_MS)
-                .filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
+                .filter(::isUsableResolvedAddr)
+        }
+        if (Thread.currentThread().isInterrupted) {
+            throw UnknownHostException("DNS lookup interrupted for \"$hostname\"")
         }
 
         val fastIpv4 = fastSys.filterIsInstance<Inet4Address>()
-        if (fastIpv4.isNotEmpty()) {
-            val storeNow = System.currentTimeMillis()
-            putCache(hostKey, storeNow, fastIpv4)
+        val fastNow = System.currentTimeMillis()
+        val fastHasHealthy = fastIpv4.any { !isDemoted(hostKey, it, fastNow) }
+        if (fastIpv4.isNotEmpty() && fastHasHealthy) {
+            putCache(hostKey, fastNow, fastIpv4)
             // Nếu DNS hệ thống chỉ trả về 1 IP, làm giàu thêm danh sách IP từ DoH ở nền để sẵn sàng dự phòng khi IP đầu chậm
             if (fastIpv4.size == 1 && !allCachedDemoted) {
                 scheduleBackgroundRefresh(hostname, hostKey, fastIpv4)
             }
-            return prioritizeHealthy(hostKey, fastIpv4, storeNow)
+            return prioritizeHealthy(hostKey, fastIpv4, fastNow)
         }
 
-        // System DNS chậm hoặc toàn bộ IP cache bị demote: đua song song system DNS (nếu chưa xong) với DoH 1.1.1.1 & 8.8.8.8
-        val (raced, dohCleanEmpty) = raceSystemAndDoh(hostname, sysFut)
+        // System DNS chậm hoặc toàn bộ IP trả về/cache đều đang bị demote: đua song song system DNS (nếu chưa xong) với DoH 1.1.1.1 & 8.8.8.8
+        val preferHealthy = allCachedDemoted || fastIpv4.isNotEmpty()
+        val (raced, dohCleanEmpty) = raceSystemAndDoh(hostname, sysFut, hostKey, preferHealthy)
+        if (Thread.currentThread().isInterrupted && raced.isEmpty()) {
+            throw UnknownHostException("DNS lookup interrupted for \"$hostname\"")
+        }
         if (raced.isNotEmpty()) {
             val baseList = cachedEntry?.second.orEmpty()
             val merged = mergeIpv4First(raced, baseList)
             val storeNow = System.currentTimeMillis()
             putCache(hostKey, storeNow, merged)
-            if (allCachedDemoted && merged.all { isDemoted(hostKey, it, storeNow) } && sysFut != null && sysFut.isDone) {
+            if (preferHealthy && merged.all { isDemoted(hostKey, it, storeNow) } && sysFut != null && sysFut.isDone) {
                 val sysV6 = awaitLookup(sysFut, 0L)
-                    .filter { it !is Inet4Address && !it.isLoopbackAddress && !it.isAnyLocalAddress }
+                    .filter { it !is Inet4Address && isUsableResolvedAddr(it) }
                 if (sysV6.isNotEmpty()) {
                     return prioritizeHealthy(hostKey, merged + sysV6, storeNow)
                 }
             }
             return prioritizeHealthy(hostKey, merged, storeNow)
         }
+        if (Thread.currentThread().isInterrupted) {
+            throw UnknownHostException("DNS lookup interrupted for \"$hostname\"")
+        }
 
         val lateSys = fastSys.ifEmpty {
-            awaitLookup(sysFut, 50L).filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
+            awaitLookup(sysFut, 50L).filter(::isUsableResolvedAddr)
         }
         if (lateSys.isNotEmpty()) {
             val preferred = lateSys.filterIsInstance<Inet4Address>().ifEmpty { lateSys }
             val storeNow = System.currentTimeMillis()
             putCache(hostKey, storeNow, preferred)
-            if (allCachedDemoted && preferred.all { isDemoted(hostKey, it, storeNow) }) {
+            if (preferHealthy && preferred.all { isDemoted(hostKey, it, storeNow) }) {
                 val sysV6 = lateSys.filter { it !is Inet4Address }
                 if (sysV6.isNotEmpty()) {
                     return prioritizeHealthy(hostKey, preferred + sysV6, storeNow)
@@ -504,12 +519,15 @@ object DohDns : Dns {
             }
             return prioritizeHealthy(hostKey, preferred, storeNow)
         }
+        if (Thread.currentThread().isInterrupted) {
+            throw UnknownHostException("DNS lookup interrupted for \"$hostname\"")
+        }
 
         val appFallback = runCatching {
             val fallback = upstreamFallbackDns
             if (fallback != null && fallback !== this && fallback !== Dns.SYSTEM) fallback.lookup(hostname) else null
         }.getOrNull()
-            ?.filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
+            ?.filter(::isUsableResolvedAddr)
             .orEmpty()
         if (appFallback.isNotEmpty()) {
             val preferred = appFallback.filterIsInstance<Inet4Address>().ifEmpty { appFallback }
@@ -592,15 +610,36 @@ object DohDns : Dns {
     private fun fetchDohEndpoint(
         endpoint: DohEndpoint,
         encodedHost: String,
-        raceDone: AtomicBoolean
+        raceDone: AtomicBoolean,
+        activeCalls: MutableList<Call>? = null
     ): DohFetchOutcome {
+        if (shouldIgnoreDohFailure(raceDone)) {
+            return DohFetchOutcome(emptyList(), cleanAnswer = false)
+        }
         val url = "${endpoint.urlPrefix}$encodedHost&type=A"
+        var call: Call? = null
         return try {
             val req = Request.Builder()
                 .url(url)
                 .header("Accept", "application/dns-json")
                 .build()
-            dohQueryClient.newCall(req).execute().use { resp ->
+            val created = dohQueryClient.newCall(req)
+            call = created
+            if (activeCalls != null) {
+                var aborted = false
+                synchronized(activeCalls) {
+                    if (raceDone.get()) {
+                        aborted = true
+                    } else {
+                        activeCalls.add(created)
+                    }
+                }
+                if (aborted) {
+                    created.cancel()
+                    return DohFetchOutcome(emptyList(), cleanAnswer = false)
+                }
+            }
+            created.execute().use { resp ->
                 if (!resp.isSuccessful) {
                     if (!shouldIgnoreDohFailure(raceDone)) {
                         endpoint.health.recordFailure(System.currentTimeMillis())
@@ -617,7 +656,7 @@ object DohDns : Dns {
                 }
                 val json = JSONObject(body)
                 val status = json.optInt("Status", 0)
-                if (status == 2) { // SERVFAIL
+                if (status != 0 && status != 3) { // SERVFAIL / FORMERR / NOTIMP / REFUSED
                     if (!shouldIgnoreDohFailure(raceDone)) {
                         endpoint.health.recordFailure(System.currentTimeMillis())
                     }
@@ -633,7 +672,7 @@ object DohDns : Dns {
                         val ip = ans.optString("data").trim()
                         if (isValidIpv4Literal(ip)) {
                             runCatching { InetAddress.getByName(ip) }.getOrNull()
-                                ?.takeIf { it is Inet4Address && !it.isLoopbackAddress && !it.isAnyLocalAddress }
+                                ?.takeIf { it is Inet4Address && isUsableResolvedAddr(it) }
                                 ?.let { addrs.add(it) }
                         }
                     }
@@ -642,20 +681,30 @@ object DohDns : Dns {
             }
         } catch (_: Exception) {
             // Không mở circuit breaker cho endpoint thua cuộc bị race cancel/interrupt
-            if (!shouldIgnoreDohFailure(raceDone)) {
+            if (!shouldIgnoreDohFailure(raceDone) && call?.isCanceled() != true) {
                 endpoint.health.recordFailure(System.currentTimeMillis())
             }
             DohFetchOutcome(emptyList(), cleanAnswer = false)
+        } finally {
+            if (activeCalls != null && call != null) {
+                synchronized(activeCalls) { activeCalls.remove(call) }
+            }
         }
     }
 
     private fun raceSystemAndDoh(
         hostname: String,
-        sysFut: java.util.concurrent.Future<List<InetAddress>>?
+        sysFut: java.util.concurrent.Future<List<InetAddress>>?,
+        hostKey: String,
+        preferHealthy: Boolean
     ): Pair<List<InetAddress>, Boolean> {
+        if (Thread.currentThread().isInterrupted) {
+            return emptyList<InetAddress>() to false
+        }
         val encoded = URLEncoder.encode(hostname, "UTF-8")
         val endpoints = selectDohEndpoints(System.currentTimeMillis())
         val futs = ArrayList<java.util.concurrent.Future<DohFetchOutcome>>(endpoints.size)
+        val activeCalls = ArrayList<Call>(endpoints.size)
         val raceDone = AtomicBoolean(false)
         var sawCleanAnswer = false
         var sysChecked = (sysFut == null)
@@ -663,20 +712,29 @@ object DohDns : Dns {
             val ecs = ExecutorCompletionService<DohFetchOutcome>(dohPool)
             for (ep in endpoints) {
                 runCatching {
-                    futs.add(ecs.submit(java.util.concurrent.Callable { fetchDohEndpoint(ep, encoded, raceDone) }))
+                    futs.add(ecs.submit(java.util.concurrent.Callable { fetchDohEndpoint(ep, encoded, raceDone, activeCalls) }))
                 }
             }
             val deadline = System.currentTimeMillis() + DOH_RACE_DEADLINE_MS
+            var fallbackDemotedV4: List<InetAddress> = emptyList()
             var fallbackV6: List<InetAddress> = emptyList()
             var completedDoh = 0
             while (completedDoh < futs.size || !sysChecked) {
                 if (!sysChecked && sysFut != null && sysFut.isDone) {
                     sysChecked = true
                     val sysAddrs = awaitLookup(sysFut, 0L)
-                        .filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
+                        .filter(::isUsableResolvedAddr)
                     val v4 = sysAddrs.filterIsInstance<Inet4Address>()
-                    if (v4.isNotEmpty()) return v4 to true
-                    if (fallbackV6.isEmpty() && sysAddrs.isNotEmpty()) fallbackV6 = sysAddrs
+                    if (v4.isNotEmpty()) {
+                        val checkNow = System.currentTimeMillis()
+                        if (!preferHealthy || v4.any { !isDemoted(hostKey, it, checkNow) }) {
+                            return v4 to true
+                        }
+                        if (fallbackDemotedV4.isEmpty()) fallbackDemotedV4 = v4
+                    }
+                    if (fallbackV6.isEmpty() && sysAddrs.any { it !is Inet4Address }) {
+                        fallbackV6 = sysAddrs.filter { it !is Inet4Address }
+                    }
                 }
                 val remain = deadline - System.currentTimeMillis()
                 if (remain <= 0L) break
@@ -687,19 +745,35 @@ object DohDns : Dns {
                     val outcome = runCatching { fut.get() }.getOrNull() ?: continue
                     if (outcome.cleanAnswer) sawCleanAnswer = true
                     val v4 = outcome.addrs.filterIsInstance<Inet4Address>()
-                    if (v4.isNotEmpty()) return v4 to true
-                    if (fallbackV6.isEmpty() && outcome.addrs.isNotEmpty()) fallbackV6 = outcome.addrs
+                    if (v4.isNotEmpty()) {
+                        val checkNow = System.currentTimeMillis()
+                        if (!preferHealthy || v4.any { !isDemoted(hostKey, it, checkNow) }) {
+                            return v4 to true
+                        }
+                        if (fallbackDemotedV4.isEmpty()) fallbackDemotedV4 = v4
+                    }
+                    if (fallbackV6.isEmpty() && outcome.addrs.any { it !is Inet4Address }) {
+                        fallbackV6 = outcome.addrs.filter { it !is Inet4Address }
+                    }
                 } else {
                     val sysAddrs = awaitLookup(sysFut, remain)
-                        .filter { !it.isLoopbackAddress && !it.isAnyLocalAddress }
+                        .filter(::isUsableResolvedAddr)
                     sysChecked = true
                     val v4 = sysAddrs.filterIsInstance<Inet4Address>()
-                    if (v4.isNotEmpty()) return v4 to true
-                    if (fallbackV6.isEmpty() && sysAddrs.isNotEmpty()) fallbackV6 = sysAddrs
+                    if (v4.isNotEmpty()) {
+                        val checkNow = System.currentTimeMillis()
+                        if (!preferHealthy || v4.any { !isDemoted(hostKey, it, checkNow) }) {
+                            return v4 to true
+                        }
+                        if (fallbackDemotedV4.isEmpty()) fallbackDemotedV4 = v4
+                    }
+                    if (fallbackV6.isEmpty() && sysAddrs.any { it !is Inet4Address }) {
+                        fallbackV6 = sysAddrs.filter { it !is Inet4Address }
+                    }
                     break
                 }
             }
-            fallbackV6 to sawCleanAnswer
+            if (fallbackDemotedV4.isNotEmpty()) fallbackDemotedV4 to true else fallbackV6 to sawCleanAnswer
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             emptyList<InetAddress>() to sawCleanAnswer
@@ -707,6 +781,14 @@ object DohDns : Dns {
             emptyList<InetAddress>() to sawCleanAnswer
         } finally {
             raceDone.set(true)
+            val toCancel = synchronized(activeCalls) {
+                val copy = ArrayList(activeCalls)
+                activeCalls.clear()
+                copy
+            }
+            for (c in toCancel) {
+                runCatching { c.cancel() }
+            }
             for (f in futs) {
                 if (!f.isDone) f.cancel(true)
             }

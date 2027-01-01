@@ -84,6 +84,7 @@ class KKAnimeProvider : MainAPI() {
             "phim_ngan" to 11
         )
         private val STREAM_INF_RES_REGEX = Regex("""RESOLUTION=(\d+)x(\d+)""", RegexOption.IGNORE_CASE)
+        private val STREAM_INF_BW_REGEX = Regex("""(?:^|[,:\s])BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
         private val EMBED_DIRECT_PARAMS = listOf("url", "file", "src", "link", "m3u8")
         private val VIDEO_EXTENSIONS = listOf(".mp4", ".mkv", ".webm", ".m4v", ".mov", ".avi", ".flv")
         private val MEDIA_EXTENSIONS = listOf(".m3u8", ".mpd") + VIDEO_EXTENSIONS
@@ -215,9 +216,11 @@ class KKAnimeProvider : MainAPI() {
 
     private fun originOf(url: String): String {
         val httpUrl = url.toHttpUrlOrNull() ?: return mainUrl.trimEnd('/')
+        val host = httpUrl.host.lowercase(Locale.ROOT)
+        val formattedHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
         val defaultPort = if (httpUrl.scheme.equals("https", ignoreCase = true)) 443 else 80
         val portSuffix = if (httpUrl.port != defaultPort) ":${httpUrl.port}" else ""
-        return "${httpUrl.scheme}://${httpUrl.host}$portSuffix"
+        return "${httpUrl.scheme.lowercase(Locale.ROOT)}://$formattedHost$portSuffix"
     }
 
     private fun normalizeStreamUrl(raw: String?, baseUrl: String): String? {
@@ -422,7 +425,7 @@ class KKAnimeProvider : MainAPI() {
                     looksLikeApiPayload &&
                     finalHttpUrl.host.contains('.') &&
                     !finalHttpUrl.host.equals(reqHttpUrl.host, ignoreCase = true) &&
-                    finalHttpUrl.encodedPath.equals(reqHttpUrl.encodedPath, ignoreCase = true) &&
+                    finalHttpUrl.encodedPath.trimEnd('/').equals(reqHttpUrl.encodedPath.trimEnd('/'), ignoreCase = true) &&
                     (finalHttpUrl.scheme.equals("https", ignoreCase = true) ||
                         finalHttpUrl.scheme.equals("http", ignoreCase = true))
                 ) {
@@ -978,8 +981,8 @@ class KKAnimeProvider : MainAPI() {
                 return MediaReadResult(playlistText = null, detectedType = binType)
             }
         }
-        val headText = String(buffer, 0, headLen, Charsets.UTF_8).removePrefix("\uFEFF")
-        val trimmedHead = headText.trimStart()
+        val headText = String(buffer, 0, headLen, Charsets.UTF_8)
+        val trimmedHead = headText.trimStart { it.isWhitespace() || it == '\uFEFF' }
         if (!trimmedHead.startsWith("#EXTM3U", ignoreCase = true)) {
             if (trimmedHead.contains("<MPD", ignoreCase = true)) {
                 return MediaReadResult(playlistText = null, detectedType = ExtractorLinkType.DASH)
@@ -1100,6 +1103,42 @@ class KKAnimeProvider : MainAPI() {
         return mapFallback
     }
 
+    private fun extractBestVariantUrl(playlistText: String, baseUrlStr: String): String? {
+        if (!playlistText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) return null
+        val baseUrl = baseUrlStr.toHttpUrlOrNull() ?: return null
+        var bestUrl: String? = null
+        var bestArea = -1L
+        var bestBw = -1L
+        var pendingArea = -1L
+        var pendingBw = -1L
+        var expectVariant = false
+        for (rawLine in playlistText.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#")) {
+                if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                    val resMatch = STREAM_INF_RES_REGEX.find(line)
+                    val w = resMatch?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                    val h = resMatch?.groupValues?.getOrNull(2)?.toLongOrNull() ?: 0L
+                    pendingArea = w * h
+                    pendingBw = STREAM_INF_BW_REGEX.find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                    expectVariant = true
+                }
+                continue
+            }
+            if (expectVariant) {
+                expectVariant = false
+                val resolved = baseUrl.resolve(line)?.toString() ?: continue
+                if (bestUrl == null || pendingArea > bestArea || (pendingArea == bestArea && pendingBw > bestBw)) {
+                    bestUrl = resolved
+                    bestArea = pendingArea
+                    bestBw = pendingBw
+                }
+            }
+        }
+        return bestUrl
+    }
+
     private suspend fun probeFirstSegment(segUrl: String, headers: Map<String, String>): Int =
         withContext(Dispatchers.IO) {
             val reqBuilder = Request.Builder()
@@ -1130,7 +1169,8 @@ class KKAnimeProvider : MainAPI() {
                             if (read <= 0) return@use 404
                             val isTextLike = contentType.contains("text/html") ||
                                 contentType.contains("application/json") ||
-                                contentType.contains("text/plain")
+                                contentType.contains("text/plain") ||
+                                contentType.contains("xml")
                             if (isTextLike) {
                                 val head = String(buf, 0, read, Charsets.UTF_8).trimStart()
                                 if (contentType.contains("text/html") || head.startsWith("<") || head.startsWith("{")) {
@@ -1210,7 +1250,48 @@ class KKAnimeProvider : MainAPI() {
                 if (read != null && read.detectedType != null) {
                     val playlist = if (read.detectedType == ExtractorLinkType.M3U8) read.playlistText else null
                     if (playlist != null) {
-                        val firstSeg = extractFirstMediaSegmentUrl(playlist, safeFinal)
+                        var firstSeg = extractFirstMediaSegmentUrl(playlist, safeFinal)
+                        if (firstSeg == null && playlist.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                            val variantUrl = extractBestVariantUrl(playlist, safeFinal)
+                            if (variantUrl != null) {
+                                val varResp = try {
+                                    probePlaylistForStreamc(variantUrl, reqHdr)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                if (varResp != null) {
+                                    if (varResp.code == 401 || varResp.code == 403) {
+                                        sawAuthFail = true
+                                        lastCode = varResp.code
+                                        continue
+                                    }
+                                    if (varResp.code == 404 || varResp.code == 410) {
+                                        lastCode = varResp.code
+                                        if (!sawAuthFail) {
+                                            return MediaProbeOutcome.Dead(candidateUrl)
+                                        }
+                                        continue
+                                    }
+                                    if (varResp.code in 200..299) {
+                                        val varRead = varResp.readResult
+                                        if (varRead?.isInvalidBody == true) {
+                                            lastRead = varRead
+                                            if (sawAuthFail || idx < attempts.lastIndex) {
+                                                continue
+                                            }
+                                            return MediaProbeOutcome.Dead(candidateUrl)
+                                        }
+                                        val varPlaylist = varRead?.playlistText
+                                        if (varPlaylist != null) {
+                                            val varFinal = normalizeStreamUrl(varResp.finalUrl, fallbackOrigin) ?: variantUrl
+                                            firstSeg = extractFirstMediaSegmentUrl(varPlaylist, varFinal)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if (firstSeg != null) {
                             val segCode = probeFirstSegment(firstSeg, reqHdr)
                             if (segCode == 401 || segCode == 403) {
@@ -1238,7 +1319,7 @@ class KKAnimeProvider : MainAPI() {
                         )
                     )
                 }
-                if (sawAuthFail) {
+                if (sawAuthFail || (read?.isInvalidBody == true && idx < attempts.lastIndex)) {
                     continue
                 }
                 return MediaProbeOutcome.Dead(candidateUrl)
@@ -1285,6 +1366,7 @@ class KKAnimeProvider : MainAPI() {
                 val firstState = if (firstProbe is MediaProbeOutcome.AuthDenied) 1 else 2
                 // Chỉ invalidate và chạy lại nếu URL đầu lấy từ cache cũ; tránh mở lại WebView 2 lần cho link vừa lấy
                 if (!wasCached) {
+                    if (firstState == 2) StreamcDecryptor.invalidate(embed)
                     return StreamcResolution(first, null, embedHeaders, embed, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
                 }
                 StreamcDecryptor.invalidate(embed)
@@ -1297,13 +1379,17 @@ class KKAnimeProvider : MainAPI() {
                 }
                 val refreshed = normalizeStreamUrl(rawRefreshed, embedOrigin)
                 if (refreshed == null || refreshed == first) {
+                    if (firstState == 2 && refreshed == first) StreamcDecryptor.invalidate(embed)
                     return StreamcResolution(first, null, embedHeaders, embed, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
                 }
                 return when (val secondProbe = probeMediaCandidate(refreshed, embed, embedHeaders, embedOrigin, tryOwnOriginOnAuthFail = true)) {
                     is MediaProbeOutcome.Valid -> secondProbe.resolution
                     is MediaProbeOutcome.Transient -> secondProbe.resolution
                     is MediaProbeOutcome.AuthDenied -> StreamcResolution(refreshed, null, embedHeaders, embed, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 1)
-                    is MediaProbeOutcome.Dead -> StreamcResolution(refreshed, null, embedHeaders, embed, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 2)
+                    is MediaProbeOutcome.Dead -> {
+                        StreamcDecryptor.invalidate(embed)
+                        StreamcResolution(refreshed, null, embedHeaders, embed, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 2)
+                    }
                 }
             }
         }
@@ -1488,7 +1574,8 @@ class KKAnimeProvider : MainAPI() {
                 when (outcome) {
                     is MediaProbeOutcome.Valid -> {
                         val res = outcome.resolution
-                        val effQ = maxOf(candidate.qHint, parsePlaylistMaxQuality(res.prefetchedPlaylist))
+                        val parsedPlaylistQ = parsePlaylistMaxQuality(res.prefetchedPlaylist)
+                        val effQ = if (parsedPlaylistQ > 0) parsedPlaylistQ else candidate.qHint
                         verifiedLinks.add(
                             candidate.copy(
                                 streamUrl = res.url,
@@ -1533,10 +1620,8 @@ class KKAnimeProvider : MainAPI() {
                 .amap { (embedUrl, srvName) ->
                     streamcSem.withPermit {
                         val res = resolveStreamcWithRetry(embedUrl) ?: return@withPermit null
-                        val effQ = maxOf(
-                            safeResolutionHint(srvName, res.url),
-                            parsePlaylistMaxQuality(res.prefetchedPlaylist)
-                        )
+                        val parsedPlaylistQ = parsePlaylistMaxQuality(res.prefetchedPlaylist)
+                        val effQ = if (parsedPlaylistQ > 0) parsedPlaylistQ else safeResolutionHint(srvName, res.url)
                         res.probeState to ResolvedLink(
                             label = "$name • ${srvName.ifBlank { "StreamC" }}",
                             streamUrl = res.url,
@@ -1560,8 +1645,8 @@ class KKAnimeProvider : MainAPI() {
         }
 
         val sortedLinks = verifiedLinks.sortedWith(
-            compareByDescending<ResolvedLink> { resolutionSortRank(it.qHint) }
-                .thenByDescending { if (it.verifiedAlive) 1 else 0 }
+            compareByDescending<ResolvedLink> { if (it.verifiedAlive) 1 else 0 }
+                .thenByDescending { resolutionSortRank(it.qHint) }
                 .thenByDescending { if (it.prefetchedPlaylist != null) 1 else 0 }
         )
         val seenUrls = HashSet<String>(sortedLinks.size)
@@ -1660,7 +1745,7 @@ class KKAnimeProvider : MainAPI() {
 
         // Last resort 1: if zero working/transient/extractor links succeeded, emit 401/403 links
         if (!found && !emittedAny.get() && authDeniedDirect.isNotEmpty()) {
-            for (resolved in authDeniedDirect.sortedByDescending { resolutionSortRank(it.qHint) }) {
+            for (resolved in authDeniedDirect.sortedByDescending { resolutionSortRank(it.qHint) }.distinctBy { it.streamUrl }) {
                 val isM3u8 = resolved.type == ExtractorLinkType.M3U8
                 val playUrl = if (isCasting || !isM3u8) {
                     resolved.streamUrl
