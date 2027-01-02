@@ -541,6 +541,22 @@ class YanHH3DProvider : MainAPI() {
                 specialTypeOrder = 0
             )
         }
+        val redundant = target.values.filter { entry ->
+            val num = entry.baseNum
+            entry.isSpecial &&
+                entry.specialTypeKey == "ova" &&
+                num != null &&
+                num > 0 &&
+                entry.subFraction == 0 &&
+                !entry.hasSubtitle &&
+                entry.numBeforeKeyword &&
+                maxRegularEp > 0 &&
+                num < maxRegularEp &&
+                target.containsKey("ep:$num")
+        }
+        for (entry in redundant) {
+            target.remove(entry.key)
+        }
     }
 
     override suspend fun load(url: String): LoadResponse? {
@@ -621,14 +637,34 @@ class YanHH3DProvider : MainAPI() {
                 val isWatchUrlSub = watchUrl.contains("/sever2/", ignoreCase = true) ||
                     watchDoc.select("a.btn-play.active").any { it.text().contains("vietsub", ignoreCase = true) }
 
-                for (epEl in watchDoc.select("#episodes-content a.ep-item")) {
+                val epEls = watchDoc.select("#episodes-content a.ep-item")
+                var hasSever2Ep = false
+                var hasNonSever2Ep = false
+                for (el in epEls) {
+                    val rawHref = el.attr("href")
+                    if (!isValidHref(rawHref)) continue
+                    if (rawHref.contains("/sever2/", ignoreCase = true)) {
+                        hasSever2Ep = true
+                    } else {
+                        hasNonSever2Ep = true
+                    }
+                    if (hasSever2Ep && hasNonSever2Ep) break
+                }
+                val hasMixedServerLinks = hasSever2Ep && hasNonSever2Ep
+
+                for (epEl in epEls) {
                     val rawEpHref = epEl.attr("href").takeIf { isValidHref(it) } ?: continue
                     val epUrl = fixUrlNull(normalizeDomainUrl(rawEpHref)) ?: continue
                     if (trailerOnlyUrls.contains(epUrl.trimEnd('/'))) continue
                     val epOrderText = epEl.selectFirst(".ssli-order")?.text()?.trim()?.ifBlank { null }
                         ?: epEl.attr("title").trim()
                     if (trailerEpLabelRegex.containsMatchIn(epOrderText) || epUrl.contains("trailer", true)) continue
-                    val isSub = epUrl.contains("/sever2/", ignoreCase = true) || isWatchUrlSub
+                    // Trang xem /sever2/ chứa cả 2 danh sách tập Dub & Sub, nên không ép link không có /sever2/ vào subMap
+                    val isSub = when {
+                        epUrl.contains("/sever2/", ignoreCase = true) -> true
+                        hasMixedServerLinks -> false
+                        else -> isWatchUrlSub
+                    }
                     val target = if (isSub) subMap else dubMap
                     val entry = parseEpisodeEntry(epOrderText, epUrl, target.size)
                     if (!target.containsKey(entry.key)) {
