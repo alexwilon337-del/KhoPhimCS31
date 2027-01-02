@@ -48,7 +48,7 @@ class KKAnimeProvider : MainAPI() {
         private const val MAX_API_BYTES = 4 * 1024 * 1024
         private const val MAX_NOT_FOUND_BYTES = 64 * 1024
         private const val MAX_PLAYLIST_BYTES = 2 * 1024 * 1024
-        private const val MAX_DIRECT_PROBE_CONCURRENCY = 4
+        private const val MAX_DIRECT_PROBE_CONCURRENCY = 6
         private const val MAX_DIRECT_PROBES = 6
         private const val MAX_STREAMC_CONCURRENCY = 4
         private const val MAX_EXTRACTOR_CONCURRENCY = 4
@@ -111,9 +111,9 @@ class KKAnimeProvider : MainAPI() {
 
     private val apiClient: OkHttpClient by lazy {
         optimizedClient.newBuilder()
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
-            .callTimeout(8, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
             .build()
     }
 
@@ -173,14 +173,17 @@ class KKAnimeProvider : MainAPI() {
     )
 
     private fun isDubText(text: String): Boolean {
-        val lower = text.lowercase()
+        val lower = text.lowercase(Locale.ROOT)
         return dubKeywords.any { lower.contains(it) }
     }
 
     private fun isSubText(text: String): Boolean {
-        val lower = text.lowercase()
+        val lower = text.lowercase(Locale.ROOT)
         return subKeywords.any { lower.contains(it) }
     }
+
+    private fun headerIgnoreCase(headers: Map<String, String>, name: String): String? =
+        headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
 
     private fun parseSearchItems(data: JSONObject, fallbackCdnBase: String = DEFAULT_CDN_IMAGE): List<SearchResponse> {
         val cdnBase = data.str("APP_DOMAIN_CDN_IMAGE") ?: fallbackCdnBase
@@ -1046,7 +1049,9 @@ class KKAnimeProvider : MainAPI() {
     ): MediaProbeResponse = withContext(Dispatchers.IO) {
         val reqBuilder = Request.Builder().url(url)
         for ((k, v) in headers) {
-            if (v.isNotEmpty()) reqBuilder.header(k, v)
+            if (v.isNotEmpty() && !k.contains('\r') && !k.contains('\n') && !v.contains('\r') && !v.contains('\n')) {
+                reqBuilder.header(k, v)
+            }
         }
         val call = streamcProbeClient.newCall(reqBuilder.build())
         val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
@@ -1146,7 +1151,9 @@ class KKAnimeProvider : MainAPI() {
                 .url(segUrl)
                 .header("Range", "bytes=0-511")
             for ((k, v) in headers) {
-                if (v.isNotEmpty()) reqBuilder.header(k, v)
+                if (v.isNotEmpty() && !k.contains('\r') && !k.contains('\n') && !v.contains('\r') && !v.contains('\n')) {
+                    reqBuilder.header(k, v)
+                }
             }
             val call = streamcProbeClient.newCall(reqBuilder.build())
             val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
@@ -1446,7 +1453,7 @@ class KKAnimeProvider : MainAPI() {
         } ?: return null
         val first = normalizeStreamUrl(firstResolved.url, embedOrigin) ?: return null
         val firstHeaders = firstResolved.headers.ifEmpty { embedHeaders }
-        val firstReferer = firstHeaders["Referer"] ?: embed
+        val firstReferer = headerIgnoreCase(firstHeaders, "Referer") ?: embed
         val firstPlaylist = firstResolved.playlistText?.takeIf { isUsableHlsPlaylist(it) }
         val firstProbe = if (firstPlaylist != null) {
             probePrefetchedPlaylist(first, firstReferer, firstHeaders, firstPlaylist, embedOrigin)
@@ -1477,7 +1484,7 @@ class KKAnimeProvider : MainAPI() {
                     return StreamcResolution(first, null, firstHeaders, firstReferer, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
                 }
                 val refreshedHeaders = refreshedResolved?.headers?.takeIf { it.isNotEmpty() } ?: embedHeaders
-                val refreshedReferer = refreshedHeaders["Referer"] ?: embed
+                val refreshedReferer = headerIgnoreCase(refreshedHeaders, "Referer") ?: embed
                 val refreshedPlaylist = refreshedResolved?.playlistText?.takeIf { isUsableHlsPlaylist(it) }
                 val secondProbe = if (refreshedPlaylist != null) {
                     probePrefetchedPlaylist(refreshed, refreshedReferer, refreshedHeaders, refreshedPlaylist, embedOrigin)
@@ -1839,10 +1846,10 @@ class KKAnimeProvider : MainAPI() {
         }
         val nonStreamcEmbeds = selectEmbedsForExtractor(
             embedOnly.filterKeys { !isLikelyStreamcEmbed(it) },
-            MAX_EXTRACTOR_CALLS
+            if (found) MAX_EXTRACTOR_CONCURRENCY else MAX_EXTRACTOR_CALLS
         )
         if (!hasVerifiedHighRes && nonStreamcEmbeds.isNotEmpty()) {
-            val extTimeout = if (found) 4_000L else 8_000L
+            val extTimeout = if (found) 3_000L else 6_000L
             val extSem = Semaphore(MAX_EXTRACTOR_CONCURRENCY)
             val extResults = nonStreamcEmbeds.amap { embedUrl ->
                 extSem.withPermit {

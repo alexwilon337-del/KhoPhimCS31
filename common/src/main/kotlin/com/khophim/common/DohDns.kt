@@ -47,7 +47,8 @@ object DohDns : Dns {
     private const val ALL_DEMOTED_RECHECK_MS = 15 * 1000L
     private const val IP_SOFT_FAILURE_WINDOW_MS = 60 * 1000L
     private const val IP_SOFT_FAILURE_THRESHOLD = 2
-    private const val SYSTEM_DNS_FAST_WAIT_MS = 150L
+    private const val SYSTEM_DNS_FAST_WAIT_MS = 90L
+    private const val SWR_REFRESH_COOLDOWN_MS = 60 * 1000L
     private const val DOH_RACE_DEADLINE_MS = 1800L
     private const val APP_FALLBACK_TIMEOUT_MS = 1500L
     private const val IN_FLIGHT_WAIT_MS = 2500L
@@ -75,7 +76,15 @@ object DohDns : Dns {
         @Volatile
         var openUntilMs: Long = 0L
 
-        fun isOpen(now: Long): Boolean = openUntilMs > now
+        fun isOpen(now: Long): Boolean {
+            val openUntil = openUntilMs
+            if (openUntil <= now) return false
+            if (openUntil - now > DOH_CIRCUIT_MAX_BACKOFF_MS) {
+                openUntilMs = 0L
+                return false
+            }
+            return true
+        }
 
         fun recordSuccess() {
             consecutiveFailures.set(0)
@@ -112,6 +121,7 @@ object DohDns : Dns {
     private val negativeCache = ConcurrentHashMap<String, Long>()
     private val demotedIps = ConcurrentHashMap<String, Long>()
     private val lastDemotedRecheckAt = ConcurrentHashMap<String, Long>()
+    private val lastRefreshAttemptAt = ConcurrentHashMap<String, Long>()
     private val softFailures = ConcurrentHashMap<String, Pair<Long, Int>>()
     private val inFlightLookups = ConcurrentHashMap<String, InFlightLookup>()
     private val refreshingHosts: MutableSet<String> =
@@ -152,7 +162,7 @@ object DohDns : Dns {
     @Volatile
     private var upstreamFallbackDns: Dns? = null
 
-    private val sharedConnectionPool = ConnectionPool(10, 2, TimeUnit.MINUTES)
+    private val sharedConnectionPool = ConnectionPool(16, 3, TimeUnit.MINUTES)
     private val sharedDispatcher = Dispatcher().apply {
         maxRequests = 48
         maxRequestsPerHost = 12
@@ -162,6 +172,7 @@ object DohDns : Dns {
         OkHttpClient.Builder()
             .dns(Dns.SYSTEM)
             .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
+            .pingInterval(20, TimeUnit.SECONDS)
             .connectTimeout(1500, TimeUnit.MILLISECONDS)
             .readTimeout(1700, TimeUnit.MILLISECONDS)
             .callTimeout(1800, TimeUnit.MILLISECONDS)
@@ -201,7 +212,7 @@ object DohDns : Dns {
 
     private fun isNegativeCached(hostKey: String, now: Long): Boolean {
         val exp = negativeCache[hostKey] ?: return false
-        if (exp <= now) {
+        if (exp <= now || exp - now > NEGATIVE_CACHE_TTL_MS) {
             negativeCache.remove(hostKey, exp)
             return false
         }
@@ -241,7 +252,7 @@ object DohDns : Dns {
 
     /** Đánh dấu tạm thời một IP bị lỗi kết nối/timeout để các request sau ưu tiên IP khác trước. */
     fun reportFailure(hostname: String, addr: InetAddress?) {
-        if (addr == null || hostname.isBlank()) return
+        if (addr == null || hostname.isBlank() || addr.isLoopbackAddress || isIpLiteral(hostname)) return
         val key = ipKey(hostname, addr)
         if (key.isEmpty()) return
         val now = System.currentTimeMillis()
@@ -249,19 +260,19 @@ object DohDns : Dns {
         softFailures.remove(key)
         if (demotedIps.size > 512) {
             for ((k, exp) in demotedIps.entries.toList()) {
-                if (exp <= now) demotedIps.remove(k, exp)
+                if (exp <= now || exp - now > IP_DEMOTE_MS) demotedIps.remove(k, exp)
             }
         }
     }
 
     private fun recordSoftFailure(hostname: String, addr: InetAddress?) {
-        if (addr == null || hostname.isBlank()) return
+        if (addr == null || hostname.isBlank() || addr.isLoopbackAddress || isIpLiteral(hostname)) return
         val key = ipKey(hostname, addr)
         if (key.isEmpty()) return
         val now = System.currentTimeMillis()
         val shouldDemote = synchronized(softFailures) {
             val prev = softFailures[key]
-            val count = if (prev != null && now - prev.first <= IP_SOFT_FAILURE_WINDOW_MS) {
+            val count = if (prev != null && (now - prev.first) in 0L..IP_SOFT_FAILURE_WINDOW_MS) {
                 prev.second + 1
             } else {
                 1
@@ -272,7 +283,9 @@ object DohDns : Dns {
             } else {
                 if (softFailures.size > 512 && !softFailures.containsKey(key)) {
                     for ((k, entry) in softFailures.entries.toList()) {
-                        if (now - entry.first > IP_SOFT_FAILURE_WINDOW_MS) softFailures.remove(k, entry)
+                        if (now < entry.first || now - entry.first > IP_SOFT_FAILURE_WINDOW_MS) {
+                            softFailures.remove(k, entry)
+                        }
                     }
                 }
                 softFailures[key] = now to count
@@ -283,7 +296,7 @@ object DohDns : Dns {
             demotedIps[key] = now + IP_DEMOTE_MS
             if (demotedIps.size > 512) {
                 for ((k, exp) in demotedIps.entries.toList()) {
-                    if (exp <= now) demotedIps.remove(k, exp)
+                    if (exp <= now || exp - now > IP_DEMOTE_MS) demotedIps.remove(k, exp)
                 }
             }
         }
@@ -291,6 +304,8 @@ object DohDns : Dns {
 
     fun reportSuccess(hostname: String, addr: InetAddress?) {
         if (addr == null || hostname.isBlank()) return
+        if (demotedIps.isEmpty() && softFailures.isEmpty() && lastDemotedRecheckAt.isEmpty()) return
+        if (addr.isLoopbackAddress || isIpLiteral(hostname)) return
         val hostKey = hostname.lowercase(Locale.ROOT)
         val key = ipKey(hostname, addr)
         if (key.isEmpty()) return
@@ -320,10 +335,11 @@ object DohDns : Dns {
     }
 
     private fun isDemoted(hostname: String, addr: InetAddress, now: Long): Boolean {
+        if (demotedIps.isEmpty()) return false
         val key = ipKey(hostname, addr)
         if (key.isEmpty()) return false
         val exp = demotedIps[key] ?: return false
-        if (exp <= now) {
+        if (exp <= now || exp - now > IP_DEMOTE_MS) {
             demotedIps.remove(key, exp)
             return false
         }
@@ -454,7 +470,18 @@ object DohDns : Dns {
         hostKey: String,
         baseIpv4: List<InetAddress>
     ) {
+        val now = System.currentTimeMillis()
+        val lastAt = lastRefreshAttemptAt[hostKey]
+        if (lastAt != null && (now - lastAt) in 0L until SWR_REFRESH_COOLDOWN_MS) return
         if (!refreshingHosts.add(hostKey)) return
+        if (lastRefreshAttemptAt.size > 512 && !lastRefreshAttemptAt.containsKey(hostKey)) {
+            for ((k, ts) in lastRefreshAttemptAt.entries.toList()) {
+                if (now < ts || now - ts >= SWR_REFRESH_COOLDOWN_MS) {
+                    lastRefreshAttemptAt.remove(k, ts)
+                }
+            }
+        }
+        lastRefreshAttemptAt[hostKey] = now
         runCatching {
             dohRefreshPool.execute {
                 try {
@@ -513,9 +540,14 @@ object DohDns : Dns {
             throw UnknownHostException("DNS lookup interrupted for \"$hostname\"")
         }
         if (raced.isNotEmpty()) {
-            val baseList = cachedEntry?.second.orEmpty()
-            val merged = mergeIpv4First(raced, baseList)
             val storeNow = System.currentTimeMillis()
+            // Chỉ gộp IP cũ khi entry chưa hết hạn để không gia hạn vĩnh viễn IP CDN cũ đã xoay vòng
+            val baseList = if (cachedEntry != null && (storeNow - cachedEntry.first) in 0L until CACHE_TTL_MS) {
+                cachedEntry.second
+            } else {
+                emptyList()
+            }
+            val merged = mergeIpv4First(raced, baseList)
             putCache(hostKey, storeNow, merged)
             val mergedAllDemoted = merged.all { isDemoted(hostKey, it, storeNow) }
             if (preferHealthy && mergedAllDemoted) {
@@ -576,7 +608,9 @@ object DohDns : Dns {
             } catch (_: Exception) {
                 null
             }
-            awaitLookup(fbFut, APP_FALLBACK_TIMEOUT_MS).filter(::isUsableResolvedAddr)
+            val result = awaitLookup(fbFut, APP_FALLBACK_TIMEOUT_MS).filter(::isUsableResolvedAddr)
+            if (fbFut != null && !fbFut.isDone) fbFut.cancel(true)
+            result
         } else {
             emptyList()
         }

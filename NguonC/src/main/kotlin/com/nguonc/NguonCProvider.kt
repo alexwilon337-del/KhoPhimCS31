@@ -51,7 +51,7 @@ class NguonCProvider : MainAPI() {
         private const val MAX_API_BYTES = 4 * 1024 * 1024
         private const val MAX_NOT_FOUND_BYTES = 64 * 1024
         private const val MAX_PLAYLIST_BYTES = 2 * 1024 * 1024
-        private const val MAX_DIRECT_PROBE_CONCURRENCY = 4
+        private const val MAX_DIRECT_PROBE_CONCURRENCY = 6
         private const val MAX_DIRECT_PROBES = 6
         private const val MAX_STREAMC_CONCURRENCY = 4
         private const val MAX_EXTRACTOR_CONCURRENCY = 4
@@ -330,10 +330,12 @@ class NguonCProvider : MainAPI() {
     }
 
     private fun readUtf8Bounded(body: ResponseBody, maxBytes: Int): String? {
-        if (body.contentLength() > maxBytes.toLong()) return null
+        val declaredLen = body.contentLength()
+        if (declaredLen > maxBytes.toLong()) return null
         val input = body.byteStream()
         val buffer = ByteArray(16 * 1024)
-        val out = ByteArrayOutputStream()
+        val initialCap = if (declaredLen in 1L..maxBytes.toLong()) declaredLen.toInt() else minOf(maxBytes, 8 * 1024)
+        val out = ByteArrayOutputStream(initialCap)
         var total = 0
         while (true) {
             val n = input.read(buffer)
@@ -1291,9 +1293,6 @@ class NguonCProvider : MainAPI() {
             if (contentType.contains("dash+xml")) {
                 return MediaReadResult(playlistText = null, detectedType = ExtractorLinkType.DASH)
             }
-            if (contentType.startsWith("image/")) {
-                return MediaReadResult(playlistText = null, isInvalidBody = true)
-            }
         }
         val input = body.byteStream()
         val buffer = ByteArray(16 * 1024)
@@ -1791,7 +1790,8 @@ class NguonCProvider : MainAPI() {
         } ?: return null
         val first = normalizeStreamUrl(firstResolved.url, embedOrigin) ?: return null
         val firstHdrs = firstResolved.headers.ifEmpty { embedHeaders }
-        val firstReferer = firstHdrs["Referer"] ?: embed
+        val firstReferer = firstHdrs.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+            ?.trim()?.takeIf { it.isNotEmpty() } ?: embed
         val firstPlaylist = firstResolved.playlistText?.takeIf { isUsableHlsPlaylist(it) }
         val firstProbe = if (firstPlaylist != null) {
             probePrefetchedPlaylist(first, firstReferer, firstHdrs, firstPlaylist, embedOrigin)
@@ -1817,12 +1817,13 @@ class NguonCProvider : MainAPI() {
                     null
                 }
                 val refreshed = normalizeStreamUrl(refreshedResolved?.url, embedOrigin)
-                if (refreshed == null || refreshed == first) {
+                val refreshedHdrs = refreshedResolved?.headers?.takeIf { it.isNotEmpty() } ?: embedHeaders
+                if (refreshed == null || (refreshed == first && refreshedHdrs == firstHdrs)) {
                     if (firstState == 2 && refreshed == first) StreamcDecryptor.invalidate(embed)
                     return StreamcResolution(first, null, firstHdrs, firstReferer, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
                 }
-                val refreshedHdrs = refreshedResolved?.headers?.takeIf { it.isNotEmpty() } ?: embedHeaders
-                val refreshedReferer = refreshedHdrs["Referer"] ?: embed
+                val refreshedReferer = refreshedHdrs.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+                    ?.trim()?.takeIf { it.isNotEmpty() } ?: embed
                 val refreshedPlaylist = refreshedResolved?.playlistText?.takeIf { isUsableHlsPlaylist(it) }
                 val secondProbe = if (refreshedPlaylist != null) {
                     probePrefetchedPlaylist(refreshed, refreshedReferer, refreshedHdrs, refreshedPlaylist, embedOrigin)
@@ -2150,7 +2151,7 @@ class NguonCProvider : MainAPI() {
             timestampOf = { it.timestamp },
             isExpired = { curNow, entry ->
                 val ttl = if (entry.isMiss) PHIMAPI_MISS_TTL_MS else PHIMAPI_CACHE_TTL_MS
-                curNow >= entry.timestamp && curNow - entry.timestamp >= ttl
+                curNow < entry.timestamp || curNow - entry.timestamp >= ttl
             }
         )
         phimApiCache[key] = PhimApiCacheEntry(timestamp = now, movie = movie, isMiss = isMiss)
@@ -2189,61 +2190,57 @@ class NguonCProvider : MainAPI() {
             phimApiCache.remove(cacheKey, cached)
         }
 
-        var activeOrigin = phimApiOrigin
-        var attemptedDomainRetry = false
+        val initialOrigin = phimApiOrigin
 
-        // 1) TMDB exact lookup (nhanh nhất và chính xác nhất)
-        if (meta.tmdbId > 0) {
-            val tmdbPath = "/tmdb/${meta.tmdbType}/${meta.tmdbId}"
-            val allowRetry = !attemptedDomainRetry
-            attemptedDomainRetry = true
-            val (nextOrigin, res) = fetchPhimApiStep(activeOrigin, tmdbPath, allowRetry)
-            activeOrigin = nextOrigin
+        // 1) Chạy song song TMDB exact lookup và slug lookup để giảm độ trễ worst-case xuống 1 RTT
+        val (tmdbPair, slugPair) = coroutineScope {
+            val tmdbJob = if (meta.tmdbId > 0) {
+                async {
+                    fetchPhimApiStep(
+                        initialOrigin,
+                        "/tmdb/${meta.tmdbType}/${meta.tmdbId}",
+                        allowDomainRetry = true
+                    )
+                }
+            } else null
+            val slugJob = if (meta.slug.isNotEmpty()) {
+                val encodedSlug = URLEncoder.encode(meta.slug, "UTF-8").replace("+", "%20")
+                async {
+                    fetchPhimApiStep(
+                        initialOrigin,
+                        "/phim/$encodedSlug",
+                        allowDomainRetry = true
+                    )
+                }
+            } else null
+            Pair(tmdbJob?.await(), slugJob?.await())
+        }
+
+        var sawTransient = false
+        for (pair in listOfNotNull(tmdbPair, slugPair)) {
+            val (stepOrigin, res) = pair
             when (res) {
                 is ExternalJsonResult.Ok -> {
                     val movieObj = res.json.optJSONObject("movie")
                     if (phimApiStatusIsOk(res.json) && movieObj != null &&
                         phimApiMatchScore(movieObj, meta) > 0
                     ) {
-                        val parsed = parsePhimApiMovie(res.json, activeOrigin)
+                        val parsed = parsePhimApiMovie(res.json, stepOrigin)
                         if (parsed != null) {
                             cachePhimApiEntry(cacheKey, parsed, isMiss = false)
                             return parsed
                         }
                     }
                 }
-                is ExternalJsonResult.TransientError -> return null
+                is ExternalJsonResult.TransientError -> sawTransient = true
                 is ExternalJsonResult.NotFound -> {}
             }
         }
+        if (sawTransient) return null
 
-        // 2) Slug lookup trực tiếp
-        if (meta.slug.isNotEmpty()) {
-            val encodedSlug = URLEncoder.encode(meta.slug, "UTF-8").replace("+", "%20")
-            val slugPath = "/phim/$encodedSlug"
-            val allowRetry = !attemptedDomainRetry
-            attemptedDomainRetry = true
-            val (nextOrigin, res) = fetchPhimApiStep(activeOrigin, slugPath, allowRetry)
-            activeOrigin = nextOrigin
-            when (res) {
-                is ExternalJsonResult.Ok -> {
-                    val movieObj = res.json.optJSONObject("movie")
-                    if (phimApiStatusIsOk(res.json) && movieObj != null &&
-                        phimApiMatchScore(movieObj, meta) > 0
-                    ) {
-                        val parsed = parsePhimApiMovie(res.json, activeOrigin)
-                        if (parsed != null) {
-                            cachePhimApiEntry(cacheKey, parsed, isMiss = false)
-                            return parsed
-                        }
-                    }
-                }
-                is ExternalJsonResult.TransientError -> return null
-                is ExternalJsonResult.NotFound -> {}
-            }
-        }
+        val activeOrigin = phimApiOrigin
 
-        // 3) Tìm kiếm theo tên gốc trước, trừ khi chỉ tên tiếng Việt chứa số phần (> 1)
+        // 2) Tìm kiếm song song theo tên gốc và tên tiếng Việt, chọn slug khớp cao nhất trên cả hai kết quả
         val queries = ArrayList<String>(2)
         val preferTitleFirst = expectedSeason > 1 &&
             parseSeasonFromTitle(meta.origName) == null &&
@@ -2255,56 +2252,73 @@ class NguonCProvider : MainAPI() {
             if (meta.origName.isNotEmpty()) queries.add(meta.origName)
             if (meta.title.isNotEmpty() && normTitle != normOrig) queries.add(meta.title)
         }
-        val triedSlugs = HashSet<String>(2)
+        val triedSlugs = HashSet<String>(4)
         if (meta.slug.isNotEmpty()) triedSlugs.add(meta.slug.lowercase(Locale.ROOT))
 
-        for (query in queries) {
-            val encodedQuery = URLEncoder.encode(query, "UTF-8")
-            val allowRetry = !attemptedDomainRetry
-            attemptedDomainRetry = true
-            val (nextOrigin, res) = fetchPhimApiStep(activeOrigin, "/v1/api/tim-kiem?keyword=$encodedQuery&limit=5", allowRetry)
-            activeOrigin = nextOrigin
-            when (res) {
-                is ExternalJsonResult.Ok -> {
-                    val itemsArr = res.json.optJSONObject("data")?.optJSONArray("items") ?: continue
-                    var bestSlug: String? = null
-                    var bestScore = 0
-                    for (i in 0 until itemsArr.length()) {
-                        val item = itemsArr.optJSONObject(i) ?: continue
-                        val candSlug = item.str("slug")?.trim().takeIf { !it.isNullOrEmpty() } ?: continue
-                        if (candSlug.lowercase(Locale.ROOT) in triedSlugs) continue
-                        val score = phimApiMatchScore(item, meta)
-                        if (score > bestScore) {
-                            bestScore = score
-                            bestSlug = candSlug
-                        }
+        if (queries.isNotEmpty()) {
+            val searchResults = coroutineScope {
+                queries.map { query ->
+                    val encodedQuery = URLEncoder.encode(query, "UTF-8")
+                    async {
+                        fetchPhimApiStep(
+                            activeOrigin,
+                            "/v1/api/tim-kiem?keyword=$encodedQuery&limit=5",
+                            allowDomainRetry = true
+                        )
                     }
-                    if (bestSlug != null) {
-                        triedSlugs.add(bestSlug.lowercase(Locale.ROOT))
-                        val encBestSlug = URLEncoder.encode(bestSlug, "UTF-8").replace("+", "%20")
-                        when (val detailRes = fetchExternalJson("$activeOrigin/phim/$encBestSlug")) {
-                            is ExternalJsonResult.Ok -> {
-                                val movieObj = detailRes.json.optJSONObject("movie")
-                                if (phimApiStatusIsOk(detailRes.json) && movieObj != null &&
-                                    phimApiMatchScore(movieObj, meta) > 0
-                                ) {
-                                    val parsed = parsePhimApiMovie(detailRes.json, activeOrigin)
-                                    if (parsed != null) {
-                                        cachePhimApiEntry(cacheKey, parsed, isMiss = false)
-                                        return parsed
-                                    }
+                }.map { it.await() }
+            }
+
+            val bestBySlug = LinkedHashMap<String, Pair<String, Int>>() // lowerSlug -> (slug, bestScore)
+            for ((_, res) in searchResults) {
+                when (res) {
+                    is ExternalJsonResult.Ok -> {
+                        val itemsArr = res.json.optJSONObject("data")?.optJSONArray("items") ?: continue
+                        for (i in 0 until itemsArr.length()) {
+                            val item = itemsArr.optJSONObject(i) ?: continue
+                            val candSlug = item.str("slug")?.trim().takeIf { !it.isNullOrEmpty() } ?: continue
+                            val lowerSlug = candSlug.lowercase(Locale.ROOT)
+                            if (lowerSlug in triedSlugs) continue
+                            val score = phimApiMatchScore(item, meta)
+                            if (score > 0) {
+                                val prev = bestBySlug[lowerSlug]
+                                if (prev == null || score > prev.second) {
+                                    bestBySlug[lowerSlug] = candSlug to score
                                 }
                             }
-                            is ExternalJsonResult.TransientError -> return null
-                            is ExternalJsonResult.NotFound -> {}
                         }
                     }
+                    is ExternalJsonResult.TransientError -> sawTransient = true
+                    is ExternalJsonResult.NotFound -> {}
                 }
-                is ExternalJsonResult.TransientError -> return null
-                is ExternalJsonResult.NotFound -> {}
+            }
+
+            val detailOrigin = phimApiOrigin
+            val rankedSlugs = bestBySlug.values.sortedByDescending { it.second }.take(2)
+            for ((candSlug, _) in rankedSlugs) {
+                val lowerSlug = candSlug.lowercase(Locale.ROOT)
+                if (!triedSlugs.add(lowerSlug)) continue
+                val encBestSlug = URLEncoder.encode(candSlug, "UTF-8").replace("+", "%20")
+                when (val detailRes = fetchExternalJson("$detailOrigin/phim/$encBestSlug")) {
+                    is ExternalJsonResult.Ok -> {
+                        val movieObj = detailRes.json.optJSONObject("movie")
+                        if (phimApiStatusIsOk(detailRes.json) && movieObj != null &&
+                            phimApiMatchScore(movieObj, meta) > 0
+                        ) {
+                            val parsed = parsePhimApiMovie(detailRes.json, detailOrigin)
+                            if (parsed != null) {
+                                cachePhimApiEntry(cacheKey, parsed, isMiss = false)
+                                return parsed
+                            }
+                        }
+                    }
+                    is ExternalJsonResult.TransientError -> sawTransient = true
+                    is ExternalJsonResult.NotFound -> {}
+                }
             }
         }
 
+        if (sawTransient) return null
         cachePhimApiEntry(cacheKey, null, isMiss = true)
         return null
     }
@@ -2548,27 +2562,58 @@ class NguonCProvider : MainAPI() {
             else -> pendingStreamc.entries.toList()
         }).sortedByDescending { (url, srv) -> resolutionSortRank(safeResolutionHint(srv, url)) }
 
+        var hedgedPhimApi: Pair<List<ResolvedServerLink>, List<ResolvedServerLink>>? = null
+        val hasVerifiedDirect = verifiedLinks.any { it.verifiedAlive }
         if (streamcToResolve.isNotEmpty()) {
-            val streamcSem = Semaphore(MAX_STREAMC_CONCURRENCY)
-            val streamcEntries = streamcToResolve.amap { (streamcUrl, srvName) ->
-                streamcSem.withPermit {
-                    val streamcRes = resolveStreamcWithRetry(streamcUrl) ?: return@withPermit null
-                    val effQ = maxOf(
-                        safeResolutionHint(srvName, streamcRes.url),
-                        parsePlaylistMaxQuality(streamcRes.prefetchedPlaylist)
-                    )
-                    streamcRes.probeState to ResolvedServerLink(
-                        label = "$name • $srvName",
-                        streamUrl = streamcRes.url,
-                        referer = streamcRes.referer,
-                        headers = streamcRes.headers,
-                        type = streamcRes.type,
-                        qHint = effQ,
-                        prefetchedPlaylist = streamcRes.prefetchedPlaylist,
-                        verifiedAlive = streamcRes.verifiedAlive
-                    )
+            val precomputedPhimApiMeta = if (!hasVerifiedDirect) extractPhimApiLookupMeta(items) else null
+            val (streamcEntries, fetchedHedge) = coroutineScope {
+                val streamcSem = Semaphore(MAX_STREAMC_CONCURRENCY)
+                val streamcJob = async {
+                    streamcToResolve.amap { (streamcUrl, srvName) ->
+                        streamcSem.withPermit {
+                            val streamcRes = resolveStreamcWithRetry(streamcUrl) ?: return@withPermit null
+                            val effQ = maxOf(
+                                safeResolutionHint(srvName, streamcRes.url),
+                                parsePlaylistMaxQuality(streamcRes.prefetchedPlaylist)
+                            )
+                            streamcRes.probeState to ResolvedServerLink(
+                                label = "$name • $srvName",
+                                streamUrl = streamcRes.url,
+                                referer = streamcRes.referer,
+                                headers = streamcRes.headers,
+                                type = streamcRes.type,
+                                qHint = effQ,
+                                prefetchedPlaylist = streamcRes.prefetchedPlaylist,
+                                verifiedAlive = streamcRes.verifiedAlive
+                            )
+                        }
+                    }.filterNotNull()
                 }
-            }.filterNotNull()
+                val earlyEntries = if (precomputedPhimApiMeta != null) {
+                    withTimeoutOrNull(1_200L) { streamcJob.await() }
+                } else {
+                    streamcJob.await()
+                }
+                val hedgeResult: Pair<List<ResolvedServerLink>, List<ResolvedServerLink>>? = if (earlyEntries != null) {
+                    null
+                } else {
+                    val hedgeMeta = precomputedPhimApiMeta
+                    val phimApiJob = if (hedgeMeta != null) {
+                        async { collectPhimApiCandidates(hedgeMeta) }
+                    } else null
+                    val entries = streamcJob.await()
+                    val streamcHasAlive = entries.any { it.first == 0 && it.second.verifiedAlive }
+                    val res = if (streamcHasAlive) {
+                        phimApiJob?.cancel()
+                        null
+                    } else {
+                        phimApiJob?.await()
+                    }
+                    return@coroutineScope entries to res
+                }
+                earlyEntries to hedgeResult
+            }
+            hedgedPhimApi = fetchedHedge
             for ((state, link) in streamcEntries) {
                 when (state) {
                     1 -> authDeniedDirect.add(link)
@@ -2586,7 +2631,7 @@ class NguonCProvider : MainAPI() {
             null
         }
         if (phimApiMeta != null) {
-            val (preferredPhimApi, fallbackPhimApi) = collectPhimApiCandidates(phimApiMeta)
+            val (preferredPhimApi, fallbackPhimApi) = hedgedPhimApi ?: collectPhimApiCandidates(phimApiMeta)
             for ((groupIdx, group) in listOf(preferredPhimApi, fallbackPhimApi).withIndex()) {
                 if (group.isEmpty()) continue
                 val isPreferredGroup = (groupIdx == 0)

@@ -22,9 +22,11 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.net.ConnectException
 import java.security.MessageDigest
 import java.util.Locale
@@ -57,6 +59,84 @@ private val episodeNumberHintRegex = Regex(
     """(?:^|[^\p{L}\p{N}])(?:tập|tap|ep|episode)[\s.:#-]*\d+(?!\s*(?:p|i|k|fps|bit)(?:$|[^a-z0-9]))(?=$|[^\p{L}\p{N}])""",
     RegexOption.IGNORE_CASE
 )
+
+internal data class BoundedHttpResponse(
+    val code: Int,
+    val finalUrl: String,
+    val text: String?
+)
+
+internal suspend fun executeBoundedHttp(
+    http: Requests,
+    url: String,
+    headers: Map<String, String> = emptyMap(),
+    method: String = "GET",
+    requestBody: RequestBody? = null,
+    maxBytes: Int = 2 * 1024 * 1024,
+    connectTimeoutMs: Long = 3_000L,
+    readTimeoutMs: Long = 4_000L,
+    callTimeoutMs: Long = 5_000L,
+    readBodyOnError: Boolean = false
+): BoundedHttpResponse = withContext(Dispatchers.IO) {
+    val client = http.baseClient.newBuilder()
+        .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+        .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+        .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
+        .build()
+    val reqBuilder = Request.Builder().url(url)
+    for ((k, v) in headers) {
+        if (v.isNotEmpty() && !k.contains('\r') && !k.contains('\n') && !v.contains('\r') && !v.contains('\n')) {
+            reqBuilder.header(k, v)
+        }
+    }
+    if (method.equals("POST", ignoreCase = true) && requestBody != null) {
+        reqBuilder.post(requestBody)
+    } else if (method.equals("GET", ignoreCase = true)) {
+        reqBuilder.get()
+    } else {
+        reqBuilder.method(method, requestBody)
+    }
+    val call = client.newCall(reqBuilder.build())
+    val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+        if (cause != null) call.cancel()
+    }
+    try {
+        call.execute().use { resp ->
+            val finalUrl = resp.request.url.toString()
+            val code = resp.code
+            val shouldRead = readBodyOnError || code in 200..299
+            val body = if (shouldRead) resp.body else null
+            val text = if (body == null || body.contentLength() > maxBytes.toLong()) {
+                null
+            } else {
+                val input = body.byteStream()
+                val buf = ByteArray(8 * 1024)
+                val out = ByteArrayOutputStream()
+                var total = 0
+                var overflow = false
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > maxBytes) {
+                        overflow = true
+                        break
+                    }
+                    out.write(buf, 0, n)
+                }
+                if (overflow) null else out.toString("UTF-8")
+            }
+            BoundedHttpResponse(code = code, finalUrl = finalUrl, text = text)
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        coroutineContext.ensureActive()
+        throw e
+    } finally {
+        cancelHandle?.dispose()
+    }
+}
 
 internal fun <K, V> evictCacheEntries(
     cache: ConcurrentHashMap<K, V>,
@@ -228,13 +308,13 @@ class DomainUpdater(
                             noRedirectClient.followRedirects ||
                             noRedirectClient.followSslRedirects ||
                             noRedirectClient.callTimeoutMillis == 0 ||
-                            noRedirectClient.callTimeoutMillis > 4_000 ||
-                            noRedirectClient.connectTimeoutMillis > 3_000 ||
-                            noRedirectClient.readTimeoutMillis > 3_000
+                            noRedirectClient.callTimeoutMillis > 3_000 ||
+                            noRedirectClient.connectTimeoutMillis > 2_000 ||
+                            noRedirectClient.readTimeoutMillis > 2_000
                         ) {
-                            val connectMs = noRedirectClient.connectTimeoutMillis.takeIf { it > 0 }?.coerceAtMost(3_000) ?: 3_000
-                            val readMs = noRedirectClient.readTimeoutMillis.takeIf { it > 0 }?.coerceAtMost(3_000) ?: 3_000
-                            val callMs = noRedirectClient.callTimeoutMillis.takeIf { it > 0 }?.coerceAtMost(4_000) ?: 4_000
+                            val connectMs = noRedirectClient.connectTimeoutMillis.takeIf { it > 0 }?.coerceAtMost(2_000) ?: 2_000
+                            val readMs = noRedirectClient.readTimeoutMillis.takeIf { it > 0 }?.coerceAtMost(2_000) ?: 2_000
+                            val callMs = noRedirectClient.callTimeoutMillis.takeIf { it > 0 }?.coerceAtMost(3_000) ?: 3_000
                             noRedirectClient.newBuilder()
                                 .followRedirects(false)
                                 .followSslRedirects(false)
@@ -286,11 +366,20 @@ class DomainUpdater(
 
             if (candidate == null) {
                 candidate = try {
-                    val resp = http.get("$domainConfigUrl?t=$now", timeout = 4L)
+                    val resp = executeBoundedHttp(
+                        http = http,
+                        url = "$domainConfigUrl?t=$now",
+                        headers = mapOf("Accept" to "application/json"),
+                        maxBytes = 256 * 1024,
+                        connectTimeoutMs = 2_000L,
+                        readTimeoutMs = 3_000L,
+                        callTimeoutMs = 3_000L
+                    )
                     if (resp.code in 200..299) {
                         val text = resp.text
-                            .removePrefix("\uFEFF")
-                            .trimStart()
+                            ?.removePrefix("\uFEFF")
+                            ?.trimStart()
+                            .orEmpty()
                         if (text.startsWith("{")) {
                             extractOrigin(JSONObject(text).str(configKey))
                         } else {
@@ -348,8 +437,12 @@ object StreamcDecryptor {
 
     private data class ResolveInternal(
         val resolved: ResolvedPlaylist,
-        val metaTtlMs: Long? = null
+        val metaTtlMs: Long? = null,
+        val metaComputedAtMs: Long = 0L
     )
+
+    private val streamDeriveMacKey =
+        SecretKeySpec("stream-derive-v1".toByteArray(Charsets.UTF_8), "HmacSHA256")
 
     private data class CacheEntry(
         val timestamp: Long,
@@ -516,9 +609,14 @@ object StreamcDecryptor {
         normalizeOrigin(key)?.let { webViewTimeoutHosts.remove(it) }
     }
 
-    private fun isHostFlagged(map: ConcurrentHashMap<String, Long>, host: String, now: Long): Boolean {
+    private fun isHostFlagged(
+        map: ConcurrentHashMap<String, Long>,
+        host: String,
+        now: Long,
+        maxTtlMs: Long
+    ): Boolean {
         val exp = map[host] ?: return false
-        if (exp <= now) {
+        if (exp <= now || exp - now > maxTtlMs) {
             map.remove(host, exp)
             return false
         }
@@ -531,13 +629,13 @@ object StreamcDecryptor {
             maxSize = MAX_HOST_CACHE,
             dropCount = 16,
             timestampOf = { it },
-            isExpired = { cur, exp -> exp <= cur }
+            isExpired = { cur, exp -> exp <= cur || exp - cur > ttlMs }
         )
         map[host] = now + ttlMs
     }
 
     private fun isNegativeCached(cleanEmbed: String, now: Long): Boolean =
-        isHostFlagged(negativeCache, cleanEmbed, now)
+        isHostFlagged(negativeCache, cleanEmbed, now, NEGATIVE_CACHE_TTL_MS)
 
     private fun putNegativeCache(cleanEmbed: String, now: Long) {
         evictCacheEntries(
@@ -545,7 +643,7 @@ object StreamcDecryptor {
             maxSize = MAX_NEGATIVE_CACHE,
             dropCount = 16,
             timestampOf = { it },
-            isExpired = { cur, exp -> exp <= cur }
+            isExpired = { cur, exp -> exp <= cur || exp - cur > NEGATIVE_CACHE_TTL_MS }
         )
         negativeCache[cleanEmbed] = now + NEGATIVE_CACHE_TTL_MS
     }
@@ -683,10 +781,23 @@ object StreamcDecryptor {
             val sec = s02d.optLong("seconds", 0L).takeIf { it > 0L }
                 ?: s02d.str("seconds")?.toLongOrNull()?.takeIf { it > 0L }
                 ?: 0L
-            if (sec > 0L && sec < MAX_SANE_TOKEN_AHEAD_MS / 1000L) {
+            val s02dTtl = if (sec > 0L && sec < MAX_SANE_TOKEN_AHEAD_MS / 1000L) {
                 val lifeMs = sec * 1000L
                 val margin = minOf(TOKEN_EXP_SAFETY_MARGIN_MS, maxOf(10_000L, lifeMs / 3L))
-                val s02dTtl = maxOf(0L, lifeMs - margin)
+                maxOf(0L, lifeMs - margin)
+            } else {
+                val s02dExpMs = parseFlexibleEpochMs(
+                    s02d.opt("expiresAt")
+                        ?.takeUnless { it === JSONObject.NULL }
+                        ?: s02d.opt("expires_at")
+                            ?.takeUnless { it === JSONObject.NULL }
+                        ?: s02d.opt("exp")
+                            ?.takeUnless { it === JSONObject.NULL }
+                        ?: s02d.opt("expires")
+                )
+                computeExpiryTtlMs(s02dExpMs, 0L, nowMs)
+            }
+            if (s02dTtl != null) {
                 val prev = best
                 best = if (prev == null) s02dTtl else minOf(prev, s02dTtl)
             }
@@ -712,12 +823,8 @@ object StreamcDecryptor {
         }
         for (m in queryExpRegex.findAll(url.substringBefore('#'))) {
             val expMs = normalizeEpochMs(m.groupValues[1].toLongOrNull() ?: continue)
-            if (expMs > issuedAtMs && expMs - issuedAtMs < MAX_SANE_TOKEN_AHEAD_MS) {
-                val candidateTtl = expMs - issuedAtMs - TOKEN_EXP_SAFETY_MARGIN_MS
-                bestTtl = minOf(bestTtl, maxOf(0L, candidateTtl))
-            } else if (expMs <= issuedAtMs && issuedAtMs - expMs < MAX_SANE_TOKEN_AHEAD_MS) {
-                bestTtl = 0L
-            }
+            val candidateTtl = computeExpiryTtlMs(expMs, 0L, issuedAtMs) ?: continue
+            bestTtl = minOf(bestTtl, candidateTtl)
         }
         return bestTtl
     }
@@ -773,7 +880,7 @@ object StreamcDecryptor {
     fun decryptEncAesGcmPlaylist(raw: String, videoHash: String): String? {
         return try {
             val cleaned = raw.trimStart { it.isWhitespace() || it == '\uFEFF' }.trimEnd()
-            val nonBlankLines = cleaned.split(Regex("""\r?\n""")).map { it.trim() }.filter { it.isNotEmpty() }
+            val nonBlankLines = cleaned.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
             if (nonBlankLines.size < 2 || !nonBlankLines[0].equals("#EXTM3U", ignoreCase = true)) return null
             var ivHex: String? = null
             var encIdx = -1
@@ -820,7 +927,7 @@ object StreamcDecryptor {
                 for (hash in hashCandidates) {
                     val plain = runCatching {
                         val mac = Mac.getInstance("HmacSHA256")
-                        mac.init(SecretKeySpec("stream-derive-v1".toByteArray(Charsets.UTF_8), "HmacSHA256"))
+                        mac.init(streamDeriveMacKey)
                         val derivedKey = mac.doFinal(hash.toByteArray(Charsets.UTF_8))
                         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                         cipher.init(
@@ -853,18 +960,26 @@ object StreamcDecryptor {
         val candidates = extractRankedVariantUrls(masterText, masterUrl, limit = 2)
         for (variantUrl in candidates) {
             val varResp = try {
-                http.get(variantUrl, headers = hdrs, timeout = 4L)
+                executeBoundedHttp(
+                    http = http,
+                    url = variantUrl,
+                    headers = hdrs,
+                    maxBytes = 2 * 1024 * 1024,
+                    connectTimeoutMs = 2_500L,
+                    readTimeoutMs = 3_500L,
+                    callTimeoutMs = 3_500L
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                return fallback
+                continue
             }
             if (varResp.code !in 200..299) continue
-            val varBody = varResp.text.trimStart { it.isWhitespace() || it == '\uFEFF' }
+            val varBody = varResp.text?.trimStart { it.isWhitespace() || it == '\uFEFF' } ?: continue
             if (varBody.contains("#ENC-AESGCM", ignoreCase = true)) {
                 val decryptedVar = decryptEncAesGcmPlaylist(varBody, videoHash)
                 if (decryptedVar != null) {
-                    val finalVarUrl = varResp.url.trim().takeIf {
+                    val finalVarUrl = varResp.finalUrl.trim().takeIf {
                         it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
                     } ?: variantUrl
                     return ResolvedPlaylist(finalVarUrl, decryptedVar, hdrs)
@@ -958,7 +1073,7 @@ object StreamcDecryptor {
             val safeFrameOrigin = mainOrigin ?: originHost
 
             var definitiveFailure = false
-            val skipPost = isHostFlagged(nativeUnsupportedHosts, originKey, System.currentTimeMillis())
+            val skipPost = isHostFlagged(nativeUnsupportedHosts, originKey, System.currentTimeMillis(), NATIVE_UNSUPPORTED_TTL_MS)
             val decrypted: ResolveInternal? = if (skipPost) {
                 null
             } else try {
@@ -977,21 +1092,28 @@ object StreamcDecryptor {
                 var lastCode = 0
                 var finalPostUrl = cleanEmbed
                 for (attempt in 0 until 2) {
+                    val attemptStartNs = System.nanoTime()
                     try {
-                        val resp = http.post(
-                            cleanEmbed,
+                        val resp = executeBoundedHttp(
+                            http = http,
+                            url = cleanEmbed,
                             headers = mapOf(
                                 "Accept" to "application/json, */*",
                                 "Origin" to originHost,
+                                "Referer" to cleanEmbed,
                                 "User-Agent" to CHROME_UA
                             ),
-                            referer = cleanEmbed,
+                            method = "POST",
                             requestBody = postBody,
-                            timeout = 4L
+                            maxBytes = 256 * 1024,
+                            connectTimeoutMs = 3_000L,
+                            readTimeoutMs = 4_000L,
+                            callTimeoutMs = 4_000L,
+                            readBodyOnError = true
                         )
                         lastCode = resp.code
-                        if (resp.url.isNotBlank()) finalPostUrl = resp.url.trim()
-                        res = resp.text.removePrefix("\uFEFF")
+                        if (resp.finalUrl.isNotBlank()) finalPostUrl = resp.finalUrl.trim()
+                        res = resp.text?.removePrefix("\uFEFF").orEmpty()
                         if (resp.code in 200..299 && res.isNotBlank()) break
                         if (resp.code in 400..499 && resp.code != 408 && resp.code != 429) {
                             if (resp.code == 403 && res.contains("native_unsupported", ignoreCase = true)) {
@@ -1004,7 +1126,8 @@ object StreamcDecryptor {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        if (attempt == 1 || e is ConnectException) break
+                        val elapsedMs = (System.nanoTime() - attemptStartNs) / 1_000_000L
+                        if (attempt == 1 || e is ConnectException || elapsedMs >= 2_800L) break
                     }
                     if (attempt == 0) {
                         delay(if (lastCode == 429) 400L else 150L)
@@ -1080,9 +1203,18 @@ object StreamcDecryptor {
                                     val videoHash = decryptedJson.str("video").orEmpty()
                                     val s02d = preissued?.optJSONObject("s02d")
                                     val hdrs = buildStreamcHeaders(finalBaseUrl, finalOrigin, s02d)
-                                    val metaTtl = computeMetaTtlMs(preissued, s02d, System.currentTimeMillis())
+                                    val metaComputedAt = System.currentTimeMillis()
+                                    val metaTtl = computeMetaTtlMs(preissued, s02d, metaComputedAt)
                                     val resp = try {
-                                        http.get(playlist, headers = hdrs, timeout = 6L)
+                                        executeBoundedHttp(
+                                            http = http,
+                                            url = playlist,
+                                            headers = hdrs,
+                                            maxBytes = 2 * 1024 * 1024,
+                                            connectTimeoutMs = 3_000L,
+                                            readTimeoutMs = 5_000L,
+                                            callTimeoutMs = 6_000L
+                                        )
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (_: Exception) {
@@ -1098,7 +1230,7 @@ object StreamcDecryptor {
                                         else -> null
                                     }
                                     if (plainPlaylist != null) {
-                                        val finalPlaylistUrl = resp?.url?.trim()?.takeIf {
+                                        val finalPlaylistUrl = resp?.finalUrl?.trim()?.takeIf {
                                             it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
                                         } ?: playlist
                                         val resolvedFinal = if (plainPlaylist.contains("#EXT-X-STREAM-INF", ignoreCase = true) && videoHash.isNotBlank()) {
@@ -1106,7 +1238,7 @@ object StreamcDecryptor {
                                         } else {
                                             ResolvedPlaylist(finalPlaylistUrl, plainPlaylist, hdrs)
                                         }
-                                        ResolveInternal(resolvedFinal, metaTtl)
+                                        ResolveInternal(resolvedFinal, metaTtl, metaComputedAt)
                                     } else {
                                         null
                                     }
@@ -1129,8 +1261,9 @@ object StreamcDecryptor {
                             null
                         } else {
                             val hdrs = buildStreamcHeaders(finalBaseUrl, finalOrigin, s02d)
-                            val metaTtl = computeMetaTtlMs(preissued, s02d, System.currentTimeMillis())
-                            ResolveInternal(ResolvedPlaylist(directPlaylist, null, hdrs), metaTtl)
+                            val metaComputedAt = System.currentTimeMillis()
+                            val metaTtl = computeMetaTtlMs(preissued, s02d, metaComputedAt)
+                            ResolveInternal(ResolvedPlaylist(directPlaylist, null, hdrs), metaTtl, metaComputedAt)
                         }
                     }
                 }
@@ -1146,7 +1279,7 @@ object StreamcDecryptor {
             // Tuần tự hóa fallback WebView (tối đa 1 instance), gọi resolveUsingWebView trực tiếp (tránh chain.proceed dư)
             // và giữ timeout rộng hơn cho lần khởi tạo lạnh trên Android TV
             val resolvedEntry: ResolveInternal? = decrypted ?: webViewMutex.withLock {
-                if (isHostFlagged(webViewTimeoutHosts, originKey, System.currentTimeMillis())) {
+                if (isHostFlagged(webViewTimeoutHosts, originKey, System.currentTimeMillis(), WEBVIEW_FAIL_COOLDOWN_MS)) {
                     return@withLock null
                 }
                 wasColdStart = WebViewResolver.webViewUserAgent == null
@@ -1181,7 +1314,7 @@ object StreamcDecryptor {
                         capturedReq.get() ?: extraReqs.firstOrNull { req ->
                             isMatchedStreamUrl(req.url.toString(), cleanEmbed)
                         }
-                    }
+                    } ?: capturedReq.get()
                     if (outReq != null) {
                         webViewCompletedCleanly = true
                     } else {
@@ -1212,7 +1345,14 @@ object StreamcDecryptor {
                 negativeCache.remove(cleanEmbed)
                 webViewTimeoutHosts.remove(originKey)
                 var ttlMs = computeTokenTtlMs(resolved.url, storeNow)
-                resolvedEntry.metaTtlMs?.let { ttlMs = minOf(ttlMs, it) }
+                resolvedEntry.metaTtlMs?.let { rawMetaTtl ->
+                    val elapsed = if (resolvedEntry.metaComputedAtMs > 0L && storeNow >= resolvedEntry.metaComputedAtMs) {
+                        storeNow - resolvedEntry.metaComputedAtMs
+                    } else {
+                        0L
+                    }
+                    ttlMs = minOf(ttlMs, maxOf(0L, rawMetaTtl - elapsed))
+                }
                 val hasS02dHeaders = resolved.headers.keys.any {
                     it.equals("X-Stream-Proof", ignoreCase = true) || it.equals("X-Stream-Ticket", ignoreCase = true)
                 }
@@ -1274,8 +1414,10 @@ object AnimeMappingHelper {
     private fun extractMappingsObject(text: String): JSONObject? {
         val clean = text.removePrefix("\uFEFF").trimStart()
         if (!clean.startsWith("{")) return null
-        val keyIdx = clean.lastIndexOf("\"mappings\"")
-        if (keyIdx != -1) {
+        var searchFrom = clean.length
+        while (searchFrom > 0) {
+            val keyIdx = clean.lastIndexOf("\"mappings\"", searchFrom)
+            if (keyIdx == -1) break
             var pos = keyIdx + "\"mappings\"".length
             while (pos < clean.length && clean[pos].isWhitespace()) pos++
             if (pos < clean.length && clean[pos] == ':') {
@@ -1325,6 +1467,7 @@ object AnimeMappingHelper {
                     }
                 }
             }
+            searchFrom = keyIdx - 1
         }
         val root = runCatching { JSONObject(clean) }.getOrNull() ?: return null
         return root.optJSONObject("mappings") ?: root
@@ -1349,14 +1492,22 @@ object AnimeMappingHelper {
 
             var cacheableEmpty = false
             val resolved = try {
-                val resp = http.get("https://api.ani.zip/mappings?themoviedb_id=$tmdbId", timeout = 3L)
+                val resp = executeBoundedHttp(
+                    http = http,
+                    url = "https://api.ani.zip/mappings?themoviedb_id=$tmdbId",
+                    headers = mapOf("Accept" to "application/json"),
+                    maxBytes = 2 * 1024 * 1024,
+                    connectTimeoutMs = 2_000L,
+                    readTimeoutMs = 2_500L,
+                    callTimeoutMs = 3_000L
+                )
                 if (resp.code == 404) {
                     cacheableEmpty = true
                     ExternalIds()
                 } else if (resp.code !in 200..299) {
                     ExternalIds()
                 } else {
-                    val mappings = extractMappingsObject(resp.text)
+                    val mappings = resp.text?.let { extractMappingsObject(it) }
                     val parsed = ExternalIds(
                         malId = mappings?.str("mal_id")?.toIntOrNull()?.takeIf { it > 0 },
                         aniListId = mappings?.str("anilist_id")?.toIntOrNull()?.takeIf { it > 0 },
@@ -1469,6 +1620,11 @@ object PageDeduplicator {
 
     fun dedupePage(rowKey: String, page: Int, items: List<SearchResponse>): List<SearchResponse> {
         val now = System.currentTimeMillis()
+        // Precompute URL/title keys outside the per-row lock to reduce contention across concurrent pages
+        val precomputedKeys = ArrayList<Pair<String, String?>>(items.size)
+        for (item in items) {
+            precomputedKeys.add(keysOf(item))
+        }
         if (rowBuckets.size >= MAX_TRACKED_ROWS && !rowBuckets.containsKey(rowKey)) {
             rowBuckets.entries.minByOrNull { it.value.lastAccessAt }?.key?.let { rowBuckets.remove(it) }
         }
@@ -1508,8 +1664,8 @@ object PageDeduplicator {
             val seenThisPage = HashSet<String>(items.size * 2)
             val allKeysThisPage = HashSet<String>(items.size * 2)
             val out = ArrayList<SearchResponse>(items.size)
-            for (item in items) {
-                val (uKey, tKey) = keysOf(item)
+            for (idx in items.indices) {
+                val (uKey, tKey) = precomputedKeys[idx]
                 val dupBefore = seenBefore.contains(uKey) || (tKey != null && seenBefore.contains(tKey))
                 val dupHere = seenThisPage.contains(uKey) || (tKey != null && seenThisPage.contains(tKey))
                 allKeysThisPage.add(uKey)
@@ -1517,7 +1673,7 @@ object PageDeduplicator {
                 if (!dupBefore && !dupHere) {
                     seenThisPage.add(uKey)
                     if (tKey != null) seenThisPage.add(tKey)
-                    out.add(item)
+                    out.add(items[idx])
                 }
             }
             state.pageMap[page] = allKeysThisPage

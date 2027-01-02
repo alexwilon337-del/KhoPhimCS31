@@ -1264,6 +1264,7 @@ class YanHH3DProvider : MainAPI() {
     )
 
     private val LINK_CACHE_TTL_MS = 2 * 60 * 1000L
+    private val LINK_CACHE_S02D_TTL_MS = 60 * 1000L
     private val WATCH_SERVERS_CACHE_TTL_MS = 15 * 60 * 1000L
     private val MAX_LINK_CACHE = 120
     private val MAX_WATCH_SERVERS_CACHE = 60
@@ -1280,7 +1281,7 @@ class YanHH3DProvider : MainAPI() {
     ) {
         if (cache.size < maxSize) return
         for ((k, v) in cache.entries.toList()) {
-            if (now >= v.first && now - v.first >= ttlMs) cache.remove(k, v)
+            if (now < v.first || now - v.first >= ttlMs) cache.remove(k, v)
         }
         if (cache.size >= maxSize) {
             val dropCount = (cache.size - maxSize) + (maxSize / 4).coerceAtLeast(1)
@@ -1305,7 +1306,8 @@ class YanHH3DProvider : MainAPI() {
             val head = if (peekRead > 0) String(peek, 0, peekRead, Charsets.UTF_8).removePrefix("\uFEFF").trimStart() else ""
             return BoundedReadResult("", overflowed = true, isM3u8Prefix = head.startsWith("#EXTM3U", ignoreCase = true))
         }
-        val out = java.io.ByteArrayOutputStream()
+        val initialCap = if (declaredLen in 1L..maxBytes.toLong()) declaredLen.toInt() else minOf(maxBytes, 16 * 1024)
+        val out = java.io.ByteArrayOutputStream(initialCap)
         val buf = ByteArray(8192)
         val prefixBuf = ByteArray(64)
         var prefixLen = 0
@@ -1868,11 +1870,15 @@ class YanHH3DProvider : MainAPI() {
                                     } else {
                                         val skipBody = (ct.startsWith("video/") && !ct.contains("mpegurl")) || ct.startsWith("image/")
                                         if (skipBody) {
-                                            Triple(code, "", fUrl to null)
+                                            Triple(-4, "", fUrl to null)
                                         } else {
                                             val bodyRes = readBodyBoundedResult(resp, 2 * 1024 * 1024)
-                                            if (bodyRes.overflowed && (bodyRes.isM3u8Prefix || ct.contains("mpegurl"))) {
-                                                Triple(-3, "", fUrl to null)
+                                            if (bodyRes.overflowed) {
+                                                if (bodyRes.isM3u8Prefix || ct.contains("mpegurl")) {
+                                                    Triple(-3, "", fUrl to null)
+                                                } else {
+                                                    Triple(-4, "", fUrl to null)
+                                                }
                                             } else {
                                                 Triple(code, bodyRes.text, fUrl to null)
                                             }
@@ -1902,7 +1908,7 @@ class YanHH3DProvider : MainAPI() {
                     if (statusCode == -3) {
                         return SingleResolveResult(finalUrl, usedReferer, prefetchedPlaylist = null, forceType = ExtractorLinkType.M3U8)
                     }
-                    if (statusCode == -1) return null
+                    if (statusCode == -1 || statusCode == -4) return null
                     if (resText.isNotBlank()) break
                     if ((statusCode == 401 || statusCode == 403) &&
                         !triedBareOnCrossOrigin &&
@@ -1967,7 +1973,8 @@ class YanHH3DProvider : MainAPI() {
         resolvedDataUrl: String,
         anyExternal: AtomicBoolean,
         safeSubtitleCallback: (SubtitleFile) -> Unit,
-        safeCallback: (ExtractorLink) -> Unit
+        safeCallback: (ExtractorLink) -> Unit,
+        deferredExtractors: MutableList<String>? = null
     ): List<RawResolved> {
         val cleanMainRef = "${mainUrl.trimEnd('/')}/"
         val mainOrigin = originOf(cleanMainRef)
@@ -2012,23 +2019,28 @@ class YanHH3DProvider : MainAPI() {
                 } else {
                     val srcOrigin = originOf(srcUrl)
                     val isOwnHost = srcOrigin != null && (srcOrigin == mainOrigin || srcOrigin == dataOrigin)
-                    if (allowGenericExtractor &&
-                        !isOwnHost &&
+                    if (!isOwnHost &&
                         !srcUrl.contains("streamc", ignoreCase = true) &&
                         !srcUrl.contains("streamrpt", ignoreCase = true)
                     ) {
-                        val extTimeout = if (anyExternal.get()) 4_000L else 8_000L
-                        val extOk = try {
-                            withTimeoutOrNull(extTimeout) {
-                                loadExtractor(srcUrl, resolvedDataUrl, safeSubtitleCallback, safeCallback)
-                            } == true
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            false
-                        }
-                        if (extOk) {
-                            anyExternal.set(true)
+                        if (allowGenericExtractor) {
+                            val extTimeout = if (anyExternal.get()) 4_000L else 8_000L
+                            val extOk = try {
+                                withTimeoutOrNull(extTimeout) {
+                                    loadExtractor(srcUrl, resolvedDataUrl, safeSubtitleCallback, safeCallback)
+                                } == true
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                false
+                            }
+                            if (extOk) {
+                                anyExternal.set(true)
+                            }
+                        } else if (deferredExtractors != null) {
+                            synchronized(deferredExtractors) {
+                                if (srcUrl !in deferredExtractors) deferredExtractors.add(srcUrl)
+                            }
                         }
                     }
                     null
@@ -2055,7 +2067,12 @@ class YanHH3DProvider : MainAPI() {
             val streamcStillValid = cached.all {
                 !it.srcUrl.contains("streamc", ignoreCase = true) || StreamcDecryptor.isCached(it.srcUrl)
             }
-            if (now >= ts && now - ts < LINK_CACHE_TTL_MS && cached.isNotEmpty() && streamcStillValid) {
+            val effectiveTtl = if (cached.any { hasStreamProofHeaders(it.extraHeaders) }) {
+                LINK_CACHE_S02D_TTL_MS
+            } else {
+                LINK_CACHE_TTL_MS
+            }
+            if (now >= ts && now - ts < effectiveTtl && cached.isNotEmpty() && streamcStillValid) {
                 var prewarmedM3u8 = false
                 for (link in cached) {
                     val isM3u8 = effectiveStreamType(link.streamUrl, link.forceType) == ExtractorLinkType.M3U8
@@ -2099,7 +2116,12 @@ class YanHH3DProvider : MainAPI() {
                 if (parsed.isNotEmpty()) {
                     val ts = System.currentTimeMillis()
                     pruneCache(watchServersCache, MAX_WATCH_SERVERS_CACHE, WATCH_SERVERS_CACHE_TTL_MS, ts)
-                    watchServersCache[resolvedDataUrl.trimEnd('/')] = ts to parsed
+                    val entry = ts to parsed
+                    val resolvedKey = resolvedDataUrl.trimEnd('/')
+                    watchServersCache[resolvedKey] = entry
+                    if (targetKey != resolvedKey) {
+                        watchServersCache[targetKey] = entry
+                    }
                 }
             }
         }
@@ -2133,14 +2155,17 @@ class YanHH3DProvider : MainAPI() {
         val safeCallback: (ExtractorLink) -> Unit = { link ->
             synchronized(emitLock) { callback(link) }
         }
+        val deferredGenericEmbeds = ArrayList<String>()
+        val hasPrimaryFastServers = fastAndPairedServers.any { isFastServerPair(it.first, it.second) }
 
         val resolvedRaw = resolveServerBatch(
             servers = fastAndPairedServers,
-            allowGenericExtractor = true,
+            allowGenericExtractor = !hasPrimaryFastServers,
             resolvedDataUrl = resolvedDataUrl,
             anyExternal = anyExternal,
             safeSubtitleCallback = safeSubtitleCallback,
-            safeCallback = safeCallback
+            safeCallback = safeCallback,
+            deferredExtractors = deferredGenericEmbeds
         )
         val attemptedSrcUrls = fastAndPairedServers.mapTo(HashSet()) { it.second }
 
@@ -2157,11 +2182,12 @@ class YanHH3DProvider : MainAPI() {
                 allRaw.addAll(
                     resolveServerBatch(
                         servers = remaining,
-                        allowGenericExtractor = !anyExternal.get(),
+                        allowGenericExtractor = !anyExternal.get() && !hasPrimaryFastServers,
                         resolvedDataUrl = resolvedDataUrl,
                         anyExternal = anyExternal,
                         safeSubtitleCallback = safeSubtitleCallback,
-                        safeCallback = safeCallback
+                        safeCallback = safeCallback,
+                        deferredExtractors = deferredGenericEmbeds
                     )
                 )
                 attemptedAllWorking = attemptedSrcUrls.size >= workingServers.size
@@ -2371,6 +2397,28 @@ class YanHH3DProvider : MainAPI() {
                             extraHeaders = item.extraHeaders
                         )
                     )
+                }
+            }
+        }
+
+        if ((finalLinks.isEmpty() || finalLinks.none { !it.isDegraded }) &&
+            !anyExternal.get() &&
+            deferredGenericEmbeds.isNotEmpty()
+        ) {
+            val embedsSnapshot = synchronized(deferredGenericEmbeds) { deferredGenericEmbeds.toList() }
+            embedsSnapshot.mapBounded(4) { embedUrl ->
+                val extTimeout = if (anyExternal.get()) 4_000L else 6_000L
+                val extOk = try {
+                    withTimeoutOrNull(extTimeout) {
+                        loadExtractor(embedUrl, resolvedDataUrl, safeSubtitleCallback, safeCallback)
+                    } == true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                if (extOk) {
+                    anyExternal.set(true)
                 }
             }
         }
@@ -2819,15 +2867,25 @@ class YanHH3DProvider : MainAPI() {
                     resolvedReferer = effectiveReferer
                 )
             }
-            val (segCode, bareProbe) = probeTikTokSegmentOnce(varFirstSeg, "")
+            val initialRef = effectiveReferer
+            val (bareRes, refRes) = if (initialRef.isNotBlank()) {
+                coroutineScope {
+                    val bareJob = async(Dispatchers.IO) { probeTikTokSegmentOnce(varFirstSeg, "") }
+                    val refJob = async(Dispatchers.IO) { probeTikTokSegmentOnce(varFirstSeg, initialRef) }
+                    bareJob.await() to refJob.await()
+                }
+            } else {
+                probeTikTokSegmentOnce(varFirstSeg, "") to null
+            }
+            val (segCode, bareProbe) = bareRes
             var segProbe = bareProbe
             var neededRef = false
-            if ((segCode == 401 || segCode == 403) && effectiveReferer.isNotBlank()) {
-                segProbe = probeTikTokSegmentOnce(varFirstSeg, effectiveReferer).second
+            if ((segCode == 401 || segCode == 403) && refRes != null) {
+                segProbe = refRes.second
                 neededRef = segProbe.ok
             }
-            if (effectiveReferer.isNotBlank() && segProbe.ok && !neededRef) {
-                val refCode = probeTikTokSegmentOnce(varFirstSeg, effectiveReferer).first
+            if (initialRef.isNotBlank() && segProbe.ok && !neededRef && refRes != null) {
+                val refCode = refRes.first
                 if (refCode == 401 || refCode == 403) {
                     effectiveReferer = ""
                 }
@@ -2864,37 +2922,53 @@ class YanHH3DProvider : MainAPI() {
             )
         }
 
+        val initialRef = effectiveReferer
         val checkIndices = listOf(0, minOf(1, segs.lastIndex), minOf(3, segs.lastIndex)).distinct()
-        val results = coroutineScope {
-            checkIndices.map { idx ->
+        val (results, refCheckRes) = coroutineScope {
+            val refCheckJob = if (initialRef.isNotBlank()) {
+                async(Dispatchers.IO) { probeTikTokSegmentOnce(segs[0], initialRef) }
+            } else null
+            val segJobs = checkIndices.map { idx ->
                 async(Dispatchers.IO) {
                     val (firstCode, firstProbe) = probeTikTokSegmentOnce(segs[idx], "")
-                    if ((firstCode == 401 || firstCode == 403) && effectiveReferer.isNotBlank()) {
-                        val refProbe = probeTikTokSegmentOnce(segs[idx], effectiveReferer).second
+                    if ((firstCode == 401 || firstCode == 403) && initialRef.isNotBlank()) {
+                        val refProbe = if (idx == 0 && refCheckJob != null) {
+                            refCheckJob.await().second
+                        } else {
+                            probeTikTokSegmentOnce(segs[idx], initialRef).second
+                        }
                         Triple(idx, refProbe, refProbe.ok)
                     } else {
                         Triple(idx, firstProbe, false)
                     }
                 }
-            }.awaitAll()
+            }
+            segJobs.awaitAll() to refCheckJob?.await()
         }
         val working = results.count { it.second.ok }
         val anyTimedOut = results.any { it.second.timedOut }
         val anyNeededRef = results.any { it.third }
-        if (effectiveReferer.isNotBlank() && working > 0 && !anyNeededRef) {
-            val bareOkIdx = results.firstOrNull { it.second.ok }?.first
-            if (bareOkIdx != null) {
-                val refCheckCode = probeTikTokSegmentOnce(segs[bareOkIdx], effectiveReferer).first
-                if (refCheckCode == 401 || refCheckCode == 403) {
-                    effectiveReferer = ""
+        val firstSegOk = results.firstOrNull()?.second?.ok == true
+        if (initialRef.isNotBlank() && working > 0 && !anyNeededRef) {
+            val refCheckCode = if (firstSegOk && refCheckRes != null) {
+                refCheckRes.first
+            } else {
+                val bareOkIdx = results.firstOrNull { it.second.ok }?.first
+                if (bareOkIdx != null && bareOkIdx != 0) {
+                    probeTikTokSegmentOnce(segs[bareOkIdx], initialRef).first
+                } else {
+                    refCheckRes?.first ?: 0
                 }
+            }
+            if (refCheckCode == 401 || refCheckCode == 403) {
+                effectiveReferer = ""
             }
         }
         return TikTokProbeResult(
             healthy = (working == checkIndices.size),
             playlistText = safePl,
             workingSegments = working,
-            firstSegOk = results.firstOrNull()?.second?.ok == true,
+            firstSegOk = firstSegOk,
             timedOut = anyTimedOut,
             resolvedReferer = effectiveReferer
         )

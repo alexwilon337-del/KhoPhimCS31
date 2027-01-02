@@ -11,7 +11,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Lấy danh sách diễn viên kèm ảnh đại diện từ TMDB khi phim có `tmdb_id`,
- * kèm cache trong RAM (30 phút) và timeout ngắn (2s) để không làm chậm trang chi tiết phim.
+ * kèm cache trong RAM (30 phút) và timeout ngắn (2.5s) để không làm chậm trang chi tiết phim.
  */
 object TmdbCreditsHelper {
     private const val TMDB_API_KEY = "e6333b32409e02a4a6eba6fb7ff866bb"
@@ -19,6 +19,7 @@ object TmdbCreditsHelper {
     private const val CACHE_TTL_MS = 30 * 60 * 1000L
     private const val EMPTY_CACHE_TTL_MS = 5 * 60 * 1000L
     private const val MAX_CACHE_ENTRIES = 200
+    private const val MAX_RESPONSE_BYTES = 256 * 1024
 
     private data class CacheEntry(
         val timestamp: Long,
@@ -49,16 +50,15 @@ object TmdbCreditsHelper {
         isMovie: Boolean,
         fallbackNames: List<String>
     ): List<ActorData> {
-        val fallback = buildFallback(fallbackNames)
-        if (tmdbId <= 0) return fallback
+        if (tmdbId <= 0) return buildFallback(fallbackNames)
 
         val mediaType = if (isMovie) "movie" else "tv"
         val cacheKey = "$mediaType:$tmdbId"
         val now = System.currentTimeMillis()
         cache[cacheKey]?.let { entry ->
             val ttl = if (entry.isEmpty) EMPTY_CACHE_TTL_MS else CACHE_TTL_MS
-            if (now - entry.timestamp < ttl) {
-                return if (entry.actors.isNotEmpty()) entry.actors else fallback
+            if (now >= entry.timestamp && now - entry.timestamp < ttl) {
+                return if (entry.actors.isNotEmpty()) entry.actors else buildFallback(fallbackNames)
             }
             cache.remove(cacheKey, entry)
         }
@@ -67,8 +67,8 @@ object TmdbCreditsHelper {
             val checkNow = System.currentTimeMillis()
             cache[cacheKey]?.let { entry ->
                 val ttl = if (entry.isEmpty) EMPTY_CACHE_TTL_MS else CACHE_TTL_MS
-                if (checkNow - entry.timestamp < ttl) {
-                    return@withLock if (entry.actors.isNotEmpty()) entry.actors else fallback
+                if (checkNow >= entry.timestamp && checkNow - entry.timestamp < ttl) {
+                    return@withLock if (entry.actors.isNotEmpty()) entry.actors else buildFallback(fallbackNames)
                 }
                 cache.remove(cacheKey, entry)
             }
@@ -76,14 +76,22 @@ object TmdbCreditsHelper {
             var cacheableEmpty = false
             val parsed = try {
                 val url = "https://api.themoviedb.org/3/$mediaType/$tmdbId/credits?api_key=$TMDB_API_KEY"
-                val resp = http.get(url, timeout = 3L)
+                val resp = executeBoundedHttp(
+                    http = http,
+                    url = url,
+                    headers = mapOf("Accept" to "application/json"),
+                    maxBytes = MAX_RESPONSE_BYTES,
+                    connectTimeoutMs = 2_000L,
+                    readTimeoutMs = 2_000L,
+                    callTimeoutMs = 2_500L
+                )
                 if (resp.code == 404) {
                     cacheableEmpty = true
                     emptyList()
                 } else if (resp.code !in 200..299) {
                     emptyList()
                 } else {
-                    val text = resp.text.removePrefix("\uFEFF").trimStart()
+                    val text = resp.text?.removePrefix("\uFEFF")?.trimStart().orEmpty()
                     if (!text.startsWith("{")) {
                         emptyList()
                     } else {
@@ -110,12 +118,12 @@ object TmdbCreditsHelper {
                     timestampOf = { it.timestamp },
                     isExpired = { cur, entry ->
                         val ttl = if (entry.isEmpty) EMPTY_CACHE_TTL_MS else CACHE_TTL_MS
-                        cur - entry.timestamp >= ttl
+                        cur < entry.timestamp || cur - entry.timestamp >= ttl
                     }
                 )
                 cache[cacheKey] = CacheEntry(System.currentTimeMillis(), parsed, isEmpty = parsed.isEmpty())
             }
-            if (parsed.isNotEmpty()) parsed else fallback
+            if (parsed.isNotEmpty()) parsed else buildFallback(fallbackNames)
         }
     }
 

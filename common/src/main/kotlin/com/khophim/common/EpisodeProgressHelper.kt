@@ -13,7 +13,7 @@ object EpisodeProgressHelper {
         "teaser", "preview", "coming soon", "upcoming", "not yet aired"
     )
     private val pairRegex = Regex("""(?<![\d/])(\d+)\s*/\s*(\d+)(?![\d/])""")
-    private val rangeRegex = Regex("""\b\d+\s*[~–—-]\s*(\d+)\b""")
+    private val rangeRegex = Regex("""(?<![\d-])\d+\s*[~–—-]\s*(\d+)(?![\d-])""")
     private val labeledEpRegex = Regex(
         """(?:^|[^\p{L}\p{N}])(?:tập|tap|ep|episode)[\s.:#-]*(\d+)""",
         RegexOption.IGNORE_CASE
@@ -33,11 +33,10 @@ object EpisodeProgressHelper {
         spans.any { range.first <= it.last && range.last >= it.first }
 
     private fun isNonEpMatch(text: String, match: MatchResult, checkPrefix: Boolean): Boolean {
-        val tail = text.substring(match.range.last + 1)
-        if (nonEpUnitRegex.containsMatchIn(tail)) return true
-        if (checkPrefix) {
-            val head = text.substring(0, match.range.first)
-            if (nonEpPrefixRegex.containsMatchIn(head)) return true
+        val tailStart = match.range.last + 1
+        if (tailStart < text.length && nonEpUnitRegex.containsMatchIn(text.substring(tailStart))) return true
+        if (checkPrefix && match.range.first > 0) {
+            if (nonEpPrefixRegex.containsMatchIn(text.substring(0, match.range.first))) return true
         }
         return false
     }
@@ -62,7 +61,10 @@ object EpisodeProgressHelper {
                 rejectedSpans.add(m.range)
                 continue
             }
-            m.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let { return it }
+            val cur = m.groupValues.getOrNull(1)?.toIntOrNull()
+            if (cur != null && cur > 0) return cur
+            // Prevent fallback regexes from picking up the denominator (e.g. "0/12" -> 12)
+            rejectedSpans.add(m.range)
         }
         for (m in rangeRegex.findAll(clean)) {
             if (isNonEpMatch(clean, m, checkPrefix = true)) {
@@ -87,7 +89,14 @@ object EpisodeProgressHelper {
 
     fun parsePositiveInt(raw: Any?): Int? {
         return when (raw) {
-            is Number -> raw.toInt().takeIf { it > 0 }
+            is Int -> raw.takeIf { it > 0 }
+            is Long -> raw.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
+            is Short -> raw.toInt().takeIf { it > 0 }
+            is Byte -> raw.toInt().takeIf { it > 0 }
+            is Number -> {
+                val d = raw.toDouble()
+                if (d.isNaN() || d.isInfinite() || d < 1.0 || d > Int.MAX_VALUE.toDouble()) null else d.toInt()
+            }
             is String -> {
                 val clean = raw.trim()
                 clean.toIntOrNull()?.takeIf { it > 0 }
