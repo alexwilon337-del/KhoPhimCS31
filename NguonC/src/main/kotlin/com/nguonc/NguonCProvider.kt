@@ -1249,8 +1249,9 @@ class NguonCProvider : MainAPI() {
 
     private fun isUsableHlsPlaylist(text: String?): Boolean {
         if (text.isNullOrBlank()) return false
-        val trimmed = text.trimStart()
+        val trimmed = text.trimStart { it.isWhitespace() || it == '\uFEFF' }
         if (!trimmed.startsWith("#EXTM3U", ignoreCase = true)) return false
+        if (trimmed.contains("#ENC-AESGCM", ignoreCase = true)) return false
         if (trimmed.contains("#EXT-X-STREAM-INF", ignoreCase = true)) return true
         return trimmed.lineSequence().any { line ->
             val t = line.trim()
@@ -1310,8 +1311,8 @@ class NguonCProvider : MainAPI() {
                 return MediaReadResult(playlistText = null, detectedType = binType)
             }
         }
-        val headText = String(buffer, 0, headLen, Charsets.UTF_8).removePrefix("\uFEFF")
-        val trimmedHead = headText.trimStart()
+        val headText = String(buffer, 0, headLen, Charsets.UTF_8)
+        val trimmedHead = headText.trimStart { it.isWhitespace() || it == '\uFEFF' }
         if (!trimmedHead.startsWith("#EXTM3U", ignoreCase = true)) {
             if (trimmedHead.contains("<MPD", ignoreCase = true)) {
                 return MediaReadResult(playlistText = null, detectedType = ExtractorLinkType.DASH)
@@ -1333,7 +1334,7 @@ class NguonCProvider : MainAPI() {
             }
             out.write(buffer, 0, n)
         }
-        val fullText = out.toString("UTF-8").removePrefix("\uFEFF")
+        val fullText = out.toString("UTF-8").trimStart { it.isWhitespace() || it == '\uFEFF' }
         return if (isUsableHlsPlaylist(fullText)) {
             MediaReadResult(playlistText = fullText, detectedType = ExtractorLinkType.M3U8)
         } else {
@@ -1524,6 +1525,26 @@ class NguonCProvider : MainAPI() {
             }
         }
 
+    private fun withPreservedExtraHeaders(
+        base: Map<String, String>,
+        primary: Map<String, String>
+    ): Map<String, String> {
+        var merged: LinkedHashMap<String, String>? = null
+        for ((k, v) in primary) {
+            val cleanKey = k.trim()
+            if (cleanKey.isEmpty() || v.isBlank()) continue
+            if (cleanKey.equals("User-Agent", ignoreCase = true) ||
+                cleanKey.equals("Referer", ignoreCase = true) ||
+                cleanKey.equals("Origin", ignoreCase = true)
+            ) continue
+            if (merged == null) {
+                merged = LinkedHashMap<String, String>(base.size + 2).apply { putAll(base) }
+            }
+            merged[cleanKey] = v
+        }
+        return merged ?: base
+    }
+
     private suspend fun probeMediaCandidate(
         candidateUrl: String,
         primaryReferer: String,
@@ -1539,19 +1560,22 @@ class NguonCProvider : MainAPI() {
         }
         val attempts = ArrayList<Pair<String, Map<String, String>>>(3)
         attempts.add(primaryReferer to primaryHeaders)
-        val bareHeaders = mapOf("User-Agent" to CHROME_UA)
-        if (primaryHeaders != bareHeaders) {
+        val bareHeaders = withPreservedExtraHeaders(mapOf("User-Agent" to CHROME_UA), primaryHeaders)
+        if (attempts.none { it.second == bareHeaders }) {
             attempts.add("" to bareHeaders)
         }
         if (tryOwnOriginOnAuthFail) {
             val ownOrigin = originOf(candidateUrl)
             val ownRef = "$ownOrigin/"
-            val ownHeaders = mapOf(
-                "User-Agent" to CHROME_UA,
-                "Referer" to ownRef,
-                "Origin" to ownOrigin
+            val ownHeaders = withPreservedExtraHeaders(
+                mapOf(
+                    "User-Agent" to CHROME_UA,
+                    "Referer" to ownRef,
+                    "Origin" to ownOrigin
+                ),
+                primaryHeaders
             )
-            if (ownHeaders != primaryHeaders) {
+            if (attempts.none { it.second == ownHeaders }) {
                 attempts.add(ownRef to ownHeaders)
             }
         }
@@ -1690,6 +1714,65 @@ class NguonCProvider : MainAPI() {
         }
     }
 
+    private suspend fun probePrefetchedPlaylist(
+        url: String,
+        referer: String,
+        headers: Map<String, String>,
+        playlist: String,
+        fallbackOrigin: String
+    ): MediaProbeOutcome {
+        val firstSeg = extractFirstMediaSegmentUrl(playlist, url)
+        if (firstSeg != null) {
+            return when (probeFirstSegment(firstSeg, headers)) {
+                401, 403 -> MediaProbeOutcome.AuthDenied(url)
+                404, 410 -> MediaProbeOutcome.Dead(url)
+                else -> MediaProbeOutcome.Valid(
+                    StreamcResolution(url, playlist, headers, referer, type = ExtractorLinkType.M3U8, verifiedAlive = true)
+                )
+            }
+        }
+        val variantUrl = extractBestVariantUrl(playlist, url)
+        if (variantUrl != null) {
+            val varResp = try {
+                probePlaylistForStreamc(variantUrl, headers)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return MediaProbeOutcome.Transient(
+                    StreamcResolution(url, playlist, headers, referer, type = ExtractorLinkType.M3U8, verifiedAlive = false)
+                )
+            }
+            when (varResp.code) {
+                401, 403 -> return MediaProbeOutcome.AuthDenied(url)
+                404, 410 -> return MediaProbeOutcome.Dead(url)
+                !in 200..299 -> return MediaProbeOutcome.Transient(
+                    StreamcResolution(url, playlist, headers, referer, type = ExtractorLinkType.M3U8, verifiedAlive = false)
+                )
+            }
+            val varRead = varResp.readResult
+            if (varRead == null || varRead.detectedType == null) {
+                return MediaProbeOutcome.Dead(url)
+            }
+            val varPl = if (varRead.detectedType == ExtractorLinkType.M3U8) varRead.playlistText else null
+            if (varPl != null) {
+                val safeVarFinal = normalizeStreamUrl(varResp.finalUrl, fallbackOrigin) ?: variantUrl
+                val varFirstSeg = extractFirstMediaSegmentUrl(varPl, safeVarFinal)
+                if (varFirstSeg != null) {
+                    return when (probeFirstSegment(varFirstSeg, headers)) {
+                        401, 403 -> MediaProbeOutcome.AuthDenied(url)
+                        404, 410 -> MediaProbeOutcome.Dead(url)
+                        else -> MediaProbeOutcome.Valid(
+                            StreamcResolution(url, playlist, headers, referer, type = ExtractorLinkType.M3U8, verifiedAlive = true)
+                        )
+                    }
+                }
+            }
+        }
+        return MediaProbeOutcome.Valid(
+            StreamcResolution(url, playlist, headers, referer, type = ExtractorLinkType.M3U8, verifiedAlive = true)
+        )
+    }
+
     private suspend fun resolveStreamcWithRetry(embed: String): StreamcResolution? {
         val embedOrigin = originOf(embed)
         val embedHeaders = mapOf(
@@ -1705,21 +1788,25 @@ class NguonCProvider : MainAPI() {
             throw e
         } catch (_: Exception) {
             null
+        } ?: return null
+        val first = normalizeStreamUrl(firstResolved.url, embedOrigin) ?: return null
+        val firstHdrs = firstResolved.headers.ifEmpty { embedHeaders }
+        val firstReferer = firstHdrs["Referer"] ?: embed
+        val firstPlaylist = firstResolved.playlistText?.takeIf { isUsableHlsPlaylist(it) }
+        val firstProbe = if (firstPlaylist != null) {
+            probePrefetchedPlaylist(first, firstReferer, firstHdrs, firstPlaylist, embedOrigin)
+        } else {
+            probeMediaCandidate(first, firstReferer, firstHdrs, embedOrigin, tryOwnOriginOnAuthFail = true)
         }
-        val first = normalizeStreamUrl(firstResolved?.url, embedOrigin) ?: return null
-        val firstHdrs = firstResolved?.headers?.takeIf { it.isNotEmpty() } ?: embedHeaders
-        val firstPlaylist = firstResolved?.playlistText
-        if (!firstPlaylist.isNullOrBlank()) {
-            return StreamcResolution(first, firstPlaylist, firstHdrs, embed, type = detectLinkType(first), verifiedAlive = true, probeState = 0)
-        }
-        when (val firstProbe = probeMediaCandidate(first, embed, firstHdrs, embedOrigin, tryOwnOriginOnAuthFail = true)) {
+        when (firstProbe) {
             is MediaProbeOutcome.Valid -> return firstProbe.resolution
             is MediaProbeOutcome.Transient -> return firstProbe.resolution
             is MediaProbeOutcome.AuthDenied, is MediaProbeOutcome.Dead -> {
                 val firstState = if (firstProbe is MediaProbeOutcome.AuthDenied) 1 else 2
                 // Chỉ invalidate và chạy lại nếu URL đầu lấy từ cache cũ; tránh mở lại WebView 2 lần cho link vừa lấy
                 if (!wasCached) {
-                    return StreamcResolution(first, null, firstHdrs, embed, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
+                    if (firstState == 2) StreamcDecryptor.invalidate(embed)
+                    return StreamcResolution(first, null, firstHdrs, firstReferer, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
                 }
                 StreamcDecryptor.invalidate(embed)
                 val refreshedResolved = try {
@@ -1731,18 +1818,25 @@ class NguonCProvider : MainAPI() {
                 }
                 val refreshed = normalizeStreamUrl(refreshedResolved?.url, embedOrigin)
                 if (refreshed == null || refreshed == first) {
-                    return StreamcResolution(first, null, firstHdrs, embed, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
+                    if (firstState == 2 && refreshed == first) StreamcDecryptor.invalidate(embed)
+                    return StreamcResolution(first, null, firstHdrs, firstReferer, type = detectLinkType(first), verifiedAlive = false, probeState = firstState)
                 }
                 val refreshedHdrs = refreshedResolved?.headers?.takeIf { it.isNotEmpty() } ?: embedHeaders
-                val refreshedPlaylist = refreshedResolved?.playlistText
-                if (!refreshedPlaylist.isNullOrBlank()) {
-                    return StreamcResolution(refreshed, refreshedPlaylist, refreshedHdrs, embed, type = detectLinkType(refreshed), verifiedAlive = true, probeState = 0)
+                val refreshedReferer = refreshedHdrs["Referer"] ?: embed
+                val refreshedPlaylist = refreshedResolved?.playlistText?.takeIf { isUsableHlsPlaylist(it) }
+                val secondProbe = if (refreshedPlaylist != null) {
+                    probePrefetchedPlaylist(refreshed, refreshedReferer, refreshedHdrs, refreshedPlaylist, embedOrigin)
+                } else {
+                    probeMediaCandidate(refreshed, refreshedReferer, refreshedHdrs, embedOrigin, tryOwnOriginOnAuthFail = true)
                 }
-                return when (val secondProbe = probeMediaCandidate(refreshed, embed, refreshedHdrs, embedOrigin, tryOwnOriginOnAuthFail = true)) {
+                return when (secondProbe) {
                     is MediaProbeOutcome.Valid -> secondProbe.resolution
                     is MediaProbeOutcome.Transient -> secondProbe.resolution
-                    is MediaProbeOutcome.AuthDenied -> StreamcResolution(refreshed, null, refreshedHdrs, embed, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 1)
-                    is MediaProbeOutcome.Dead -> StreamcResolution(refreshed, null, refreshedHdrs, embed, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 2)
+                    is MediaProbeOutcome.AuthDenied -> StreamcResolution(refreshed, null, refreshedHdrs, refreshedReferer, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 1)
+                    is MediaProbeOutcome.Dead -> {
+                        StreamcDecryptor.invalidate(embed)
+                        StreamcResolution(refreshed, null, refreshedHdrs, refreshedReferer, type = detectLinkType(refreshed), verifiedAlive = false, probeState = 2)
+                    }
                 }
             }
         }
@@ -2587,6 +2681,8 @@ class NguonCProvider : MainAPI() {
             dedupedLinks.drop(1).firstOrNull { candidate ->
                 candidate.type == ExtractorLinkType.M3U8 &&
                     candidate.streamUrl != topLink.streamUrl &&
+                    candidate.isPreferredLang == topLink.isPreferredLang &&
+                    (!topLink.verifiedAlive || candidate.verifiedAlive) &&
                     mirrorPairKey(candidate.streamUrl, candidate.qHint) == topMirrorKey
             }
         } else {

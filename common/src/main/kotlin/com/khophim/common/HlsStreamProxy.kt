@@ -63,7 +63,11 @@ object HlsStreamProxy {
     private const val PREFETCH_PARK_TIMEOUT_MS = 10_000L
     private const val PREFETCH_ACQUIRE_TIMEOUT_MS = 6_000L
     private const val FALLBACK_PLAYLIST_TTL_MS = 30_000L
+    private const val FALLBACK_VOD_PLAYLIST_TTL_MS = 5 * 60_000L
+    private const val PREFETCHED_NON_VOD_TTL_MS = 15_000L
     private const val PRIMARY_REPROBE_INTERVAL_MS = 90_000L
+    private const val PRIMARY_PERMANENT_REPROBE_MS = 5 * 60_000L
+    private const val MAX_PRIMARY_REPROBE_INTERVAL_MS = 10 * 60_000L
     private const val PLAYLIST_FALLBACK_BUDGET_MS = 20_000L
     private const val MAX_HEADER_LINES = 128
     private const val MAX_AUX_FETCH_BYTES = 8 * 1024 * 1024
@@ -165,19 +169,33 @@ object HlsStreamProxy {
     private class HostHealth {
         val activeCount = AtomicInteger(0)
         val penalizedUntil = AtomicLong(0L)
+        val hardPenalizedUntil = AtomicLong(0L)
         val lock = Object()
 
-        fun penalize(durationMs: Long = HOST_PENALTY_MS) {
+        fun penalize(durationMs: Long = HOST_PENALTY_MS, isRateLimit: Boolean = false) {
             val target = System.currentTimeMillis() + durationMs.coerceIn(1_000L, HOST_PENALTY_MS)
             while (true) {
                 val cur = penalizedUntil.get()
-                if (target <= cur) return
-                if (penalizedUntil.compareAndSet(cur, target)) return
+                if (target <= cur) break
+                if (penalizedUntil.compareAndSet(cur, target)) break
+            }
+            if (isRateLimit) {
+                while (true) {
+                    val cur = hardPenalizedUntil.get()
+                    if (target <= cur) break
+                    if (hardPenalizedUntil.compareAndSet(cur, target)) break
+                }
             }
         }
 
         fun clearPenalty() {
-            penalizedUntil.set(0L)
+            val hard = hardPenalizedUntil.get()
+            if (System.currentTimeMillis() >= hard) {
+                penalizedUntil.set(0L)
+                hardPenalizedUntil.compareAndSet(hard, 0L)
+            } else {
+                penalizedUntil.set(hard)
+            }
         }
 
         fun wakeWaiters() {
@@ -295,6 +313,7 @@ object HlsStreamProxy {
         val cancelled = AtomicBoolean(false)
         val permanentFailure = AtomicBoolean(false)
         val internalRetryExhausted = AtomicBoolean(false)
+        val abortedOversizePrefetch = AtomicBoolean(false)
         val activeCall = AtomicReference<Call?>(null)
         val activeReaders = AtomicInteger(0)
         val claimedByWorker = AtomicBoolean(false)
@@ -373,6 +392,7 @@ object HlsStreamProxy {
                 ) {
                     cachingAborted = true
                     if (isPrefetchOnly && activeReaders.get() == 0 && !allowParkWhenPrefetch) {
+                        abortedOversizePrefetch.set(true)
                         headerOk = false
                         headerReady = true
                         clearChunksLocked()
@@ -405,6 +425,7 @@ object HlsStreamProxy {
                 if (bufferedBytes > MAX_CACHE_SINGLE_SEGMENT_BYTES) {
                     cachingAborted = true
                     if (isPrefetchOnly && activeReaders.get() == 0 && !allowParkWhenPrefetch) {
+                        abortedOversizePrefetch.set(true)
                         clearChunksLocked()
                         return false
                     }
@@ -507,6 +528,7 @@ object HlsStreamProxy {
         fun cancel() {
             cancelled.set(true)
             activeCall.getAndSet(null)?.cancel()
+            waitingHostHealth?.wakeWaiters()
             synchronized(lock) {
                 if (!headerReady) {
                     headerOk = false
@@ -766,7 +788,12 @@ object HlsStreamProxy {
         @Volatile
         var fallbackCachedAt: Long = 0L
 
+        @Volatile
+        var prefetchedNonVodCachedAt: Long = 0L
+
         val lastPrimaryRetryAt = AtomicLong(0L)
+        val primaryReprobeFailures = AtomicInteger(0)
+        val primaryPermanentDead = AtomicBoolean(false)
 
         @Volatile
         var variantFallbackUrls: List<String> = emptyList()
@@ -782,6 +809,9 @@ object HlsStreamProxy {
 
         @Volatile
         var highestServedIdx: Int = -1
+
+        @Volatile
+        var lastServedIdx: Int = -1
 
         @Volatile
         var cleared: Boolean = false
@@ -876,7 +906,8 @@ object HlsStreamProxy {
                             session = session,
                             finalUrl = upstreamUrl,
                             rawText = prefetchedPlaylist,
-                            allowPrefetch = prewarm
+                            allowPrefetch = prewarm,
+                            fromPrefetch = true
                         )
                     }
                 }
@@ -945,7 +976,7 @@ object HlsStreamProxy {
                 streamClient = DohDns.buildOptimizedClient(
                     baseClient,
                     connectTimeoutSec = 3L,
-                    readTimeoutSec = 12L,
+                    readTimeoutSec = 8L,
                     maxRequestsPerHost = 12
                 ).newBuilder()
                     .callTimeout(0, TimeUnit.MILLISECONDS)
@@ -1129,7 +1160,8 @@ object HlsStreamProxy {
         allowPrefetch: Boolean = true,
         overrideHeaders: Map<String, String>? = null,
         overrideUsingFallback: Boolean? = null,
-        rejectMaster: Boolean = false
+        rejectMaster: Boolean = false,
+        fromPrefetch: Boolean = false
     ): ByteArray? {
         val prevMedia = session.media
         val prevUrls = prevMedia.segUrls
@@ -1147,6 +1179,14 @@ object HlsStreamProxy {
         val bytes = result.text.toByteArray(Charsets.UTF_8)
         if (nextMedia.isMaster || (nextMedia.isVod && nextMedia.segUrls.isNotEmpty())) {
             session.rewrittenPlaylist = bytes
+            session.prefetchedNonVodCachedAt = 0L
+        } else if (fromPrefetch && nextMedia.segUrls.isNotEmpty()) {
+            // Giữ tạm playlist đã giải mã/prefetch (vd. StreamC aesgcm-v2 thiếu #EXT-X-ENDLIST)
+            // để prewarm và ExoPlayer không fetch lại URL gốc đang mã hóa -> 502 Source error
+            session.rewrittenPlaylist = bytes
+            session.prefetchedNonVodCachedAt = System.currentTimeMillis()
+        } else {
+            session.prefetchedNonVodCachedAt = 0L
         }
         if (allowPrefetch) {
             scheduleMasterChildPrewarm(session, result.prewarmChildSid)
@@ -1174,7 +1214,8 @@ object HlsStreamProxy {
 
     private fun isUsableM3u8(rawText: String?): Boolean {
         if (rawText.isNullOrBlank()) return false
-        val clean = rawText.removePrefix("\uFEFF")
+        val clean = rawText.trimStart { it.isWhitespace() || it == '\uFEFF' }
+        if (clean.contains("#ENC-AESGCM", ignoreCase = true)) return false
         val firstLine = clean.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: return false
         if (!firstLine.startsWith("#EXTM3U", ignoreCase = true)) return false
         if (clean.contains("#EXT-X-STREAM-INF", ignoreCase = true)) return true
@@ -1188,6 +1229,7 @@ object HlsStreamProxy {
         var fetched: FetchResult? = null
         val backoffs = longArrayOf(200L)
         for (attempt in 0..backoffs.size) {
+            val attemptStart = System.currentTimeMillis()
             val res = fetchRawBytes(url, headers)
             fetched = res
             if (res.bytes != null) {
@@ -1195,6 +1237,8 @@ object HlsStreamProxy {
                 if (isUsableM3u8(txt)) return res
             }
             if (res.permanentError) break
+            // Không lặp lại lần 2 nếu lần đầu đã treo >= 4s (tránh kẹt 14s+ trên host chết)
+            if (res.bytes == null && System.currentTimeMillis() - attemptStart >= 4_000L) break
             if (attempt < backoffs.size) runCatching { Thread.sleep(backoffs[attempt]) }
         }
         return fetched
@@ -1205,8 +1249,12 @@ object HlsStreamProxy {
         val now = System.currentTimeMillis()
         session.rewrittenPlaylist?.let { cached ->
             val snap = session.media
-            val fallbackExpired = session.usingFallbackPlaylist && (now - session.fallbackCachedAt >= FALLBACK_PLAYLIST_TTL_MS)
-            if (!fallbackExpired && (snap.isVod || snap.isMaster)) {
+            val fallbackTtl = if (snap.isVod && session.highestServedIdx >= 0) FALLBACK_VOD_PLAYLIST_TTL_MS else FALLBACK_PLAYLIST_TTL_MS
+            val fallbackExpired = session.usingFallbackPlaylist && (now < session.fallbackCachedAt || now - session.fallbackCachedAt >= fallbackTtl)
+            val prefetchedNonVodFresh = !snap.isVod && !snap.isMaster &&
+                session.prefetchedNonVodCachedAt > 0L &&
+                (now - session.prefetchedNonVodCachedAt) in 0L until PREFETCHED_NON_VOD_TTL_MS
+            if (!fallbackExpired && (snap.isVod || snap.isMaster || prefetchedNonVodFresh)) {
                 if (snap.segUrls.isNotEmpty() && allowPrefetch && session.highestServedIdx < 0) {
                     val initLimit = if (session.avgSegBytes.get() <= 0L) 1 else minOf(prefetchLimit, 2)
                     triggerPrefetch(session, -1, initLimit)
@@ -1218,17 +1266,23 @@ object HlsStreamProxy {
             val nowLocked = System.currentTimeMillis()
             val existingCached = session.rewrittenPlaylist
             val prevMedia = session.media
-            val fallbackExpired = session.usingFallbackPlaylist && (nowLocked - session.fallbackCachedAt >= FALLBACK_PLAYLIST_TTL_MS)
-            if (existingCached != null && !fallbackExpired && (prevMedia.isVod || prevMedia.isMaster)) {
+            val fallbackTtlLocked = if (prevMedia.isVod && session.highestServedIdx >= 0) FALLBACK_VOD_PLAYLIST_TTL_MS else FALLBACK_PLAYLIST_TTL_MS
+            val fallbackExpired = session.usingFallbackPlaylist && (nowLocked < session.fallbackCachedAt || nowLocked - session.fallbackCachedAt >= fallbackTtlLocked)
+            val prefetchedNonVodFresh = !prevMedia.isVod && !prevMedia.isMaster &&
+                session.prefetchedNonVodCachedAt > 0L &&
+                (nowLocked - session.prefetchedNonVodCachedAt) in 0L until PREFETCHED_NON_VOD_TTL_MS
+            if (existingCached != null && !fallbackExpired && (prevMedia.isVod || prevMedia.isMaster || prefetchedNonVodFresh)) {
                 return@synchronized existingCached
             }
             val prevSegUrls = prevMedia.segUrls
             val isChildVariantSession = !session.masterFallbackUrl.isNullOrBlank() || session.variantFallbackUrls.isNotEmpty()
             val fbUpstream = session.fallbackUpstreamUrl
+            val masterFb = session.masterFallbackUrl
             val keepFallbackFirst = session.usingFallbackPlaylist &&
-                !fbUpstream.isNullOrBlank() &&
+                (!fbUpstream.isNullOrBlank() || !masterFb.isNullOrBlank()) &&
                 session.fallbackCachedAt > 0L &&
-                (nowLocked - session.fallbackCachedAt < FALLBACK_PLAYLIST_TTL_MS)
+                nowLocked >= session.fallbackCachedAt &&
+                (nowLocked - session.fallbackCachedAt < fallbackTtlLocked)
 
             fun tryCommitCandidate(
                 res: FetchResult,
@@ -1260,6 +1314,8 @@ object HlsStreamProxy {
                 if (!isFallback || prevSegUrls != nextMedia.segUrls) {
                     session.preferFallback.set(false)
                     session.consecutivePrimaryFailures.set(0)
+                    session.primaryReprobeFailures.set(0)
+                    session.primaryPermanentDead.set(false)
                 }
                 if (prevSegUrls.isNotEmpty() && prevSegUrls != nextMedia.segUrls) {
                     session.clearIdle()
@@ -1273,6 +1329,33 @@ object HlsStreamProxy {
             }
 
             val triedUrls = HashSet<String>()
+            fun tryMasterFallback(): ByteArray? {
+                if (masterFb.isNullOrBlank() || !triedUrls.add(masterFb)) return null
+                val fbHeaders = session.masterFallbackHeaders.ifEmpty { session.fallbackHeaders }
+                val fbRes = fetchPlaylistWithRetry(masterFb, fbHeaders)
+                val fbText = fbRes?.bytes?.toString(Charsets.UTF_8)
+                if (fbRes == null || fbText.isNullOrBlank() || !isUsableM3u8(fbText)) return null
+                if (isChildVariantSession && fbText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                    // ExoPlayer expects a media playlist from a variant URI; resolve master fallback to its best media variant
+                    val cleanFbText = fbText.removePrefix("\uFEFF")
+                    val fbVariants = rankMasterVariants(cleanFbText.lines(), fbRes.finalUrl.toHttpUrlOrNull())
+                    val fbDeadline = System.currentTimeMillis() + PLAYLIST_FALLBACK_BUDGET_MS
+                    for (mv in fbVariants) {
+                        if (!triedUrls.add(mv.absUrl)) continue
+                        if (System.currentTimeMillis() >= fbDeadline) break
+                        val mvRes = fetchRawBytes(mv.absUrl, fbHeaders)
+                        val mvText = mvRes.bytes?.toString(Charsets.UTF_8)
+                        if (!mvText.isNullOrBlank() && isUsableM3u8(mvText)) {
+                            tryCommitCandidate(mvRes, mvText, fbHeaders, isFallback = true, rejectMaster = true)?.let {
+                                return it
+                            }
+                        }
+                    }
+                    return null
+                }
+                return tryCommitCandidate(fbRes, fbText, fbHeaders, isFallback = true, rejectMaster = isChildVariantSession)
+            }
+
             if (keepFallbackFirst && fbUpstream != null && triedUrls.add(fbUpstream)) {
                 val fbRes = fetchPlaylistWithRetry(fbUpstream, session.fallbackHeaders)
                 val fbText = fbRes?.bytes?.toString(Charsets.UTF_8)
@@ -1281,6 +1364,9 @@ object HlsStreamProxy {
                         return@synchronized it
                     }
                 }
+            }
+            if (keepFallbackFirst && fbUpstream.isNullOrBlank()) {
+                tryMasterFallback()?.let { return@synchronized it }
             }
             if (triedUrls.add(session.upstreamUrl)) {
                 val finalResult = fetchPlaylistWithRetry(session.upstreamUrl, session.headers)
@@ -1301,35 +1387,7 @@ object HlsStreamProxy {
                 }
             }
             // Ưu tiên mirror master cùng chất lượng cao trước khi hạ xuống các variant thấp hơn trên cùng host
-            val masterFb = session.masterFallbackUrl
-            if (!masterFb.isNullOrBlank() && triedUrls.add(masterFb)) {
-                val fbHeaders = session.masterFallbackHeaders.ifEmpty { session.fallbackHeaders }
-                val fbRes = fetchPlaylistWithRetry(masterFb, fbHeaders)
-                val fbText = fbRes?.bytes?.toString(Charsets.UTF_8)
-                if (fbRes != null && !fbText.isNullOrBlank() && isUsableM3u8(fbText)) {
-                    if (isChildVariantSession && fbText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
-                        // ExoPlayer expects a media playlist from a variant URI; resolve master fallback to its best media variant
-                        val cleanFbText = fbText.removePrefix("\uFEFF")
-                        val fbVariants = rankMasterVariants(cleanFbText.lines(), fbRes.finalUrl.toHttpUrlOrNull())
-                        val fbDeadline = System.currentTimeMillis() + PLAYLIST_FALLBACK_BUDGET_MS
-                        for (mv in fbVariants) {
-                            if (!triedUrls.add(mv.absUrl)) continue
-                            if (System.currentTimeMillis() >= fbDeadline) break
-                            val mvRes = fetchRawBytes(mv.absUrl, fbHeaders)
-                            val mvText = mvRes.bytes?.toString(Charsets.UTF_8)
-                            if (!mvText.isNullOrBlank() && isUsableM3u8(mvText)) {
-                                tryCommitCandidate(mvRes, mvText, fbHeaders, isFallback = true, rejectMaster = true)?.let {
-                                    return@synchronized it
-                                }
-                            }
-                        }
-                    } else {
-                        tryCommitCandidate(fbRes, fbText, fbHeaders, isFallback = true, rejectMaster = isChildVariantSession)?.let {
-                            return@synchronized it
-                        }
-                    }
-                }
-            }
+            tryMasterFallback()?.let { return@synchronized it }
             if (session.variantFallbackUrls.isNotEmpty()) {
                 val fallbackDeadline = System.currentTimeMillis() + PLAYLIST_FALLBACK_BUDGET_MS
                 for (vfUrl in session.variantFallbackUrls) {
@@ -1344,9 +1402,10 @@ object HlsStreamProxy {
                     }
                 }
             }
-            // Nếu playlist fallback cũ chỉ hết TTL mà mọi nguồn mới đều lỗi tạm thời, giữ lại bản cũ
+            // Nếu playlist fallback/prefetch cũ chỉ hết TTL mà mọi nguồn mới đều lỗi tạm thời (hoặc vẫn mã hóa), giữ lại bản cũ
             if (existingCached != null && (prevMedia.isMaster || prevMedia.segUrls.isNotEmpty())) {
-                session.fallbackCachedAt = nowLocked
+                if (session.usingFallbackPlaylist) session.fallbackCachedAt = nowLocked
+                if (session.prefetchedNonVodCachedAt > 0L) session.prefetchedNonVodCachedAt = nowLocked
                 return@synchronized existingCached
             }
             null
@@ -1386,6 +1445,7 @@ object HlsStreamProxy {
             return
         }
         session.lastAccessAt = System.currentTimeMillis()
+        session.lastServedIdx = idx
         if (idx > session.highestServedIdx) session.highestServedIdx = idx
         val contentType = snap.segContentTypes.getOrNull(idx) ?: "video/mp2t"
         session.segCache[idx]?.let { cached ->
@@ -1476,6 +1536,7 @@ object HlsStreamProxy {
                 !pending.internalRetryExhausted.get() &&
                 (System.currentTimeMillis() - waitStart) < 6_000L
             if (canRetryUrgent) {
+                val skipSleep = pending.abortedOversizePrefetch.get()
                 val retryPending = PendingSegment().apply { claimedByWorker.set(true) }
                 val registerRetry = pending.activeReaders.get() == 0
                 val prevRetry = if (registerRetry) {
@@ -1491,7 +1552,7 @@ object HlsStreamProxy {
                     try {
                         urgentStreamPool.execute {
                             try {
-                                runCatching { Thread.sleep(150L) }
+                                if (!skipSleep) runCatching { Thread.sleep(150L) }
                                 if (!retryPending.cancelled.get()) {
                                     streamOrDownloadSegment(session, idx, retryPending, isUrgent = true)
                                 }
@@ -1584,6 +1645,10 @@ object HlsStreamProxy {
                     }
                     val bytes = out.toByteArray().takeIf { it.isNotEmpty() }
                         ?: return FetchResult(finalUrl, null)
+                    val pathLower = url.substringBefore('?').substringBefore('#').lowercase()
+                    if (!pathLower.endsWith(".vtt") && bytes.size >= 7 && isTextErrorPayload(bytes, bytes.size, 0)) {
+                        return FetchResult(finalUrl, null)
+                    }
                     return FetchResult(finalUrl, bytes)
                 }
                 val wantLen = (byteRange.second - byteRange.first + 1L).coerceAtLeast(0L)
@@ -1614,6 +1679,10 @@ object HlsStreamProxy {
                     read += n
                 }
                 if (read < out.size) return FetchResult(finalUrl, null)
+                val pathLower = url.substringBefore('?').substringBefore('#').lowercase()
+                if (!pathLower.endsWith(".vtt") && out.size >= 7 && isTextErrorPayload(out, out.size, 0)) {
+                    return FetchResult(finalUrl, null)
+                }
                 FetchResult(finalUrl, out)
             }
         } catch (_: Exception) {
@@ -1627,12 +1696,13 @@ object HlsStreamProxy {
         byteRange: Pair<Long, Long>?
     ): FetchResult {
         var last = FetchResult(url, null)
+        val startedAt = System.currentTimeMillis()
         val backoffs = longArrayOf(150L, 350L)
         for (attempt in 0..backoffs.size) {
             val res = fetchAuxBytes(url, headers, byteRange)
             last = res
             if (res.bytes != null) return res
-            if (res.permanentError) break
+            if (res.permanentError || System.currentTimeMillis() - startedAt >= 8_000L) break
             if (attempt < backoffs.size) runCatching { Thread.sleep(backoffs[attempt]) }
         }
         return last
@@ -2155,9 +2225,12 @@ object HlsStreamProxy {
     }
 
     private fun parseMediaFallback(rawText: String, baseUrl: HttpUrl?): ParsedFallbackPlaylist {
-        val cleanText = rawText.removePrefix("\uFEFF")
+        val cleanText = rawText.trimStart { it.isWhitespace() || it == '\uFEFF' }
         val firstLine = cleanText.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
-        if (firstLine == null || !firstLine.startsWith("#EXTM3U", ignoreCase = true) || cleanText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+        if (firstLine == null || !firstLine.startsWith("#EXTM3U", ignoreCase = true) ||
+            cleanText.contains("#ENC-AESGCM", ignoreCase = true) ||
+            cleanText.contains("#EXT-X-STREAM-INF", ignoreCase = true)
+        ) {
             return ParsedFallbackPlaylist(emptyList(), emptyList(), emptyList())
         }
         val parsed = parseAndFilterMediaPlaylist(cleanText.lines(), baseUrl)
@@ -2440,6 +2513,9 @@ object HlsStreamProxy {
         if (total == 0 || maxToSchedule <= 0) return
         val lookahead = lookaheadFor(session)
         trimSessionState(session, currentIdx, lookahead)
+        // Với allowParkWhenPrefetch=false, prefetch segment vượt trần cache luôn bị hủy sau khi nhận header/tràn ngưỡng
+        // gây xả băng thông, reset stream HTTP/2 và race ngủ 150ms trên mọi phân đoạn 1080p/4K lớn (vd. 5.8-17.9MB)
+        if (session.avgSegBytes.get() > MAX_CACHE_SINGLE_SEGMENT_BYTES) return
 
         val start = (currentIdx + 1).coerceAtLeast(0)
         val end = minOf(total - 1, start + lookahead - 1)
@@ -2621,7 +2697,7 @@ object HlsStreamProxy {
             val n = bodyStream.read(firstBuf, prefixLen, firstBuf.size - prefixLen)
             if (n < 0) break
             prefixLen += n
-            val isRawTs = prefixLen >= 4 && firstBuf[0] == 0x47.toByte() && !hasImageHeader(firstBuf, prefixLen)
+            val isRawTs = prefixLen >= 16 && firstBuf[0] == 0x47.toByte() && !hasImageHeader(firstBuf, prefixLen)
             val isFmp4 = prefixLen >= 8 && isFmp4BoxAt(firstBuf, prefixLen, 0)
             val isVtt = prefixLen >= 6 && isWebVttHeader(firstBuf, prefixLen)
             val isId3 = prefixLen >= 3 && firstBuf[0] == 'I'.code.toByte() && firstBuf[1] == 'D'.code.toByte() && firstBuf[2] == '3'.code.toByte()
@@ -2767,7 +2843,7 @@ object HlsStreamProxy {
                     val code = resp.code
                     if (code == 429 || code == 502 || code == 503 || code == 504) {
                         val penalty = if (code == 429) parseRetryAfterMs(resp) ?: HOST_PENALTY_MS else HOST_PENALTY_MS
-                        hostHealthFor(url)?.penalize(penalty)
+                        hostHealthFor(url)?.penalize(penalty, isRateLimit = (code == 429))
                     }
                     val isPerm = code == 401 || code == 403 || code == 404 || code == 410
                     return Triple(0, -1L, if (isPerm) AttemptOutcome.PERMANENT_BEFORE_HEADER else AttemptOutcome.TRANSIENT_BEFORE_HEADER)
@@ -2869,7 +2945,11 @@ object HlsStreamProxy {
             socket, session, firstUrl, firstHeaders, firstBr, isFmp4, contentType, reqRange, isHead, allowPartial
         )
         if (firstOutcome == AttemptOutcome.SUCCESS) {
-            if (firstIsPrimary) session.consecutivePrimaryFailures.set(0)
+            if (firstIsPrimary) {
+                session.consecutivePrimaryFailures.set(0)
+                session.primaryReprobeFailures.set(0)
+                session.primaryPermanentDead.set(false)
+            }
             return
         }
         if (firstOutcome == AttemptOutcome.FAILED_AFTER_HEADER) return
@@ -2892,6 +2972,9 @@ object HlsStreamProxy {
                         socket, session, fbUrl, session.fallbackHeaders, fbBr, isFmp4, contentType, reqRange, isHead, allowPartial
                     )
                     if (fbOutcome == AttemptOutcome.SUCCESS) {
+                        if (firstOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER) {
+                            session.primaryPermanentDead.set(true)
+                        }
                         if (firstOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER ||
                             session.consecutivePrimaryFailures.incrementAndGet() >= FALLBACK_AFTER_FAILS
                         ) {
@@ -2912,6 +2995,8 @@ object HlsStreamProxy {
                 )
                 if (primaryOutcome == AttemptOutcome.SUCCESS) {
                     session.consecutivePrimaryFailures.set(0)
+                    session.primaryReprobeFailures.set(0)
+                    session.primaryPermanentDead.set(false)
                     session.preferFallback.set(false)
                     return
                 }
@@ -2934,6 +3019,8 @@ object HlsStreamProxy {
                         val hitPrimary = (firstTransient && firstIsPrimary) || (!firstTransient && !firstIsPrimary)
                         if (hitPrimary) {
                             session.consecutivePrimaryFailures.set(0)
+                            session.primaryReprobeFailures.set(0)
+                            session.primaryPermanentDead.set(false)
                             session.preferFallback.set(false)
                         } else if (firstIsPrimary && session.consecutivePrimaryFailures.incrementAndGet() >= FALLBACK_AFTER_FAILS) {
                             session.lastPrimaryRetryAt.set(System.currentTimeMillis())
@@ -3047,7 +3134,7 @@ object HlsStreamProxy {
                         val code = resp.code
                         if (code == 429 || code == 503 || code == 502 || code == 504) {
                             val penalty = if (code == 429) parseRetryAfterMs(resp) ?: HOST_PENALTY_MS else HOST_PENALTY_MS
-                            health?.penalize(penalty)
+                            health?.penalize(penalty, isRateLimit = (code == 429))
                         }
                         val isPerm = code == 401 || code == 403 || code == 404 || code == 410
                         return if (isPerm) AttemptOutcome.PERMANENT_BEFORE_HEADER else AttemptOutcome.TRANSIENT_BEFORE_HEADER
@@ -3072,9 +3159,18 @@ object HlsStreamProxy {
                         return AttemptOutcome.SUCCESS
                     }
                     var wantLen = if (bounds.second >= 0L) bounds.second + 1L else -1L
-                    if (payloadLen < 0L && wantLen > 0L && resp.code == 206 && bodyContentLen >= 0L) {
-                        val capped = (bodyContentLen - scan.offset.toLong()).coerceAtLeast(0L)
-                        if (capped < wantLen) wantLen = capped
+                    if (wantLen > 0L && resp.code == 206) {
+                        val capped = if (bodyContentLen >= 0L) {
+                            (bodyContentLen - scan.offset.toLong()).coerceAtLeast(0L)
+                        } else {
+                            parseContentRangeEnd(resp)?.let { (it + 1L - scan.offset.toLong()).coerceAtLeast(0L) } ?: -1L
+                        }
+                        if (capped == 0L) {
+                            return AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                        }
+                        if (capped in 1L until wantLen) {
+                            wantLen = capped
+                        }
                     }
                     val isPartial = allowPartial && wantLen > 0L && (payloadLen > 0L || range.end != null)
                     val useChunked = wantLen < 0L
@@ -3172,7 +3268,7 @@ object HlsStreamProxy {
                     val code = resp.code
                     if (code == 429 || code == 503 || code == 502 || code == 504) {
                         val penalty = if (code == 429) parseRetryAfterMs(resp) ?: HOST_PENALTY_MS else HOST_PENALTY_MS
-                        health?.penalize(penalty)
+                        health?.penalize(penalty, isRateLimit = (code == 429))
                     }
                     val isPerm = code == 401 || code == 403 || code == 404 || code == 410
                     return if (isPerm) AttemptOutcome.PERMANENT_BEFORE_HEADER else AttemptOutcome.TRANSIENT_BEFORE_HEADER
@@ -3198,7 +3294,21 @@ object HlsStreamProxy {
                     -1L
                 }
                 var sendFromZero = false
-                if (actualLen < 0L) {
+                if (actualLen > 0L && resp.code == 206) {
+                    val remain = if (bodyContentLen >= 0L) {
+                        bodyContentLen - skipBytes
+                    } else {
+                        parseContentRangeEnd(resp)?.let { crEnd ->
+                            if (crEnd >= upstreamStart) crEnd - upstreamStart + 1L else 0L
+                        } ?: -1L
+                    }
+                    if (remain == 0L) {
+                        return AttemptOutcome.TRANSIENT_BEFORE_HEADER
+                    }
+                    if (remain in 1L until actualLen) {
+                        actualLen = remain
+                    }
+                } else if (actualLen < 0L) {
                     if (resp.code == 200 && bodyContentLen >= 0L) {
                         if (segByteRange == null && bodyContentLen >= offset.toLong()) {
                             effectivePayloadLen = bodyContentLen - offset.toLong()
@@ -3318,6 +3428,12 @@ object HlsStreamProxy {
         }
     }
 
+    private fun primaryReprobeIntervalMs(session: PlaylistSession): Long {
+        val shift = minOf(session.primaryReprobeFailures.get(), 3)
+        val exp = minOf(MAX_PRIMARY_REPROBE_INTERVAL_MS, PRIMARY_REPROBE_INTERVAL_MS shl shift)
+        return if (session.primaryPermanentDead.get()) maxOf(PRIMARY_PERMANENT_REPROBE_MS, exp) else exp
+    }
+
     private fun streamOrDownloadSegment(
         session: PlaylistSession,
         idx: Int,
@@ -3339,8 +3455,9 @@ object HlsStreamProxy {
         val canUseMirror = !session.usingFallbackPlaylist && !session.fallbackUpstreamUrl.isNullOrBlank()
         val nowMs = System.currentTimeMillis()
         val prevRetryAt = session.lastPrimaryRetryAt.get()
+        val reprobeIntervalMs = primaryReprobeIntervalMs(session)
         val reprobePrimary = !isUrgent && canUseMirror && session.preferFallback.get() &&
-            (nowMs - prevRetryAt >= PRIMARY_REPROBE_INTERVAL_MS) &&
+            (nowMs < prevRetryAt || nowMs - prevRetryAt >= reprobeIntervalMs) &&
             session.lastPrimaryRetryAt.compareAndSet(prevRetryAt, nowMs)
         val useFallbackFirst = canUseMirror && session.preferFallback.get() && !reprobePrimary
         val existingFbUrl = if (useFallbackFirst) ensureFallbackSegUrls(session).getOrNull(idx) else null
@@ -3367,6 +3484,8 @@ object HlsStreamProxy {
         if (firstOutcome == AttemptOutcome.SUCCESS) {
             if (firstIsPrimary) {
                 session.consecutivePrimaryFailures.set(0)
+                session.primaryReprobeFailures.set(0)
+                session.primaryPermanentDead.set(false)
                 if (reprobePrimary) session.preferFallback.set(false)
             }
             return
@@ -3393,7 +3512,15 @@ object HlsStreamProxy {
                     secondBr = fbBr
                     val fbOutcome = attemptStreamUrl(session, idx, fbUrl, session.fallbackHeaders, fbBr, isFmp4, pending, isUrgent)
                     if (fbOutcome == AttemptOutcome.SUCCESS) {
-                        if (firstOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER ||
+                        if (firstOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER) {
+                            session.primaryPermanentDead.set(true)
+                        }
+                        if (reprobePrimary) {
+                            val prevFails = session.primaryReprobeFailures.get()
+                            if (prevFails < 10) session.primaryReprobeFailures.incrementAndGet()
+                            session.lastPrimaryRetryAt.set(System.currentTimeMillis())
+                            session.preferFallback.set(true)
+                        } else if (firstOutcome == AttemptOutcome.PERMANENT_BEFORE_HEADER ||
                             session.consecutivePrimaryFailures.incrementAndGet() >= FALLBACK_AFTER_FAILS
                         ) {
                             session.lastPrimaryRetryAt.set(System.currentTimeMillis())
@@ -3411,6 +3538,8 @@ object HlsStreamProxy {
                 val primaryOutcome = attemptStreamUrl(session, idx, primaryUrl, session.activePrimaryHeaders, primaryBr, isFmp4, pending, isUrgent)
                 if (primaryOutcome == AttemptOutcome.SUCCESS) {
                     session.consecutivePrimaryFailures.set(0)
+                    session.primaryReprobeFailures.set(0)
+                    session.primaryPermanentDead.set(false)
                     session.preferFallback.set(false)
                     return
                 }
@@ -3419,18 +3548,23 @@ object HlsStreamProxy {
             }
         }
 
-        // Thử lại tối đa 2 lần (150ms, 400ms) cho lỗi nhanh trước header; bỏ retry nếu đã chờ quá 8s để nhanh chóng fallback
+        // Thử lại tối đa 2 lần (150ms, 400ms) cho lỗi nhanh trước header; bỏ retry nếu đã chờ quá 8s (5s cho prefetch)
+        val retryBudgetMs = if (isUrgent) 8_000L else 5_000L
         val backoffs = longArrayOf(150L, 400L)
         for (delayMs in backoffs) {
             if (pending.cancelled.get() || (!firstTransient && !secondTransient)) break
-            if (System.currentTimeMillis() - startedAtMs >= 8_000L) break
+            if (System.currentTimeMillis() - startedAtMs >= retryBudgetMs) break
             runCatching { Thread.sleep(delayMs) }
             if (pending.cancelled.get()) break
             val secUrl = secondUrl
-            if (firstTransient) {
+            if (firstTransient && !reprobePrimary) {
                 val retryOutcome = attemptStreamUrl(session, idx, firstUrl, firstHeaders, firstBr, isFmp4, pending, isUrgent)
                 if (retryOutcome == AttemptOutcome.SUCCESS) {
-                    if (firstIsPrimary) session.consecutivePrimaryFailures.set(0)
+                    if (firstIsPrimary) {
+                        session.consecutivePrimaryFailures.set(0)
+                        session.primaryReprobeFailures.set(0)
+                        session.primaryPermanentDead.set(false)
+                    }
                     return
                 }
                 if (retryOutcome == AttemptOutcome.FAILED_AFTER_HEADER) return
@@ -3440,7 +3574,14 @@ object HlsStreamProxy {
                 if (retryOutcome == AttemptOutcome.SUCCESS) {
                     if (!firstIsPrimary) {
                         session.consecutivePrimaryFailures.set(0)
+                        session.primaryReprobeFailures.set(0)
+                        session.primaryPermanentDead.set(false)
                         session.preferFallback.set(false)
+                    } else if (reprobePrimary) {
+                        val prevFails = session.primaryReprobeFailures.get()
+                        if (prevFails < 10) session.primaryReprobeFailures.incrementAndGet()
+                        session.lastPrimaryRetryAt.set(System.currentTimeMillis())
+                        session.preferFallback.set(true)
                     } else if (session.consecutivePrimaryFailures.incrementAndGet() >= FALLBACK_AFTER_FAILS) {
                         session.lastPrimaryRetryAt.set(System.currentTimeMillis())
                         session.preferFallback.set(true)
@@ -3504,7 +3645,7 @@ object HlsStreamProxy {
                     val code = resp.code
                     if (code == 429 || code == 503 || code == 502 || code == 504) {
                         val penalty = if (code == 429) parseRetryAfterMs(resp) ?: HOST_PENALTY_MS else HOST_PENALTY_MS
-                        health?.penalize(penalty)
+                        health?.penalize(penalty, isRateLimit = (code == 429))
                     }
                     val isPerm = code == 401 || code == 403 || code == 404 || code == 410
                     return if (isPerm) AttemptOutcome.PERMANENT_BEFORE_HEADER else AttemptOutcome.TRANSIENT_BEFORE_HEADER
@@ -3670,9 +3811,22 @@ object HlsStreamProxy {
                 candidates.add(Triple(s, idx, item.cachedAt))
             }
         }
+        // Ưu tiên xả session khác -> segment đã phát (< lastServedIdx) -> segment đang phát -> segment sắp phát (xa nhất trước)
         candidates.sortWith(
             compareBy<Triple<PlaylistSession, Int, Long>> { it.first.id == preferOtherSessionId }
-                .thenBy { it.third }
+                .thenBy { (s, idx, _) ->
+                    val ref = s.lastServedIdx
+                    when {
+                        ref < 0 -> 1
+                        idx < ref -> 0
+                        idx == ref -> 1
+                        else -> 2
+                    }
+                }
+                .thenBy { (s, idx, cachedAt) ->
+                    val ref = s.lastServedIdx
+                    if (ref >= 0 && idx > ref) -idx.toLong() else cachedAt
+                }
         )
         for ((s, idx, _) in candidates) {
             if (totalCachedBytes.get() + incomingBytes <= MAX_TOTAL_CACHE_BYTES) break
@@ -3716,6 +3870,9 @@ object HlsStreamProxy {
                 bytes[9].toInt() and 0xFF == 0x45 &&
                 bytes[10].toInt() and 0xFF == 0x42 &&
                 bytes[11].toInt() and 0xFF == 0x50))
+        val isGif = b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38 &&
+            (length < 6 || ((bytes[4].toInt() and 0xFF == 0x37 || bytes[4].toInt() and 0xFF == 0x39) &&
+                bytes[5].toInt() and 0xFF == 0x61))
         val isBmp = length >= 14 &&
             b0 == 0x42 && b1 == 0x4D &&
             bytes[6] == 0.toByte() && bytes[7] == 0.toByte() &&
@@ -3729,7 +3886,7 @@ object HlsStreamProxy {
             }
         return (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) || // PNG
             (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) || // JPEG
-            (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) || // GIF
+            isGif ||
             isRiffWebp ||
             isBmp
     }

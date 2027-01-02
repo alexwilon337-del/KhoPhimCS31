@@ -44,10 +44,12 @@ object DohDns : Dns {
     private const val NEGATIVE_CACHE_TTL_MS = 15 * 1000L
     private const val NEGATIVE_CACHE_MAX_ENTRIES = 256
     private const val IP_DEMOTE_MS = 3 * 60 * 1000L
+    private const val ALL_DEMOTED_RECHECK_MS = 15 * 1000L
     private const val IP_SOFT_FAILURE_WINDOW_MS = 60 * 1000L
     private const val IP_SOFT_FAILURE_THRESHOLD = 2
     private const val SYSTEM_DNS_FAST_WAIT_MS = 150L
     private const val DOH_RACE_DEADLINE_MS = 1800L
+    private const val APP_FALLBACK_TIMEOUT_MS = 1500L
     private const val IN_FLIGHT_WAIT_MS = 2500L
     private const val DOH_MAX_RESPONSE_BYTES = 64 * 1024
     private const val DOH_CIRCUIT_THRESHOLD = 3
@@ -109,6 +111,7 @@ object DohDns : Dns {
     private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
     private val negativeCache = ConcurrentHashMap<String, Long>()
     private val demotedIps = ConcurrentHashMap<String, Long>()
+    private val lastDemotedRecheckAt = ConcurrentHashMap<String, Long>()
     private val softFailures = ConcurrentHashMap<String, Pair<Long, Int>>()
     private val inFlightLookups = ConcurrentHashMap<String, InFlightLookup>()
     private val refreshingHosts: MutableSet<String> =
@@ -288,10 +291,32 @@ object DohDns : Dns {
 
     fun reportSuccess(hostname: String, addr: InetAddress?) {
         if (addr == null || hostname.isBlank()) return
+        val hostKey = hostname.lowercase(Locale.ROOT)
         val key = ipKey(hostname, addr)
         if (key.isEmpty()) return
         demotedIps.remove(key)
         softFailures.remove(key)
+        lastDemotedRecheckAt.remove(hostKey)
+    }
+
+    private fun isDemotedRecheckCooling(hostKey: String, now: Long): Boolean {
+        val lastAt = lastDemotedRecheckAt[hostKey] ?: return false
+        if (now < lastAt || now - lastAt >= ALL_DEMOTED_RECHECK_MS) {
+            lastDemotedRecheckAt.remove(hostKey, lastAt)
+            return false
+        }
+        return true
+    }
+
+    private fun markDemotedRecheck(hostKey: String, now: Long) {
+        if (lastDemotedRecheckAt.size > 256 && !lastDemotedRecheckAt.containsKey(hostKey)) {
+            for ((k, ts) in lastDemotedRecheckAt.entries.toList()) {
+                if (now < ts || now - ts >= ALL_DEMOTED_RECHECK_MS) {
+                    lastDemotedRecheckAt.remove(k, ts)
+                }
+            }
+        }
+        lastDemotedRecheckAt[hostKey] = now
     }
 
     private fun isDemoted(hostname: String, addr: InetAddress, now: Long): Boolean {
@@ -345,11 +370,11 @@ object DohDns : Dns {
         val cachedEntry = cache[hostKey]
         val cachedAddrs = cachedEntry?.second.orEmpty()
         val cacheAge = if (cachedEntry != null) now - cachedEntry.first else Long.MAX_VALUE
-        val validCache = cachedEntry != null && cacheAge < CACHE_TTL_MS && cachedAddrs.isNotEmpty()
+        val validCache = cachedEntry != null && cacheAge in 0L until CACHE_TTL_MS && cachedAddrs.isNotEmpty()
         val allCachedDemoted = validCache && cachedAddrs.all { isDemoted(hostKey, it, now) }
-        if (validCache && !allCachedDemoted) {
+        if (validCache && (!allCachedDemoted || isDemotedRecheckCooling(hostKey, now))) {
             // Stale-while-revalidate: làm mới nền sau soft TTL để không chặn phát video tại mốc 20 phút
-            if (cacheAge >= CACHE_SOFT_TTL_MS) {
+            if (!allCachedDemoted && cacheAge >= CACHE_SOFT_TTL_MS) {
                 scheduleBackgroundRefresh(hostname, hostKey, emptyList())
             }
             return prioritizeHealthy(hostKey, cachedAddrs, now)
@@ -448,7 +473,7 @@ object DohDns : Dns {
     }
 
     private fun isUsableResolvedAddr(addr: InetAddress): Boolean =
-        !addr.isLoopbackAddress && !addr.isAnyLocalAddress && !addr.isMulticastAddress
+        !addr.isLoopbackAddress && !addr.isAnyLocalAddress && !addr.isMulticastAddress && !addr.isLinkLocalAddress
 
     private fun lookupAsLeader(
         hostname: String,
@@ -472,6 +497,7 @@ object DohDns : Dns {
         val fastNow = System.currentTimeMillis()
         val fastHasHealthy = fastIpv4.any { !isDemoted(hostKey, it, fastNow) }
         if (fastIpv4.isNotEmpty() && fastHasHealthy) {
+            lastDemotedRecheckAt.remove(hostKey)
             putCache(hostKey, fastNow, fastIpv4)
             // Nếu DNS hệ thống chỉ trả về 1 IP, làm giàu thêm danh sách IP từ DoH ở nền để sẵn sàng dự phòng khi IP đầu chậm
             if (fastIpv4.size == 1 && !allCachedDemoted) {
@@ -491,12 +517,21 @@ object DohDns : Dns {
             val merged = mergeIpv4First(raced, baseList)
             val storeNow = System.currentTimeMillis()
             putCache(hostKey, storeNow, merged)
-            if (preferHealthy && merged.all { isDemoted(hostKey, it, storeNow) } && sysFut != null && sysFut.isDone) {
-                val sysV6 = awaitLookup(sysFut, 0L)
-                    .filter { it !is Inet4Address && isUsableResolvedAddr(it) }
-                if (sysV6.isNotEmpty()) {
-                    return prioritizeHealthy(hostKey, merged + sysV6, storeNow)
+            val mergedAllDemoted = merged.all { isDemoted(hostKey, it, storeNow) }
+            if (preferHealthy && mergedAllDemoted) {
+                markDemotedRecheck(hostKey, storeNow)
+                if (sysFut != null && sysFut.isDone) {
+                    val sysV6 = awaitLookup(sysFut, 0L)
+                        .filter { it !is Inet4Address && isUsableResolvedAddr(it) }
+                    if (sysV6.isNotEmpty()) {
+                        // Giữ IPv4 trước để tránh treo kết nối trên tuyến IPv6 lỗi (Android TV) khi IPv4 chỉ mới lỗi tạm thời
+                        val orderedV4 = prioritizeHealthy(hostKey, merged, storeNow)
+                        val orderedV6 = prioritizeHealthy(hostKey, sysV6, storeNow)
+                        return orderedV4 + orderedV6
+                    }
                 }
+            } else {
+                lastDemotedRecheckAt.remove(hostKey)
             }
             return prioritizeHealthy(hostKey, merged, storeNow)
         }
@@ -512,10 +547,15 @@ object DohDns : Dns {
             val storeNow = System.currentTimeMillis()
             putCache(hostKey, storeNow, preferred)
             if (preferHealthy && preferred.all { isDemoted(hostKey, it, storeNow) }) {
+                markDemotedRecheck(hostKey, storeNow)
                 val sysV6 = lateSys.filter { it !is Inet4Address }
                 if (sysV6.isNotEmpty()) {
-                    return prioritizeHealthy(hostKey, preferred + sysV6, storeNow)
+                    val orderedV4 = prioritizeHealthy(hostKey, preferred, storeNow)
+                    val orderedV6 = prioritizeHealthy(hostKey, sysV6, storeNow)
+                    return orderedV4 + orderedV6
                 }
+            } else {
+                lastDemotedRecheckAt.remove(hostKey)
             }
             return prioritizeHealthy(hostKey, preferred, storeNow)
         }
@@ -523,21 +563,38 @@ object DohDns : Dns {
             throw UnknownHostException("DNS lookup interrupted for \"$hostname\"")
         }
 
-        val appFallback = runCatching {
-            val fallback = upstreamFallbackDns
-            if (fallback != null && fallback !== this && fallback !== Dns.SYSTEM) fallback.lookup(hostname) else null
-        }.getOrNull()
-            ?.filter(::isUsableResolvedAddr)
-            .orEmpty()
+        val fallback = upstreamFallbackDns
+        val appFallback = if (fallback != null && fallback !== this && fallback !== Dns.SYSTEM) {
+            val fbFut = try {
+                dohPool.submit<List<InetAddress>> {
+                    try {
+                        fallback.lookup(hostname)
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                }
+            } catch (_: Exception) {
+                null
+            }
+            awaitLookup(fbFut, APP_FALLBACK_TIMEOUT_MS).filter(::isUsableResolvedAddr)
+        } else {
+            emptyList()
+        }
         if (appFallback.isNotEmpty()) {
             val preferred = appFallback.filterIsInstance<Inet4Address>().ifEmpty { appFallback }
             val storeNow = System.currentTimeMillis()
             putCache(hostKey, storeNow, preferred)
+            if (preferred.any { !isDemoted(hostKey, it, storeNow) }) {
+                lastDemotedRecheckAt.remove(hostKey)
+            } else if (preferHealthy) {
+                markDemotedRecheck(hostKey, storeNow)
+            }
             return prioritizeHealthy(hostKey, preferred, storeNow)
         }
 
         // Fallback về IP đã cache trước đó nếu DNS mạng/DoH chập chờn tạm thời giữa lúc phát
         if (cachedEntry != null && cachedEntry.second.isNotEmpty()) {
+            if (preferHealthy) markDemotedRecheck(hostKey, System.currentTimeMillis())
             return prioritizeHealthy(hostKey, cachedEntry.second, now)
         }
 

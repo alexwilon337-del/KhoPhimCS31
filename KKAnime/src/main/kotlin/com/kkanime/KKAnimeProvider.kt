@@ -920,8 +920,9 @@ class KKAnimeProvider : MainAPI() {
 
     private fun isUsableHlsPlaylist(text: String?): Boolean {
         if (text.isNullOrBlank()) return false
-        val trimmed = text.trimStart()
+        val trimmed = text.trimStart { it.isWhitespace() || it == '\uFEFF' }
         if (!trimmed.startsWith("#EXTM3U", ignoreCase = true)) return false
+        if (trimmed.contains("#ENC-AESGCM", ignoreCase = true)) return false
         if (trimmed.contains("#EXT-X-STREAM-INF", ignoreCase = true)) return true
         return trimmed.lineSequence().any { line ->
             val t = line.trim()
@@ -1004,7 +1005,7 @@ class KKAnimeProvider : MainAPI() {
             }
             out.write(buffer, 0, n)
         }
-        val fullText = out.toString("UTF-8").removePrefix("\uFEFF")
+        val fullText = out.toString("UTF-8").trimStart { it.isWhitespace() || it == '\uFEFF' }
         return if (isUsableHlsPlaylist(fullText)) {
             MediaReadResult(playlistText = fullText, detectedType = ExtractorLinkType.M3U8)
         } else {
@@ -1192,6 +1193,26 @@ class KKAnimeProvider : MainAPI() {
             }
         }
 
+    private fun withPreservedExtraHeaders(
+        base: Map<String, String>,
+        primary: Map<String, String>
+    ): Map<String, String> {
+        var merged: LinkedHashMap<String, String>? = null
+        for ((k, v) in primary) {
+            val cleanKey = k.trim()
+            if (cleanKey.isEmpty() || v.isBlank()) continue
+            if (cleanKey.equals("User-Agent", ignoreCase = true) ||
+                cleanKey.equals("Referer", ignoreCase = true) ||
+                cleanKey.equals("Origin", ignoreCase = true)
+            ) continue
+            if (merged == null) {
+                merged = LinkedHashMap<String, String>(base.size + 2).apply { putAll(base) }
+            }
+            merged[cleanKey] = v
+        }
+        return merged ?: base
+    }
+
     private suspend fun probeMediaCandidate(
         candidateUrl: String,
         primaryReferer: String,
@@ -1207,19 +1228,22 @@ class KKAnimeProvider : MainAPI() {
         }
         val attempts = ArrayList<Pair<String, Map<String, String>>>(3)
         attempts.add(primaryReferer to primaryHeaders)
-        val bareHeaders = mapOf("User-Agent" to CHROME_UA)
-        if (primaryHeaders != bareHeaders) {
+        val bareHeaders = withPreservedExtraHeaders(mapOf("User-Agent" to CHROME_UA), primaryHeaders)
+        if (attempts.none { it.second == bareHeaders }) {
             attempts.add("" to bareHeaders)
         }
         if (tryOwnOriginOnAuthFail) {
             val ownOrigin = originOf(candidateUrl)
             val ownRef = "$ownOrigin/"
-            val ownHeaders = mapOf(
-                "User-Agent" to CHROME_UA,
-                "Referer" to ownRef,
-                "Origin" to ownOrigin
+            val ownHeaders = withPreservedExtraHeaders(
+                mapOf(
+                    "User-Agent" to CHROME_UA,
+                    "Referer" to ownRef,
+                    "Origin" to ownOrigin
+                ),
+                primaryHeaders
             )
-            if (ownHeaders != primaryHeaders) {
+            if (attempts.none { it.second == ownHeaders }) {
                 attempts.add(ownRef to ownHeaders)
             }
         }
@@ -1259,36 +1283,39 @@ class KKAnimeProvider : MainAPI() {
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (_: Exception) {
-                                    null
+                                    return MediaProbeOutcome.Transient(
+                                        StreamcResolution(safeFinal, playlist, reqHdr, reqRef, type = read.detectedType, verifiedAlive = false)
+                                    )
                                 }
-                                if (varResp != null) {
-                                    if (varResp.code == 401 || varResp.code == 403) {
-                                        sawAuthFail = true
-                                        lastCode = varResp.code
+                                if (varResp.code == 401 || varResp.code == 403) {
+                                    sawAuthFail = true
+                                    lastCode = varResp.code
+                                    continue
+                                }
+                                if (varResp.code == 404 || varResp.code == 410) {
+                                    lastCode = varResp.code
+                                    if (!sawAuthFail) {
+                                        return MediaProbeOutcome.Dead(candidateUrl)
+                                    }
+                                    continue
+                                }
+                                if (varResp.code !in 200..299) {
+                                    return MediaProbeOutcome.Transient(
+                                        StreamcResolution(safeFinal, playlist, reqHdr, reqRef, type = read.detectedType, verifiedAlive = false)
+                                    )
+                                }
+                                val varRead = varResp.readResult
+                                if (varRead == null || varRead.detectedType == null) {
+                                    lastRead = varRead
+                                    if (sawAuthFail || idx < attempts.lastIndex) {
                                         continue
                                     }
-                                    if (varResp.code == 404 || varResp.code == 410) {
-                                        lastCode = varResp.code
-                                        if (!sawAuthFail) {
-                                            return MediaProbeOutcome.Dead(candidateUrl)
-                                        }
-                                        continue
-                                    }
-                                    if (varResp.code in 200..299) {
-                                        val varRead = varResp.readResult
-                                        if (varRead?.isInvalidBody == true) {
-                                            lastRead = varRead
-                                            if (sawAuthFail || idx < attempts.lastIndex) {
-                                                continue
-                                            }
-                                            return MediaProbeOutcome.Dead(candidateUrl)
-                                        }
-                                        val varPlaylist = varRead?.playlistText
-                                        if (varPlaylist != null) {
-                                            val varFinal = normalizeStreamUrl(varResp.finalUrl, fallbackOrigin) ?: variantUrl
-                                            firstSeg = extractFirstMediaSegmentUrl(varPlaylist, varFinal)
-                                        }
-                                    }
+                                    return MediaProbeOutcome.Dead(candidateUrl)
+                                }
+                                val varPlaylist = varRead.playlistText
+                                if (varPlaylist != null) {
+                                    val varFinal = normalizeStreamUrl(varResp.finalUrl, fallbackOrigin) ?: variantUrl
+                                    firstSeg = extractFirstMediaSegmentUrl(varPlaylist, varFinal)
                                 }
                             }
                         }
@@ -1343,6 +1370,65 @@ class KKAnimeProvider : MainAPI() {
         }
     }
 
+    private suspend fun probePrefetchedPlaylist(
+        url: String,
+        referer: String,
+        headers: Map<String, String>,
+        playlist: String,
+        fallbackOrigin: String
+    ): MediaProbeOutcome {
+        val firstSeg = extractFirstMediaSegmentUrl(playlist, url)
+        if (firstSeg != null) {
+            return when (probeFirstSegment(firstSeg, headers)) {
+                401, 403 -> MediaProbeOutcome.AuthDenied(url)
+                404, 410 -> MediaProbeOutcome.Dead(url)
+                else -> MediaProbeOutcome.Valid(
+                    StreamcResolution(url, playlist, headers, referer, type = ExtractorLinkType.M3U8, verifiedAlive = true)
+                )
+            }
+        }
+        val variantUrl = extractBestVariantUrl(playlist, url)
+        if (variantUrl != null) {
+            val varResp = try {
+                probePlaylistForStreamc(variantUrl, headers)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return MediaProbeOutcome.Transient(
+                    StreamcResolution(url, playlist, headers, referer, type = ExtractorLinkType.M3U8, verifiedAlive = false)
+                )
+            }
+            when (varResp.code) {
+                401, 403 -> return MediaProbeOutcome.AuthDenied(url)
+                404, 410 -> return MediaProbeOutcome.Dead(url)
+                !in 200..299 -> return MediaProbeOutcome.Transient(
+                    StreamcResolution(url, playlist, headers, referer, type = ExtractorLinkType.M3U8, verifiedAlive = false)
+                )
+            }
+            val varRead = varResp.readResult
+            if (varRead == null || varRead.detectedType == null) {
+                return MediaProbeOutcome.Dead(url)
+            }
+            val varPl = if (varRead.detectedType == ExtractorLinkType.M3U8) varRead.playlistText else null
+            if (varPl != null) {
+                val safeVarFinal = normalizeStreamUrl(varResp.finalUrl, fallbackOrigin) ?: variantUrl
+                val varFirstSeg = extractFirstMediaSegmentUrl(varPl, safeVarFinal)
+                if (varFirstSeg != null) {
+                    return when (probeFirstSegment(varFirstSeg, headers)) {
+                        401, 403 -> MediaProbeOutcome.AuthDenied(url)
+                        404, 410 -> MediaProbeOutcome.Dead(url)
+                        else -> MediaProbeOutcome.Valid(
+                            StreamcResolution(url, playlist, headers, referer, type = ExtractorLinkType.M3U8, verifiedAlive = true)
+                        )
+                    }
+                }
+            }
+        }
+        return MediaProbeOutcome.Valid(
+            StreamcResolution(url, playlist, headers, referer, type = ExtractorLinkType.M3U8, verifiedAlive = true)
+        )
+    }
+
     private suspend fun resolveStreamcWithRetry(embed: String): StreamcResolution? {
         val embedOrigin = originOf(embed)
         val embedHeaders = mapOf(
@@ -1363,15 +1449,7 @@ class KKAnimeProvider : MainAPI() {
         val firstReferer = firstHeaders["Referer"] ?: embed
         val firstPlaylist = firstResolved.playlistText?.takeIf { isUsableHlsPlaylist(it) }
         val firstProbe = if (firstPlaylist != null) {
-            val firstSeg = extractFirstMediaSegmentUrl(firstPlaylist, first)
-            val segCode = if (firstSeg != null) probeFirstSegment(firstSeg, firstHeaders) else 0
-            when (segCode) {
-                401, 403 -> MediaProbeOutcome.AuthDenied(first)
-                404, 410 -> MediaProbeOutcome.Dead(first)
-                else -> MediaProbeOutcome.Valid(
-                    StreamcResolution(first, firstPlaylist, firstHeaders, firstReferer, type = ExtractorLinkType.M3U8, verifiedAlive = true)
-                )
-            }
+            probePrefetchedPlaylist(first, firstReferer, firstHeaders, firstPlaylist, embedOrigin)
         } else {
             probeMediaCandidate(first, firstReferer, firstHeaders, embedOrigin, tryOwnOriginOnAuthFail = true)
         }
@@ -1402,15 +1480,7 @@ class KKAnimeProvider : MainAPI() {
                 val refreshedReferer = refreshedHeaders["Referer"] ?: embed
                 val refreshedPlaylist = refreshedResolved?.playlistText?.takeIf { isUsableHlsPlaylist(it) }
                 val secondProbe = if (refreshedPlaylist != null) {
-                    val segUrl = extractFirstMediaSegmentUrl(refreshedPlaylist, refreshed)
-                    val segCode = if (segUrl != null) probeFirstSegment(segUrl, refreshedHeaders) else 0
-                    when (segCode) {
-                        401, 403 -> MediaProbeOutcome.AuthDenied(refreshed)
-                        404, 410 -> MediaProbeOutcome.Dead(refreshed)
-                        else -> MediaProbeOutcome.Valid(
-                            StreamcResolution(refreshed, refreshedPlaylist, refreshedHeaders, refreshedReferer, type = ExtractorLinkType.M3U8, verifiedAlive = true)
-                        )
-                    }
+                    probePrefetchedPlaylist(refreshed, refreshedReferer, refreshedHeaders, refreshedPlaylist, embedOrigin)
                 } else {
                     probeMediaCandidate(refreshed, refreshedReferer, refreshedHeaders, embedOrigin, tryOwnOriginOnAuthFail = true)
                 }
@@ -1621,7 +1691,20 @@ class KKAnimeProvider : MainAPI() {
                         )
                     }
                     is MediaProbeOutcome.Transient -> {
-                        verifiedLinks.add(candidate.copy(verifiedAlive = false))
+                        val res = outcome.resolution
+                        val parsedPlaylistQ = parsePlaylistMaxQuality(res.prefetchedPlaylist)
+                        val effQ = if (parsedPlaylistQ > 0) parsedPlaylistQ else candidate.qHint
+                        verifiedLinks.add(
+                            candidate.copy(
+                                streamUrl = res.url,
+                                referer = res.referer,
+                                headers = res.headers,
+                                type = res.type,
+                                qHint = effQ,
+                                prefetchedPlaylist = res.prefetchedPlaylist,
+                                verifiedAlive = false
+                            )
+                        )
                     }
                     is MediaProbeOutcome.AuthDenied -> {
                         authDeniedDirect.add(candidate)
@@ -1698,6 +1781,8 @@ class KKAnimeProvider : MainAPI() {
             dedupedLinks.drop(1).firstOrNull { candidate ->
                 candidate.type == ExtractorLinkType.M3U8 &&
                     candidate.streamUrl != topLink.streamUrl &&
+                    isDubText(candidate.label) == isDubText(topLink.label) &&
+                    (!topLink.verifiedAlive || candidate.verifiedAlive) &&
                     mirrorPairKey(candidate.streamUrl, candidate.qHint) == topMirrorKey
             }
         } else {

@@ -94,6 +94,10 @@ class YanHH3DProvider : MainAPI() {
         """(?<![\p{L}])(ngoại\s*truyện|ngoai\s*truyen|phim\s*ngắn|phim\s*ngan|special|bonus|extra|recap|movie|ova|ona|oad|sp|pv)(?![\p{L}])""",
         RegexOption.IGNORE_CASE
     )
+    private val trailerEpLabelRegex = Regex(
+        """(?<![\p{L}])(?:trailer|preview)(?![\p{L}])|^\s*(?:t[ậẬa]p|ep(?:isode)?)?\s*\.?\s*\d+\s*tl\s*$|^\s*tl(?:\s+\d+)?\s*$""",
+        RegexOption.IGNORE_CASE
+    )
     private val specialLeadPrefixRegex = Regex(
         """^(?:t[ậẬa]p|ep(?:isode)?)\s*\.?\s*""",
         RegexOption.IGNORE_CASE
@@ -298,7 +302,10 @@ class YanHH3DProvider : MainAPI() {
         val specialTypeOrder: Int,
         val baseNum: Int?,
         val subFraction: Int,
-        val sourceOrder: Int
+        val sourceOrder: Int,
+        val specialTypeKey: String = "",
+        val hasSubtitle: Boolean = false,
+        val numBeforeKeyword: Boolean = false
     )
 
     private val whitespaceCollapseRegex = Regex("""\s+""")
@@ -341,6 +348,7 @@ class YanHH3DProvider : MainAPI() {
 
             // Extract number adjacent to the special keyword first (after, then before), then fallback
             var numToken: String? = null
+            var numBeforeKeyword = false
             val afterNumMatch = specialEdgeNumAfterRegex.find(after)
             if (afterNumMatch != null) {
                 numToken = afterNumMatch.groupValues[1]
@@ -350,6 +358,7 @@ class YanHH3DProvider : MainAPI() {
                 val beforeNumMatch = specialEdgeNumBeforeRegex.find(beforeStripped)
                 if (beforeNumMatch != null) {
                     numToken = beforeNumMatch.groupValues[1]
+                    numBeforeKeyword = true
                     before = beforeStripped.substring(0, beforeNumMatch.range.first)
                 } else {
                     before = beforeStripped
@@ -361,6 +370,7 @@ class YanHH3DProvider : MainAPI() {
                         val fallbackBefore = epDecimalNumRegex.find(before) ?: epNumRegex.find(before)
                         if (fallbackBefore != null) {
                             numToken = fallbackBefore.groupValues[1]
+                            numBeforeKeyword = true
                             before = before.removeRange(fallbackBefore.range)
                         }
                     }
@@ -425,7 +435,10 @@ class YanHH3DProvider : MainAPI() {
                 specialTypeOrder = typeOrder,
                 baseNum = baseNum,
                 subFraction = subFraction,
-                sourceOrder = sourceOrder
+                sourceOrder = sourceOrder,
+                specialTypeKey = typeKey,
+                hasSubtitle = subtitle.isNotEmpty(),
+                numBeforeKeyword = numBeforeKeyword
             )
         }
         val numToken = epPrefixNumRegex.find(rawTrimmed)?.groupValues?.getOrNull(1)
@@ -489,6 +502,45 @@ class YanHH3DProvider : MainAPI() {
             }
         }
         return episodes to maxRegularEp
+    }
+
+    /**
+     * Gộp các tập dạng `<N> OVA` / `<N>OVA` (không có subtitle) vào vị trí tập chính `ep:<N>`
+     * khi bản đó thiếu tập thường `<N>` và bản kia có tập `<N>` hoặc số `<N>` nằm trong dải tập chính
+     * (vd: Phàm Nhân Tu Tiên bản Thuyết Minh ghi `18 OVA`, `19 OVA`, `20OVA`, `21 OVA` thay cho tập 18..21).
+     * Các OVA riêng lẻ (có subtitle, đứng sau dải tập chính dạng `OVA 13`, hoặc trùng số với tập chính đã có) vẫn giữ nguyên.
+     */
+    private fun foldNumberedOvasIntoRegular(
+        target: LinkedHashMap<String, ParsedEpEntry>,
+        sibling: Map<String, ParsedEpEntry>
+    ) {
+        if (target.isEmpty()) return
+        val maxRegularEp = target.values
+            .filter { !it.isSpecial && it.baseNum != null }
+            .maxOfOrNull { it.baseNum ?: 0 } ?: 0
+        val toFold = target.values.filter { entry ->
+            val num = entry.baseNum
+            entry.isSpecial &&
+                entry.specialTypeKey == "ova" &&
+                num != null &&
+                num > 0 &&
+                entry.subFraction == 0 &&
+                !entry.hasSubtitle &&
+                !target.containsKey("ep:$num") &&
+                (sibling.containsKey("ep:$num") || (entry.numBeforeKeyword && maxRegularEp > 0 && num < maxRegularEp))
+        }
+        for (entry in toFold) {
+            val num = entry.baseNum ?: continue
+            val epKey = "ep:$num"
+            if (target.containsKey(epKey)) continue
+            target.remove(entry.key)
+            target[epKey] = entry.copy(
+                key = epKey,
+                label = "Tập $num",
+                isSpecial = false,
+                specialTypeOrder = 0
+            )
+        }
     }
 
     override suspend fun load(url: String): LoadResponse? {
@@ -575,7 +627,7 @@ class YanHH3DProvider : MainAPI() {
                     if (trailerOnlyUrls.contains(epUrl.trimEnd('/'))) continue
                     val epOrderText = epEl.selectFirst(".ssli-order")?.text()?.trim()?.ifBlank { null }
                         ?: epEl.attr("title").trim()
-                    if (epOrderText.contains("trailer", true) || epUrl.contains("trailer", true)) continue
+                    if (trailerEpLabelRegex.containsMatchIn(epOrderText) || epUrl.contains("trailer", true)) continue
                     val isSub = epUrl.contains("/sever2/", ignoreCase = true) || isWatchUrlSub
                     val target = if (isSub) subMap else dubMap
                     val entry = parseEpisodeEntry(epOrderText, epUrl, target.size)
@@ -586,6 +638,10 @@ class YanHH3DProvider : MainAPI() {
             } catch (_: Exception) {
             }
         }
+
+        // Gộp các tập kiểu `18 OVA`..`21 OVA` vào đúng tập 18..21 trước khi bù tập chéo Dub ↔ Sub
+        foldNumberedOvasIntoRegular(dubMap, subMap)
+        foldNumberedOvasIntoRegular(subMap, dubMap)
 
         // Cross-fill missing episodes between Sub and Dub
         // Giúp các phim dài tập có đủ tập 1..N dù người dùng chọn tab Dubbed hay Subbed
@@ -764,6 +820,7 @@ class YanHH3DProvider : MainAPI() {
             reqHeaders["Referer"] = effectiveReferer
             val needsOrigin = !isFb && !isTikTok && (
                 effectiveReferer.contains("streamc", ignoreCase = true) ||
+                    streamUrl.contains("streamc", ignoreCase = true) ||
                     effectiveReferer.contains("streamrpt", ignoreCase = true) ||
                     streamUrl.contains("streamrpt", ignoreCase = true)
                 )
@@ -847,19 +904,21 @@ class YanHH3DProvider : MainAPI() {
             srcUrl.contains("play-fb", ignoreCase = true) ||
             srcUrl.contains("fbcdn.net", ignoreCase = true)
         val isStreamc = !isFb && srcUrl.contains("streamc", ignoreCase = true)
+        val isDriveHint = trimmed.endsWith("+") ||
+            srcUrl.contains("/embed/", ignoreCase = true) ||
+            streamUrl.contains("storage=drive", ignoreCase = true)
         val isTikTok = !isFb && !isStreamc && (
             isTikTokHost(streamUrl) ||
                 isTikTokHost(srcUrl) ||
-                (streamUrl.isBlank() && trimmed.endsWith("-"))
+                (!isDriveHint &&
+                    trimmed.endsWith("-") &&
+                    !streamUrl.contains("defifa", ignoreCase = true) &&
+                    !isExternalExtractorUrl(srcUrl))
             )
-        val isDefifa = !isFb && !isStreamc && !isTikTok && (
+        val isDrive = !isFb && !isStreamc && !isTikTok && isDriveHint
+        val isDefifa = !isFb && !isStreamc && !isTikTok && !isDrive && (
             srcUrl.contains("streamrpt", ignoreCase = true) ||
                 streamUrl.contains("streamrpt", ignoreCase = true)
-            )
-        val isDrive = !isFb && !isStreamc && !isTikTok && !isDefifa && (
-            trimmed.endsWith("+") ||
-                srcUrl.contains("/embed/", ignoreCase = true) ||
-                streamUrl.contains("storage=drive", ignoreCase = true)
             )
         return ServerFlags(isFb, isTikTok, isDrive, isStreamc, isDefifa)
     }
@@ -1047,6 +1106,16 @@ class YanHH3DProvider : MainAPI() {
         return null
     }
 
+    private fun extractHeaderIgnoreCase(headers: Map<String, String>, name: String): String? =
+        headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }
+            ?.value?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun hasStreamProofHeaders(headers: Map<String, String>): Boolean =
+        headers.keys.any {
+            it.equals("X-Stream-Proof", ignoreCase = true) ||
+                it.equals("X-Stream-Ticket", ignoreCase = true)
+        }
+
     private suspend fun emitStreamLink(
         callback: (ExtractorLink) -> Unit,
         label: String,
@@ -1081,6 +1150,15 @@ class YanHH3DProvider : MainAPI() {
                     continue
                 }
                 merged[k] = v
+            }
+            if (!merged.containsKey("Origin") &&
+                effectiveReferer.isNotBlank() &&
+                hasStreamProofHeaders(extraHeaders)
+            ) {
+                val originVal = extractHeaderIgnoreCase(extraHeaders, "Origin") ?: originOf(effectiveReferer)
+                if (!originVal.isNullOrBlank()) {
+                    merged["Origin"] = originVal
+                }
             }
             merged
         }
@@ -1260,8 +1338,9 @@ class YanHH3DProvider : MainAPI() {
     }
 
     private fun isUsableM3u8(plText: String): Boolean {
-        val cleaned = plText.removePrefix("\uFEFF").trimStart()
+        val cleaned = plText.trimStart { it.isWhitespace() || it == '\uFEFF' }
         if (!cleaned.startsWith("#EXTM3U", ignoreCase = true)) return false
+        if (cleaned.contains("#ENC-AESGCM", ignoreCase = true)) return false
         return cleaned.lineSequence().any {
             val t = it.trim()
             t.isNotEmpty() && !t.startsWith("#")
@@ -1269,7 +1348,7 @@ class YanHH3DProvider : MainAPI() {
     }
 
     private fun safePrefetchedPlaylist(requestUrl: String, finalUrl: String, plText: String): String? {
-        val cleaned = plText.removePrefix("\uFEFF").trimStart()
+        val cleaned = plText.trimStart { it.isWhitespace() || it == '\uFEFF' }
         if (!isUsableM3u8(cleaned)) return null
         if (urlDirBase(requestUrl) != urlDirBase(finalUrl) && playlistHasRelativeUri(cleaned)) {
             return null
@@ -1380,6 +1459,35 @@ class YanHH3DProvider : MainAPI() {
         val forceType: ExtractorLinkType? = null
     )
 
+    private fun applyStreamHeaders(
+        reqBuilder: Request.Builder,
+        ref: String,
+        extraHeaders: Map<String, String>
+    ) {
+        val originVal = if (ref.isNotBlank()) {
+            reqBuilder.header("Referer", ref)
+            extractHeaderIgnoreCase(extraHeaders, "Origin") ?: originOf(ref)
+        } else {
+            null
+        }
+        if (!originVal.isNullOrBlank()) {
+            reqBuilder.header("Origin", originVal)
+        }
+        for ((k, v) in extraHeaders) {
+            if (v.isBlank()) continue
+            if (k.equals("User-Agent", ignoreCase = true) ||
+                k.equals("Referer", ignoreCase = true) ||
+                k.equals("Origin", ignoreCase = true) ||
+                k.equals("Connection", ignoreCase = true) ||
+                k.equals("Keep-Alive", ignoreCase = true) ||
+                k.equals("Transfer-Encoding", ignoreCase = true)
+            ) {
+                continue
+            }
+            reqBuilder.header(k, v)
+        }
+    }
+
     private suspend fun probeStreamcOnce(
         resolved: String,
         ref: String,
@@ -1389,23 +1497,7 @@ class YanHH3DProvider : MainAPI() {
             val reqBuilder = Request.Builder()
                 .url(resolved)
                 .header("User-Agent", CHROME_UA)
-            if (ref.isNotBlank()) {
-                reqBuilder.header("Referer", ref)
-                originOf(ref)?.let { reqBuilder.header("Origin", it) }
-            }
-            for ((k, v) in extraHeaders) {
-                if (v.isBlank()) continue
-                if (k.equals("User-Agent", ignoreCase = true) ||
-                    k.equals("Referer", ignoreCase = true) ||
-                    k.equals("Origin", ignoreCase = true) ||
-                    k.equals("Connection", ignoreCase = true) ||
-                    k.equals("Keep-Alive", ignoreCase = true) ||
-                    k.equals("Transfer-Encoding", ignoreCase = true)
-                ) {
-                    continue
-                }
-                reqBuilder.header(k, v)
-            }
+            applyStreamHeaders(reqBuilder, ref, extraHeaders)
             val call = probeClient.newCall(reqBuilder.build())
             val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
                 if (cause != null) call.cancel()
@@ -1451,7 +1543,7 @@ class YanHH3DProvider : MainAPI() {
                             code to StreamcCheck(
                                 ok = true,
                                 playlist = null,
-                                finalUrl = resolved,
+                                finalUrl = finalUrl,
                                 referer = ref,
                                 forceType = ExtractorLinkType.M3U8
                             )
@@ -1459,14 +1551,14 @@ class YanHH3DProvider : MainAPI() {
                             code to StreamcCheck(false, null, finalUrl, ref)
                         }
                     }
-                    val cleaned = bodyRes.text.removePrefix("\uFEFF").trimStart()
+                    val cleaned = bodyRes.text.trimStart { it.isWhitespace() || it == '\uFEFF' }
                     if (cleaned.isBlank() || !isUsableM3u8(cleaned)) {
                         return@use code to StreamcCheck(false, null, finalUrl, ref)
                     }
                     code to StreamcCheck(
                         ok = true,
-                        playlist = safePrefetchedPlaylist(resolved, finalUrl, cleaned),
-                        finalUrl = resolved,
+                        playlist = safePrefetchedPlaylist(finalUrl, finalUrl, cleaned),
+                        finalUrl = finalUrl,
                         referer = ref,
                         forceType = ExtractorLinkType.M3U8
                     )
@@ -1480,6 +1572,101 @@ class YanHH3DProvider : MainAPI() {
                 cancelHandle?.dispose()
             }
         }
+
+    private suspend fun probeStreamcSegmentOnce(
+        segUrl: String,
+        ref: String,
+        extraHeaders: Map<String, String>
+    ): Pair<Int, Boolean> =
+        withContext(Dispatchers.IO) {
+            val reqBuilder = Request.Builder()
+                .url(segUrl)
+                .header("User-Agent", CHROME_UA)
+                .header("Range", "bytes=0-1023")
+            applyStreamHeaders(reqBuilder, ref, extraHeaders)
+            val call = probeClient.newCall(reqBuilder.build())
+            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            try {
+                call.execute().use { resp ->
+                    val code = resp.code
+                    if (code == 401 || code == 403 || code == 404 || code == 410) {
+                        return@use code to false
+                    }
+                    if (!resp.isSuccessful) {
+                        return@use code to true
+                    }
+                    val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                    if (ct.startsWith("text/html") ||
+                        ct.contains("application/json") ||
+                        ct.startsWith("application/xml") ||
+                        ct.startsWith("text/xml")
+                    ) {
+                        return@use code to false
+                    }
+                    val totalLen = if (code == 206) {
+                        val crTotal = resp.header("Content-Range")
+                            ?.substringAfter('/', "")
+                            ?.trim()
+                        if (crTotal.isNullOrEmpty() || crTotal == "*") -1L else crTotal.toLongOrNull() ?: -1L
+                    } else {
+                        resp.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
+                    }
+                    if (totalLen in 0..1024L) return@use code to false
+                    val shouldInspectPrefix = code == 206 ||
+                        totalLen < 0L ||
+                        totalLen <= 262_144L ||
+                        ct.startsWith("text/") ||
+                        ct.startsWith("image/")
+                    if (shouldInspectPrefix) {
+                        val bodyStream = resp.body?.byteStream() ?: return@use code to false
+                        val (buf, read) = readPrefixBytes(bodyStream, 128)
+                        if (read <= 0 || isErrorPayloadPrefix(buf, read) || (ct.startsWith("image/") && read < 128)) {
+                            return@use code to false
+                        }
+                    }
+                    code to true
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                coroutineContext.ensureActive()
+                0 to true
+            } finally {
+                cancelHandle?.dispose()
+            }
+        }
+
+    private suspend fun probeStreamcMedia(
+        playlistUrl: String,
+        ref: String,
+        playlistText: String,
+        extraHeaders: Map<String, String>
+    ): Boolean {
+        val cleanPl = playlistText.trimStart { it.isWhitespace() || it == '\uFEFF' }
+        if (!isUsableM3u8(cleanPl)) return false
+        var mediaBaseUrl = playlistUrl
+        var mediaPl = cleanPl
+        if (cleanPl.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+            val variantUrl = extractBestVariantUrl(cleanPl, playlistUrl) ?: return false
+            val (_, vCheck) = probeStreamcOnce(variantUrl, ref, extraHeaders)
+            if (!vCheck.ok) return false
+            val vText = vCheck.playlist
+            if (vText.isNullOrBlank()) return true
+            mediaBaseUrl = vCheck.finalUrl
+            mediaPl = vText
+        }
+        val base = mediaBaseUrl.toHttpUrlOrNull()
+        val firstSeg = mediaPl.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+            ?.let { raw ->
+                if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) raw
+                else base?.resolve(raw)?.toString() ?: raw
+            } ?: return false
+        return probeStreamcSegmentOnce(firstSeg, ref, extraHeaders).second
+    }
 
     private suspend fun probeStreamcCandidate(
         resolved: String,
@@ -1503,18 +1690,58 @@ class YanHH3DProvider : MainAPI() {
         val wasCached = StreamcDecryptor.isCached(srcUrl)
         val resolvedObj = StreamcDecryptor.resolvePlaylist(http, srcUrl, mainUrl) ?: return null
         val firstHdrs = resolvedObj.headers
+        val firstRef = extractHeaderIgnoreCase(firstHdrs, "Referer") ?: srcUrl
         val firstPlaylist = resolvedObj.playlistText
         if (!firstPlaylist.isNullOrBlank() && isUsableM3u8(firstPlaylist)) {
+            val mediaOk = probeStreamcMedia(resolvedObj.url, firstRef, firstPlaylist, firstHdrs)
+            if (mediaOk || !wasCached) {
+                return SingleResolveResult(
+                    streamUrl = resolvedObj.url,
+                    referer = firstRef,
+                    prefetchedPlaylist = firstPlaylist,
+                    forceType = ExtractorLinkType.M3U8,
+                    probeFailed = !mediaOk,
+                    extraHeaders = firstHdrs
+                )
+            }
+            StreamcDecryptor.invalidate(srcUrl)
+            val refreshedObj = StreamcDecryptor.resolvePlaylist(http, srcUrl, mainUrl)
+            if (refreshedObj != null) {
+                val refreshedHdrs = refreshedObj.headers
+                val refreshedRef = extractHeaderIgnoreCase(refreshedHdrs, "Referer") ?: srcUrl
+                val refreshedPlaylist = refreshedObj.playlistText
+                if (!refreshedPlaylist.isNullOrBlank() && isUsableM3u8(refreshedPlaylist)) {
+                    val recheckOk = probeStreamcMedia(refreshedObj.url, refreshedRef, refreshedPlaylist, refreshedHdrs)
+                    return SingleResolveResult(
+                        streamUrl = refreshedObj.url,
+                        referer = refreshedRef,
+                        prefetchedPlaylist = refreshedPlaylist,
+                        forceType = ExtractorLinkType.M3U8,
+                        probeFailed = !recheckOk,
+                        extraHeaders = refreshedHdrs
+                    )
+                }
+                val recheck = probeStreamcCandidate(refreshedObj.url, refreshedRef, refreshedHdrs)
+                return SingleResolveResult(
+                    streamUrl = recheck.finalUrl,
+                    referer = recheck.referer,
+                    prefetchedPlaylist = if (recheck.ok) recheck.playlist else null,
+                    forceType = recheck.forceType,
+                    probeFailed = !recheck.ok,
+                    extraHeaders = refreshedHdrs
+                )
+            }
             return SingleResolveResult(
                 streamUrl = resolvedObj.url,
-                referer = srcUrl,
+                referer = firstRef,
                 prefetchedPlaylist = firstPlaylist,
-                forceType = detectStreamType(resolvedObj.url),
+                forceType = ExtractorLinkType.M3U8,
+                probeFailed = true,
                 extraHeaders = firstHdrs
             )
         }
         val resolved = resolvedObj.url
-        val check = probeStreamcCandidate(resolved, srcUrl, firstHdrs)
+        val check = probeStreamcCandidate(resolved, firstRef, firstHdrs)
         if (!check.ok) {
             if (!wasCached) {
                 return SingleResolveResult(check.finalUrl, check.referer, null, check.forceType, probeFailed = true, extraHeaders = firstHdrs)
@@ -1522,19 +1749,22 @@ class YanHH3DProvider : MainAPI() {
             StreamcDecryptor.invalidate(srcUrl)
             val refreshedObj = StreamcDecryptor.resolvePlaylist(http, srcUrl, mainUrl)
             val refreshedHdrs = refreshedObj?.headers.orEmpty()
+            val refreshedRef = extractHeaderIgnoreCase(refreshedHdrs, "Referer") ?: srcUrl
             val refreshedPlaylist = refreshedObj?.playlistText
             if (refreshedObj != null && !refreshedPlaylist.isNullOrBlank() && isUsableM3u8(refreshedPlaylist)) {
+                val recheckOk = probeStreamcMedia(refreshedObj.url, refreshedRef, refreshedPlaylist, refreshedHdrs)
                 return SingleResolveResult(
                     streamUrl = refreshedObj.url,
-                    referer = srcUrl,
+                    referer = refreshedRef,
                     prefetchedPlaylist = refreshedPlaylist,
-                    forceType = detectStreamType(refreshedObj.url),
+                    forceType = ExtractorLinkType.M3U8,
+                    probeFailed = !recheckOk,
                     extraHeaders = refreshedHdrs
                 )
             }
             val refreshed = refreshedObj?.url
-            if (refreshed != null && refreshed != resolved) {
-                val recheck = probeStreamcCandidate(refreshed, srcUrl, refreshedHdrs)
+            if (refreshed != null && (refreshed != resolved || refreshedHdrs != firstHdrs)) {
+                val recheck = probeStreamcCandidate(refreshed, refreshedRef, refreshedHdrs)
                 if (recheck.ok) {
                     return SingleResolveResult(recheck.finalUrl, recheck.referer, recheck.playlist, recheck.forceType, extraHeaders = refreshedHdrs)
                 }
@@ -1658,7 +1888,7 @@ class YanHH3DProvider : MainAPI() {
                     }
                 }
                 if (resText.isBlank()) return null
-                val cleanedText = resText.removePrefix("\uFEFF").trimStart()
+                val cleanedText = resText.trimStart { it.isWhitespace() || it == '\uFEFF' }
                 if (cleanedText.startsWith("#EXTM3U", ignoreCase = true)) {
                     if (!isUsableM3u8(cleanedText)) return null
                     SingleResolveResult(
@@ -1786,7 +2016,10 @@ class YanHH3DProvider : MainAPI() {
         val now = System.currentTimeMillis()
         linkCache[targetKey]?.let { entry ->
             val (ts, cached) = entry
-            if (now >= ts && now - ts < LINK_CACHE_TTL_MS && cached.isNotEmpty()) {
+            val streamcStillValid = cached.all {
+                !it.srcUrl.contains("streamc", ignoreCase = true) || StreamcDecryptor.isCached(it.srcUrl)
+            }
+            if (now >= ts && now - ts < LINK_CACHE_TTL_MS && cached.isNotEmpty() && streamcStillValid) {
                 var prewarmedM3u8 = false
                 for (link in cached) {
                     val isM3u8 = effectiveStreamType(link.streamUrl, link.forceType) == ExtractorLinkType.M3U8
@@ -1968,14 +2201,19 @@ class YanHH3DProvider : MainAPI() {
             val effectiveMirror = if (isDirectDetected) null else mirror
             val hasMirror = effectiveMirror != null
             val usableWithMirror = hasMirror && (probe.healthy || probe.timedOut || (probe.playlistText != null && probe.workingSegments > 0))
-            val usableStandalone = !hasMirror && (probe.healthy || probe.timedOut || (probe.playlistText != null && probe.workingSegments > 0))
+            val usableStandalone = !hasMirror && (
+                probe.healthy ||
+                    probe.timedOut ||
+                    (probe.playlistText != null && probe.workingSegments > 0 && (probe.firstSegOk || probe.workingSegments >= 2))
+                )
             if (usableWithMirror || usableStandalone) {
                 if (effectiveMirror != null) usedDefifaSrcUrls.add(effectiveMirror.srcUrl)
-                // Chỉ đảo Defifa lên chính khi playlist hỏng hẳn, 0 segment chạy, seg[0] lỗi kèm đa số lỗi, hoặc >=2 segment lỗi thật (không phải timeout)
+                // Chỉ đảo Defifa lên chính khi playlist hỏng hẳn, 0 segment chạy, seg[0] lỗi thật (không phải timeout), hoặc <=1 segment chạy
+                val firstSegDead = !isDirectDetected && !probe.overflowed && !probe.timedOut && !probe.firstSegOk
                 val majorityFailed = !isDirectDetected && (
                     (!probe.overflowed && probe.playlistText == null) ||
                         probe.workingSegments == 0 ||
-                        (!probe.firstSegOk && probe.workingSegments <= 1) ||
+                        firstSegDead ||
                         (probe.workingSegments <= 1 && !probe.timedOut)
                     )
                 val preferMirrorPrimary = effectiveMirror != null && majorityFailed
@@ -2024,7 +2262,7 @@ class YanHH3DProvider : MainAPI() {
                             prefetchedFallbackPlaylist = effectiveMirror?.prefetchedPlaylist,
                             isDefifa = false,
                             isDegraded = probe.timedOut || !probe.healthy,
-                            probeFailed = zeroWorking && effectiveMirror == null,
+                            probeFailed = (zeroWorking || firstSegDead) && effectiveMirror == null,
                             forceType = effType
                         )
                     )
@@ -2121,7 +2359,7 @@ class YanHH3DProvider : MainAPI() {
                         prefetchedFallbackPlaylist = effectiveMirror?.prefetchedPlaylist,
                         isDefifa = false,
                         isDegraded = true,
-                        probeFailed = (probe.workingSegments == 0 && effectiveMirror == null),
+                        probeFailed = (effType != ExtractorLinkType.VIDEO && !probe.overflowed && (probe.workingSegments == 0 || (!probe.firstSegOk && !probe.timedOut)) && effectiveMirror == null),
                         forceType = effType
                     )
                 )
@@ -2269,7 +2507,18 @@ class YanHH3DProvider : MainAPI() {
             val reqBuilder = Request.Builder()
                 .url(streamUrl)
                 .header("User-Agent", CHROME_UA)
-            if (ref.isNotBlank()) reqBuilder.header("Referer", ref)
+            if (ref.isNotBlank()) {
+                reqBuilder.header("Referer", ref)
+                if (!isTikTokHost(streamUrl) && (
+                        ref.contains("streamrpt", ignoreCase = true) ||
+                            streamUrl.contains("streamrpt", ignoreCase = true) ||
+                            ref.contains("streamc", ignoreCase = true) ||
+                            streamUrl.contains("streamc", ignoreCase = true)
+                        )
+                ) {
+                    originOf(ref)?.let { reqBuilder.header("Origin", it) }
+                }
+            }
             val call = probeClient.newCall(reqBuilder.build())
             val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
                 if (cause != null) call.cancel()
@@ -2455,8 +2704,8 @@ class YanHH3DProvider : MainAPI() {
                 resolvedReferer = effectiveReferer
             )
         }
-        val cleanPl = plText.removePrefix("\uFEFF").trimStart()
-        if (!cleanPl.startsWith("#EXTM3U", ignoreCase = true)) {
+        val cleanPl = plText.trimStart { it.isWhitespace() || it == '\uFEFF' }
+        if (!isUsableM3u8(cleanPl)) {
             return TikTokProbeResult(
                 healthy = false,
                 playlistText = null,
@@ -2507,8 +2756,8 @@ class YanHH3DProvider : MainAPI() {
                     resolvedReferer = effectiveReferer
                 )
             }
-            val varClean = varBody.removePrefix("\uFEFF").trimStart()
-            if (!varClean.startsWith("#EXTM3U", ignoreCase = true)) {
+            val varClean = varBody.trimStart { it.isWhitespace() || it == '\uFEFF' }
+            if (!isUsableM3u8(varClean)) {
                 return TikTokProbeResult(
                     healthy = false,
                     playlistText = null,
